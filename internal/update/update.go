@@ -31,6 +31,20 @@ import (
 // GitHubLatest is the GitHub API endpoint of the latest (non pre-release) release.
 const GitHubLatest = "https://api.github.com/repos/doITmagic/rag-code-mcp/releases/latest"
 
+// GitHubReleases is the GitHub API endpoint listing the last releases,
+// pre-releases included.
+const GitHubReleases = "https://api.github.com/repos/doITmagic/rag-code-mcp/releases?per_page=20"
+
+// Source is the GitHub endpoint a server of version current updates from. A
+// pre-release follows the pre-releases, so its testers run the last one and
+// report on current code; a final release takes final releases only.
+func Source(current string) string {
+	if _, pre, ok := parseVersion(current); ok && pre != "" {
+		return GitHubReleases
+	}
+	return GitHubLatest
+}
+
 const maxArchive = 256 << 20 // a release archive is ~40 MB
 
 type cache struct {
@@ -98,8 +112,8 @@ func Latest(ctx context.Context, c *http.Client, url string) string {
 	if l, fresh := Cached(); fresh {
 		return l
 	}
-	var rel release
-	if err := getJSON(ctx, c, url, &rel); err != nil {
+	rel, err := newest(ctx, c, url)
+	if err != nil {
 		rel.TagName = ""
 	}
 	// A canceled request says nothing about the release; don't cache it.
@@ -110,29 +124,33 @@ func Latest(ctx context.Context, c *http.Client, url string) string {
 	return rel.TagName
 }
 
-// Less reports a < b for "v1.2.3"-style tags; a pre-release is older than
-// its final release; anything unparsable (dev builds) is never considered
-// outdated.
-func Less(a, b string) bool {
-	parse := func(s string) ([3]int, bool) {
-		var v [3]int
-		s, _, _ = strings.Cut(strings.TrimPrefix(s, "v"), "-")
-		s, _, _ = strings.Cut(s, "+") // build metadata: v2.0.0-rc1+b6f25e7
-		parts := strings.Split(s, ".")
-		if len(parts) != 3 {
-			return v, false
-		}
-		for i, p := range parts {
-			n, err := strconv.Atoi(p)
-			if err != nil {
-				return v, false
-			}
-			v[i] = n
-		}
-		return v, true
+// parseVersion splits a "v1.2.3-rc1+build"-style tag into its numbers and its
+// pre-release name ("" for a final release); ok is false for anything else
+// (a dev build).
+func parseVersion(s string) (v [3]int, pre string, ok bool) {
+	s, _, _ = strings.Cut(strings.TrimPrefix(s, "v"), "+") // build metadata may hold a hyphen: v2.0.0+build-123
+	s, pre, _ = strings.Cut(s, "-")
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return v, "", false
 	}
-	x, okA := parse(a)
-	y, okB := parse(b)
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return v, "", false
+		}
+		v[i] = n
+	}
+	return v, pre, true
+}
+
+// Less reports a < b for "v1.2.3"-style tags; a pre-release is older than
+// its final release, and two pre-releases of one version are ordered by name
+// with their numbers as numbers (rc2 < rc10); anything unparsable (dev
+// builds) is never considered outdated.
+func Less(a, b string) bool {
+	x, preA, okA := parseVersion(a)
+	y, preB, okB := parseVersion(b)
 	if !okA || !okB {
 		return false
 	}
@@ -141,9 +159,37 @@ func Less(a, b string) bool {
 			return x[i] < y[i]
 		}
 	}
-	a, _, _ = strings.Cut(a, "+") // build metadata may hold a hyphen
-	b, _, _ = strings.Cut(b, "+")
-	return strings.Contains(a, "-") && !strings.Contains(b, "-") // shortcut: two pre-releases of one version compare equal; order them if testers run several
+	if preA == "" || preB == "" {
+		return preA != "" && preB == ""
+	}
+	return natLess(preA, preB)
+}
+
+// natLess orders two names with their runs of digits as numbers.
+func natLess(a, b string) bool {
+	digits := func(s string) int {
+		n := 0
+		for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+			n++
+		}
+		return n
+	}
+	for a != "" && b != "" {
+		if na, nb := digits(a), digits(b); na > 0 && nb > 0 {
+			x, _ := strconv.Atoi(a[:na])
+			y, _ := strconv.Atoi(b[:nb])
+			if x != y {
+				return x < y
+			}
+			a, b = a[na:], b[nb:]
+			continue
+		}
+		if a[0] != b[0] {
+			return a[0] < b[0]
+		}
+		a, b = a[1:], b[1:]
+	}
+	return a == "" && b != ""
 }
 
 // Run installs a newer release from source over target, holding
@@ -167,8 +213,8 @@ func Run(ctx context.Context, source, target, current string) (string, error) {
 }
 
 // Install puts the rag-code-mcp of a newer release at target. source is a
-// GitHub latest-release API URL (or a server answering the same JSON), or a
-// directory holding the release archive and checksums.txt. The archive must
+// GitHub latest-release or release-list API URL (or a server answering the
+// same JSON), or a directory holding the release archive and checksums.txt. The archive must
 // match its SHA-256 in checksums.txt, and the extracted binary must run and
 // report a version newer than current (`-version`); otherwise target is left
 // alone. It returns the installed version, or "" when source has nothing newer.
@@ -244,8 +290,8 @@ func fetch(ctx context.Context, source, asset, current string) (archive, sums []
 		return archive, sums, nil
 	}
 	c := &http.Client{Timeout: 5 * time.Minute}
-	var rel release
-	if err := getJSON(ctx, c, source, &rel); err != nil {
+	rel, err := newest(ctx, c, source)
+	if err != nil {
 		return nil, nil, fmt.Errorf("update: %w", err)
 	}
 	if !Less(current, rel.TagName) {
@@ -337,12 +383,28 @@ func Replace(src, dst string) error {
 	return nil
 }
 
-func getJSON(ctx context.Context, c *http.Client, url string, out any) error {
+// newest returns the release url answers: the one of a latest-release
+// endpoint, or the newest of a list of releases (tags that are not versions
+// are skipped; an empty list is a release without a tag).
+func newest(ctx context.Context, c *http.Client, url string) (release, error) {
+	var rel release
 	body, err := get(ctx, c, url)
 	if err != nil {
-		return err
+		return rel, err
 	}
-	return json.Unmarshal(body, out)
+	if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+		return rel, json.Unmarshal(body, &rel)
+	}
+	var list []release
+	if err := json.Unmarshal(body, &list); err != nil {
+		return rel, err
+	}
+	for _, r := range list {
+		if _, _, ok := parseVersion(r.TagName); ok && (rel.TagName == "" || Less(rel.TagName, r.TagName)) {
+			rel = r
+		}
+	}
+	return rel, nil
 }
 
 func get(ctx context.Context, c *http.Client, url string) ([]byte, error) {

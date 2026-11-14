@@ -138,8 +138,9 @@ delays a call: a search that comes while it loads waits for that load.
 With `auto_update` on (the default), `autoUpdate` runs in a goroutine after
 the server starts, when the running binary is the installed one
 (`os.SameFile` with `~/.ragcode/bin/rag-code-mcp`). With the default source
-it asks GitHub at most once a day (the `update.json` cache shared with
-`rag_server_info`); a newer release is downloaded, checked against
+(the final releases; every release, pre-releases included, when this server
+is itself a pre-release) it asks GitHub at most once a day (the `update.json`
+cache shared with `rag_server_info`); a newer release is downloaded, checked against
 `checksums.txt`, run once with `-version` and moved over the installed
 binary. The log says `update: installed; restart the MCP clients to use it`
 or `update: failed` (its `source` with the password of a `user:password@` URL as `xxxxx`). This process and the other running servers keep the old

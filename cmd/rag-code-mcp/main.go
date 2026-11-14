@@ -82,7 +82,7 @@ func updateNow(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	src := cmp.Or(cfg.UpdateSource, update.GitHubLatest)
+	src := cmp.Or(cfg.UpdateSource, update.Source(Version))
 	v, err := update.Run(ctx, src, uninstall.Binary(config.HomeDir()), Version)
 	switch {
 	case err != nil:
@@ -105,7 +105,7 @@ func autoUpdate(ctx context.Context, source string, log *slog.Logger) {
 		return
 	}
 	if source == "" {
-		source = update.GitHubLatest
+		source = update.Source(Version)
 		if l := update.Latest(ctx, http.DefaultClient, source); !update.Less(Version, l) {
 			return
 		}

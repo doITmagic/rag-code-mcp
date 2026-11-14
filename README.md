@@ -135,6 +135,11 @@ most one GitHub check a day), after checking the archive against
 `rag-code-mcp -update` does it at once; `auto_update: false` in `config.yaml`
 turns the automatic update off. See [internal/update](internal/update/README.md).
 
+A final release takes final releases only. A pre-release (`-rc`) also takes
+the newer pre-releases, so testers always run the last one. `v2.0.0-rc1` and
+`v2.0.0-rc2` do not do this yet: they update on their own only to the final
+v2, and a newer pre-release is installed over them with `rag-code-install`.
+
 ### Uninstall
 
 ```bash

@@ -38,7 +38,7 @@ graph LR
 | [store](../store/README.md) | `Filter` and `Hit` types, `MaxScroll` |
 | [parser](../parser/README.md) | parses files on the fly (`rag_read_file_context`, the not-indexed search fallback), normalizes qualified names, lists the registered languages |
 | [index](../index/README.md) | the skip rules of its own walk (`Skip`, `Secret`, `GitIgnored`, `IsLinkedWorktree`), the per-root state (`LoadState`, `ReadStatus`, `Running`) |
-| [internal/update](../internal/update/README.md) | `Latest` (the cached release check), `Less` (version order), `GitHubLatest` |
+| [internal/update](../internal/update/README.md) | `Latest` (the cached release check), `Less` (version order), `Source` (the release URL of this version) |
 | [internal/config](../internal/config/README.md) | `Config` (exclude patterns, `auto_create_ide_rules`, `min_free_memory_mb`) |
 
 ## Files
@@ -685,12 +685,15 @@ Output `data`:
 **Update check.** `update.Latest` gives the latest release tag: from
 `$RAGCODE_HOME/cache/update.json` when it was checked in the last 24 hours,
 otherwise from the GitHub API
-(`/repos/doITmagic/rag-code-mcp/releases/latest`), written back to the cache.
+(`/repos/doITmagic/rag-code-mcp/releases/latest`, or the list of releases,
+pre-releases included, when this server is a pre-release: `update.Source`),
+written back to the cache.
 When the check fails, `latest` is `"unknown"` and `available` is `false`; the
 failure is cached for one hour, so an offline machine does not wait on GitHub
 at every call (a request canceled by the client is not cached). `available`
 is `update.Less(version, latest)`: `vMAJOR.MINOR.PATCH` tags, a pre-release
-older than its final release, a dev build never outdated (see
+older than its final release and than a later pre-release of it (`rc2` <
+`rc3`), a dev build never outdated (see
 [internal/update](../internal/update/README.md)). The automatic update of the
 server shares this cache.
 

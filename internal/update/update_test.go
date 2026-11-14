@@ -32,7 +32,14 @@ func TestLess(t *testing.T) {
 		{"v2.0.0", "v2.0.0", false},
 		{"2.0.0", "v2.0.1", true},
 		{"v2.0.0-rc1", "v1.1.21", false},
-		{"v2.0.0-rc1", "v2.0.0-rc2", false},
+		{"v2.0.0-rc1", "v2.0.0-rc2", true},
+		{"v2.0.0-rc2", "v2.0.0-rc1", false},
+		{"v2.0.0-rc2", "v2.0.0-rc2", false},
+		{"v2.0.0-rc9", "v2.0.0-rc10", true},
+		{"v2.0.0-rc10", "v2.0.0-rc9", false},
+		{"v2.0.0-beta3", "v2.0.0-rc1", true},
+		{"v2.0.0-rc2+b6f25e7", "v2.0.0-rc3", true},
+		{"v2.0.0-rc3", "v2.1.0-rc1", true},
 		{"v2.0.0-rc1+b6f25e7", "v2.0.0", true},
 		{"v2.0.0+b6f25e7", "v2.0.1", true},
 		{"dev", "v9.0.0", false},
@@ -221,4 +228,90 @@ func TestBuildMetadataHyphenIsNotPrerelease(t *testing.T) {
 	if v != "" {
 		t.Fatalf("installed %s over an equal stable version: build metadata was treated as a prerelease", v)
 	}
+}
+
+func TestSourceFollowsPrereleasesOnlyFromAPrerelease(t *testing.T) {
+	assert.Equal(t, GitHubReleases, Source("v2.0.0-rc2"))
+	assert.Equal(t, GitHubReleases, Source("v2.0.0-rc2+b6f25e7"))
+	assert.Equal(t, GitHubLatest, Source("v2.0.0"))
+	assert.Equal(t, GitHubLatest, Source("v2.0.0+build-123"))
+	assert.Equal(t, GitHubLatest, Source("dev"))
+}
+
+// releaseList serves a GitHub-style list of releases (/releases, newest
+// created first, as GitHub orders it) and the files of the tag in files.
+func releaseList(t *testing.T, files string, tags ...string) *httptest.Server {
+	t.Helper()
+	asset := AssetName(runtime.GOOS, runtime.GOARCH)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/releases" {
+			http.ServeFile(w, r, filepath.Join(files, filepath.Base(r.URL.Path)))
+			return
+		}
+		fmt.Fprint(w, "[")
+		for i, tag := range tags {
+			if i > 0 {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"tag_name":%q,"assets":[{"name":%q,"browser_download_url":"%s/%s"},{"name":"checksums.txt","browser_download_url":"%s/checksums.txt"}]}`,
+				tag, asset, srv.URL, asset, srv.URL)
+		}
+		fmt.Fprint(w, "]")
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A pre-release install reads the list of releases and takes the newest tag
+// in it, pre-releases included, whatever the order of the list.
+func TestInstallFromReleaseListTakesTheNewest(t *testing.T) {
+	skipWindows(t)
+	files := t.TempDir()
+	makeRelease(t, files, "v2.0.0-rc3")
+	srv := releaseList(t, files, "v1.1.22", "v2.0.0-rc3", "v2.0.0-rc2", "v1.1.21")
+
+	target := installed(t)
+	v, err := Install(context.Background(), srv.URL+"/releases", target, "v2.0.0-rc2")
+	require.NoError(t, err)
+	assert.Equal(t, "v2.0.0-rc3", v)
+	body, _ := os.ReadFile(target)
+	assert.Contains(t, string(body), "rag-code-mcp v2.0.0-rc3")
+
+	// Nothing newer in the list: nothing is downloaded.
+	target = installed(t)
+	v, err = Install(context.Background(), srv.URL+"/releases", target, "v2.0.0-rc3")
+	require.NoError(t, err)
+	assert.Empty(t, v)
+	body, _ = os.ReadFile(target)
+	assert.Equal(t, "old", string(body))
+
+	// An empty list is nothing newer, not an error.
+	empty := releaseList(t, files)
+	v, err = Install(context.Background(), empty.URL+"/releases", installed(t), "v2.0.0-rc2")
+	require.NoError(t, err)
+	assert.Empty(t, v)
+}
+
+// The final release ends the pre-releases of its version.
+func TestInstallFromReleaseListTakesTheFinalOverItsPrereleases(t *testing.T) {
+	skipWindows(t)
+	files := t.TempDir()
+	makeRelease(t, files, "v2.0.0")
+	srv := releaseList(t, files, "v2.0.0", "v2.0.0-rc3", "v2.0.0-rc2")
+	target := installed(t)
+	v, err := Install(context.Background(), srv.URL+"/releases", target, "v2.0.0-rc3")
+	require.NoError(t, err)
+	assert.Equal(t, "v2.0.0", v)
+}
+
+// Latest caches the newest tag of a release list, as it does the tag of a
+// single release.
+func TestLatestReadsAReleaseList(t *testing.T) {
+	t.Setenv("RAGCODE_HOME", t.TempDir())
+	srv := releaseList(t, t.TempDir(), "v1.1.22", "v2.0.0-rc3", "v2.0.0-rc2")
+	assert.Equal(t, "v2.0.0-rc3", Latest(context.Background(), srv.Client(), srv.URL+"/releases"))
+	l, fresh := Cached()
+	assert.Equal(t, "v2.0.0-rc3", l)
+	assert.True(t, fresh)
 }

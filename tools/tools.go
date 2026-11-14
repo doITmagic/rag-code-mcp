@@ -55,7 +55,7 @@ type tools struct {
 	cfg      config.Config
 	version  string
 	started  time.Time
-	releases string // GitHub latest-release URL; tests point it at a local server
+	releases string // GitHub release URL of this version (update.Source); tests point it at a local server
 	http     *http.Client
 
 	refreshing atomic.Bool    // a background release check is running
@@ -65,7 +65,7 @@ type tools struct {
 // Register adds every rag_* tool to server.
 func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version string, startedAt time.Time) {
 	t := &tools{e: e, cfg: cfg, version: version, started: startedAt,
-		releases: update.GitHubLatest,
+		releases: update.Source(version),
 		http:     http.DefaultClient}
 	t.register(server)
 }

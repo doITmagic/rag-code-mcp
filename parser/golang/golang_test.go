@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1110,4 +1111,128 @@ const Z = 3
 		got = append(got, fmt.Sprintf("%s|%s|%d", s.Signature, s.Doc, s.StartLine))
 	}
 	assert.ElementsMatch(t, []string{"X = 1|X doc.|5", "Y = 2|Group doc.|10", "T struct{}|T doc.|15", "const Z = 3|Z doc.|19"}, got)
+}
+
+// A break leaves every other declaration as it is in the intact file: what is
+// complete keeps its symbol, lines and relations.
+func TestBreakKeepsTheOtherDeclarations(t *testing.T) {
+	const before, after = "package p\n\nimport \"fmt\"\n\n// A doc.\nfunc A() { fmt.Print(1) }\n\n",
+		"\n\n// Z doc.\nfunc Z() { fmt.Print(2) }\n\ntype T struct{ a int }\n"
+	for name, broken := range map[string]string{
+		"open block":     "func M() {\n\tif x {\n\ta()\n}",
+		"open call":      "func M() {\n\ta(\n}",
+		"open raw brace": "func M() {\n\ta(`\nfunc notOne() {}\n`, {\n}",
+		"selector":       "func M() {\n\tx.\n}",
+		"extra brace":    "func M() {\n\ta()\n}\n}",
+		"conflict":       "<<<<<<< HEAD\nfunc M() { a() }\n=======\nfunc M() { b() }\n>>>>>>> other",
+		"bad byte":       "func M() { a(\"\xff\") }",
+		"many errors":    "func M() {\n" + strings.Repeat("\t? ?\n", 40) + "}",
+		"no name":        "func () {}\nfunc M() {}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			whole := analyze(t, "/x", "/x/p.go", before+strings.Repeat("\n", strings.Count(broken, "\n"))+after)
+			got := analyze(t, "/x", "/x/p.go", before+broken+after)
+			for _, n := range []string{"A", "Z", "T"} {
+				assert.Equal(t, whole[n], got[n])
+			}
+			assert.Equal(t, "M", got["M"].Name)
+			assert.NotContains(t, got, "notOne", "a declaration inside a raw string")
+			assert.NotContains(t, got, "_")
+		})
+	}
+}
+
+// A function without its closing brace lasts to the end of its text, not of the
+// last statement that was read, and a broken package clause costs only itself.
+func TestBrokenDeclarationExtent(t *testing.T) {
+	src := "package\n\nfunc M() {\n\tif x {\n\t\ta(\n\t}\n}\n\n// Z doc.\nfunc Z() {}\n"
+	syms := analyze(t, "/x", "/x/p.go", src)
+	assert.Equal(t, "func M() {\n\tif x {\n\t\ta(\n\t}\n}", syms["M"].Content)
+	assert.Equal(t, 7, syms["M"].EndLine)
+	assert.Equal(t, "Z doc.", syms["Z"].Doc)
+	syms = analyze(t, "/x", "/x/p_test.go", "package p_test\n\nfunc M() {\n\ta(\n\nfunc Z() {}\n")
+	assert.Contains(t, syms, "_test.Z", "the package name of a broken file is read")
+}
+
+// Lines and text are those of the file, whatever its bytes and directives.
+func TestPositionsIgnoreEncodingAndDirectives(t *testing.T) {
+	const src = "package p\n\n\n/* A doc\n * two\n */\nfunc A() string {\n\treturn `x\ny`\n}\n\n// B doc.\nvar B = f(`\n`)\n"
+	want := analyze(t, "/x", "/x/p.go", src)
+	for name, conv := range map[string]func(string) string{
+		"crlf": func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") },
+		"bom":  func(s string) string { return "\ufeff" + s },
+		"nul":  func(s string) string { return strings.ReplaceAll(s, "two", "\x00two") },
+		"line": func(s string) string { return strings.Replace(s, "package p\n\n", "package p\n//line gen.y:900\n", 1) },
+	} {
+		got := analyze(t, "/x", "/x/p.go", conv(src))
+		for _, n := range []string{"A", "B"} {
+			w, g := want[n], got[n]
+			assert.Equal(t, strings.ReplaceAll(conv(w.Content), "\ufeff", ""), g.Content, name)
+			assert.Equal(t, []any{w.ID, w.StartLine, w.EndLine, w.Relations}, []any{g.ID, g.StartLine, g.EndLine, g.Relations}, name)
+			assert.Equal(t, w.Doc, strings.ReplaceAll(g.Doc, "\x00", ""), name)
+		}
+	}
+}
+
+// What go/ast writes with one node, a call and a conversion, a type and a value,
+// is told apart by its place.
+func TestTypeOrValuePositions(t *testing.T) {
+	const src = `package p
+
+const (
+	_, _ = iota, "blank"
+	A    = 1 // trailing
+	B    = 2
+)
+
+func F(x any, xs []func()) {
+	_ = []T(h)
+	_ = (*[]T)(h)
+	(*T)(h)
+	G[K, V](h)
+	m[k](h)
+	m[k](h, 1)
+	m["k"](h)
+	g(xs...)
+	g(h, nil, true)
+	switch x.(type) {
+	case nil, *T:
+	}
+}
+`
+	syms := analyze(t, "/x", "/x/p.go", src)
+	assert.Len(t, syms, 3, "a blank const is no symbol")
+	assert.Equal(t, "trailing", syms["B"].Doc)
+	h := func(line int) parser.Relation {
+		return parser.Relation{Kind: parser.RelCall, TargetName: "h", TargetQualifiedName: "h", Line: line, Value: true}
+	}
+	assert.Equal(t, []parser.Relation{
+		rel(parser.RelUsesType, "T", "T", 10),
+		rel(parser.RelUsesType, "T", "T", 11),
+		h(12),
+		rel(parser.RelCall, "G", "G", 13), rel(parser.RelUsesType, "K", "K", 13), rel(parser.RelUsesType, "V", "V", 13),
+		rel(parser.RelCall, "m", "m", 14),
+		rel(parser.RelCall, "m", "m", 15), rel(parser.RelUsesType, "k", "k", 15), h(15),
+		h(16),
+		rel(parser.RelCall, "g", "g", 17),
+		rel(parser.RelCall, "g", "g", 18), h(18),
+		rel(parser.RelUsesType, "T", "T", 20),
+	}, syms["F"].Relations)
+}
+
+// What a file allocates while it is parsed sets the peak of a full index run on
+// a computer with little memory: about 100 bytes for each byte of source here.
+func TestAnalyzeMemory(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("package p\n\nimport \"net/http\"\n\n")
+	for i := 0; b.Len() < 60_000; i++ {
+		b.WriteString("func F" + strconv.Itoa(i) + "(w http.ResponseWriter, r *http.Request) error {\n\tif r == nil {\n\t\treturn nil\n\t}\n\treturn G(w, r.URL.Path, handler)\n}\n\n")
+	}
+	f := parser.File{Path: "/x/p.go", Root: "/x", Source: []byte(b.String()), Language: "go"}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := Analyzer{}.Analyze(f)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(300*len(f.Source)), "bytes allocated for %d of source", len(f.Source))
 }

@@ -10,9 +10,9 @@ import (
 	"github.com/odvcencio/gotreesitter/grammars"
 )
 
-// Tree-sitter helpers shared by every analyzer. Parsers are pooled per
-// grammar, so analyzers stay stateless and concurrent calls never share a
-// *gotreesitter.Parser.
+// Tree-sitter helpers, used by every analyzer but golang and docs. Parsers are
+// pooled per grammar, so analyzers stay stateless and concurrent calls never
+// share a *gotreesitter.Parser.
 
 // parseTimeoutMicros bounds one parse. Error recovery in gotreesitter is
 // quadratic on cascades of unclosed brackets, so garbage that passes the
@@ -33,10 +33,19 @@ const parseMemoryBudget = 128 << 20
 // the deepest of 33,000 files of real projects is 100.
 const maxNesting = 1000
 
+// CheckNesting refuses a file with syntax errors whose brackets nest deeper
+// than maxNesting.
+func CheckNesting(grammar string, src []byte) error {
+	if n := nesting(src); n > maxNesting {
+		return fmt.Errorf("parser: %s: not parsed: syntax errors and brackets nested %d deep (limit %d)", grammar, n, maxNesting)
+	}
+	return nil
+}
+
 // nestingGuarded are the grammars the empty tree was measured on. Brackets mean
 // nothing to the others (html), where a real 563 KB page nests 742 deep.
 var nestingGuarded = map[string]bool{
-	"go": true, "php": true, "python": true, "javascript": true,
+	"php": true, "python": true, "javascript": true,
 	"typescript": true, "tsx": true, "gdscript": true,
 }
 
@@ -112,8 +121,8 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 	// The parse comes first: parseMemoryBudget and the timeout bound it, and
 	// only it tells brackets in a string from a cascade of unclosed ones.
 	if nestingGuarded[grammar] && t.RootNode().HasError() {
-		if n := nesting(src); n > maxNesting {
-			return nil, nil, fmt.Errorf("parser: %s: not parsed: syntax errors and brackets nested %d deep (limit %d)", grammar, n, maxNesting)
+		if err := CheckNesting(grammar, src); err != nil {
+			return nil, nil, err
 		}
 	}
 	return t, lang, nil

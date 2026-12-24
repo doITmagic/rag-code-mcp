@@ -361,7 +361,7 @@ Every package directory has its own README. Good starting points:
 | `~/.ragcode/bin/rag-code-mcp` | the server binary the installer copies |
 | `~/.ragcode/logs/ragcode.log` | the server log; rotated to `ragcode.log.1` |
 | `~/.ragcode/index/<collection>/` | the workspace index: `index.db` (plus SQLite's `index.db-wal` and `index.db-shm`), `state.json`, `index_status.json`, `index.lock`, `watch.lock` |
-| `~/.ragcode/roots.json` | the workspaces the server knows; `roots.json.lock` guards its updates; an unreadable file is kept as `roots.json.bad` |
+| `~/.ragcode/roots.json` | the workspaces the server knows (one missing from disk for 30 days is dropped and its index deleted); `roots.json.lock` guards its updates; an unreadable file is kept as `roots.json.bad` |
 | `~/.ragcode/llama/<tag>-<variant>/` | the downloaded `llama-server` with its libraries |
 | `~/.ragcode/models/` | the downloaded embedding model (`.gguf`) |
 | `~/.ragcode/run/` | one small record per running `llama-server`, so a server whose owner was killed can be removed |

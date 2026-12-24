@@ -80,6 +80,7 @@ graph TD
 | `watch_linux_test.go` | All roots share one inotify instance (nested roots both see an event, `Close` releases it); a watcher that cannot start is retried; an event overflow re-walks the tree so new directories are watched again. |
 | `iderules_fifo_test.go` | Build tag `unix`. A FIFO at `CLAUDE.md` is refused by `WriteIDERules` instead of blocking it, and `AGENTS.md` still gets the pointer. |
 | `prefix_test.go` | `Search` adds the model's query prefix. |
+| `missing_root_test.go` | Known roots that are not on disk: one log line, index and `roots.json` entry deleted after 30 days, kept when the root is back. |
 | `roots_bom_test.go` | A `roots.json` with a UTF-8 BOM is read and kept; an invalid one is moved to `roots.json.bad` before the new list is written. |
 | `unsure_root_test.go` | A subdirectory of a repository, a directory holding several projects and a subdirectory of a known root are refused with candidates; a confirmed or known root is not asked again. |
 | `windows_root_test.go` | Windows system directories refused as roots: `windowsSystemDir`, `wslWindowsSystemDir` and `wslBroadDir` (`/mnt`, a drive mount, the Windows user home seen from WSL) and `diskCase` (the on-disk spelling, on a temp dir) as pure functions on every OS, and through `validateRoot` on Windows only. |
@@ -223,6 +224,14 @@ next new root moves it to `roots.json.bad` (WARN) before writing a fresh
 list. The [tools](../tools/README.md) package (`rag_server_info`) and the
 uninstaller read it through the same `ReadRoots`.
 
+A known root that is not on disk at start-up is marked by an empty file
+`missing` in its index directory. Once the mark is 30 days old
+(`forgetAfter`), `Resume` deletes that index directory and drops the root from
+`roots.json`; the index is a cache, a later visit rebuilds it. A root that is
+back in between (a drive that was not mounted) loses the mark and keeps its
+index. A missing root without an index leaves `roots.json` at once. All
+missing roots share one log line per start.
+
 ---
 
 ## Job queue
@@ -330,7 +339,8 @@ process's lock nor an embedder or store outage drops its files.
 ### Catch-up on start (Resume)
 
 `Resume` opens every root in `roots.json` that still validates (others are
-logged and skipped). When `auto_index` is on and the root has an
+logged and skipped; missing ones are forgotten after 30 days, see
+[roots.json](#rootsjson)). When `auto_index` is on and the root has an
 `index_status.json` (it was indexed before), it queues a full incremental
 run, so edits made while the server was down are picked up; the mtime/size
 diff keeps it cheap. An interrupted run is completed this way, since
@@ -506,7 +516,8 @@ Keys from [internal/config](../internal/config/README.md):
 
 | Path | Writer |
 |------|--------|
-| `~/.ragcode/roots.json`, `~/.ragcode/roots.json.lock`, `~/.ragcode/roots.json.bad` (an unreadable `roots.json`, moved aside) | `registerRoot` |
+| `~/.ragcode/roots.json`, `~/.ragcode/roots.json.lock`, `~/.ragcode/roots.json.bad` (an unreadable `roots.json`, moved aside) | `registerRoot`; `Resume` when it forgets a missing root |
+| `~/.ragcode/index/<collection>/missing` | `Resume`, while the root is not on disk |
 | `<root>/.ragcode/RAGCODE.md`, `<root>/.ragcode/.gitignore` | `WriteIDERules` |
 | pointer line in the instruction files above | `WriteIDERules` |
 | `~/.ragcode/index/<collection>/watch.lock` | `startWatcher` (the watching leader holds it) |

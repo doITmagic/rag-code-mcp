@@ -464,6 +464,17 @@ func ReadRoots() ([]string, error) {
 }
 
 func (e *Engine) registerRoot(root string) error {
+	return e.editRoots(func(roots []string) []string {
+		if slices.Contains(roots, root) {
+			return roots
+		}
+		return append(roots, root)
+	})
+}
+
+// editRoots rewrites roots.json with what edit returns, when that has another
+// length.
+func (e *Engine) editRoots(edit func([]string) []string) error {
 	e.rootsMu.Lock()
 	defer e.rootsMu.Unlock()
 	// Other server processes rewrite the file too: without the file lock, two
@@ -491,13 +502,42 @@ func (e *Engine) registerRoot(root string) error {
 		}
 		e.log.Warn("engine: roots.json unreadable, kept as roots.json.bad", "err", err)
 	}
-	if slices.Contains(roots, root) {
+	n := len(roots)
+	if roots = edit(roots); len(roots) == n {
 		return nil
 	}
-	roots = append(roots, root)
 	slices.Sort(roots)
 	data, _ := json.MarshalIndent(roots, "", "  ")
 	return index.WriteAtomic(rootsPath(), data)
+}
+
+// forgetAfter is how long a known root may be missing before its index is
+// deleted. The index is a cache a later visit rebuilds, so the time only has
+// to outlast a drive that is unplugged or not mounted for a while.
+const forgetAfter = 30 * 24 * time.Hour
+
+// missingMark is the file whose mtime says since when root is missing.
+func missingMark(root string) string { return filepath.Join(index.Dir(root), "missing") }
+
+// forgetRoot marks a root that is not on disk as missing, and deletes its
+// index once the mark is older than forgetAfter. It reports whether the root
+// is to leave roots.json.
+func forgetRoot(root string) bool {
+	mark := missingMark(root)
+	fi, err := os.Stat(mark)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Dir(mark)); errors.Is(err, os.ErrNotExist) {
+			return true // never indexed: nothing to keep it for
+		}
+		_ = os.WriteFile(mark, nil, 0o644) // on failure the next start tries again
+		return false
+	}
+	if err != nil || time.Since(fi.ModTime()) < forgetAfter {
+		return false
+	}
+	// Windows keeps a file another server holds open: the root stays listed
+	// and the next start tries again.
+	return os.RemoveAll(filepath.Dir(mark)) == nil
 }
 
 // Resume opens every known root that still exists and, when auto_index is on,
@@ -509,10 +549,33 @@ func (e *Engine) Resume(ctx context.Context) {
 	if err != nil {
 		e.log.Warn("engine: roots.json unreadable, no known root resumed", "err", err)
 	}
+	var missing, forgotten []string
+	defer func() {
+		if len(missing) > 0 { // one line for all: an IDE may start hundreds of servers a day
+			e.log.Info("engine: known roots not on disk", "roots", missing)
+		}
+		if len(forgotten) > 0 {
+			e.log.Info("engine: roots not on disk for "+forgetAfter.String()+", index deleted", "roots", forgotten)
+			if err := e.editRoots(func(rs []string) []string {
+				return slices.DeleteFunc(rs, func(r string) bool { return slices.Contains(forgotten, r) })
+			}); err != nil {
+				e.log.Warn("engine: cannot update roots.json", "err", err)
+			}
+		}
+	}()
 	for _, root := range roots {
 		if ctx.Err() != nil {
 			return
 		}
+		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+			if forgetRoot(root) {
+				forgotten = append(forgotten, root)
+			} else {
+				missing = append(missing, root)
+			}
+			continue
+		}
+		os.Remove(missingMark(root))
 		w, err := e.Workspace(root)
 		if errors.Is(err, ErrClosed) {
 			return

@@ -620,13 +620,18 @@ func unpack(name, archive, dir string, pick func(base string) string) error {
 }
 
 // untar unpacks the picked regular files and symlinks of a .tar.gz or
-// .tar.bz2; a link may only name a sibling.
+// .tar.bz2; a link may only name another picked file.
 func untar(archive, dir string, pick func(string) string) error {
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	in := bufio.NewReader(f)
 	var plain io.Reader = bzip2.NewReader(in)
 	if magic, _ := in.Peek(3); string(magic) != "BZh" {
@@ -654,10 +659,11 @@ func untar(archive, dir string, pick func(string) string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			if h.Linkname != path.Base(h.Linkname) {
+			// ".." is its own base, but no file of the server
+			if h.Linkname != path.Base(h.Linkname) || pick(h.Linkname) == "" {
 				return fmt.Errorf("link %s points outside the archive directory", h.Name)
 			}
-			if err := os.Symlink(h.Linkname, dst); err != nil {
+			if err := root.Symlink(h.Linkname, base); err != nil {
 				return err
 			}
 		}

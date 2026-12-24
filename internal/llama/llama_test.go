@@ -185,7 +185,7 @@ func TestFetchRuntimeHTTPError(t *testing.T) {
 }
 
 func TestFetchRuntimeRefusesLinkOutside(t *testing.T) {
-	for _, link := range []string{"../../etc/passwd", "/etc/passwd", "sub/x"} {
+	for _, link := range []string{"../../etc/passwd", "/etc/passwd", "sub/x", "..", "."} {
 		arc := makeTarGz(t,
 			tarEntry{name: "d/" + exe("llama-server"), body: "s"},
 			tarEntry{name: "d/libevil.so.1", link: link})

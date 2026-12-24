@@ -88,7 +88,7 @@ func removeV1(ctx context.Context, home string, out io.Writer) {
 	}
 	others, _ := os.ReadDir(filepath.Join(share, "qdrant"))
 	for _, e := range others {
-		if !slices.Contains([]string{"collections", "aliases", "raft_state.json"}, e.Name()) {
+		if !slices.Contains([]string{"collections", "aliases", "raft_state.json", ".deleted"}, e.Name()) {
 			foreign = true
 			warn(out, "kept "+filepath.Join(share, "qdrant")+": "+e.Name()+" is not of RagCode v1")
 			break

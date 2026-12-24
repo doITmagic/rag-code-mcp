@@ -235,3 +235,16 @@ func TestRunRemovesV1KeepsAnotherQdrantLayout(t *testing.T) {
 	assert.DirExists(t, mine)
 	assert.Contains(t, out.String(), "storage is not of RagCode v1")
 }
+
+// Qdrant itself leaves .deleted beside the collections once one was deleted.
+func TestRunRemovesV1QdrantWithDeletedCollections(t *testing.T) {
+	home, _ := env(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".local", "share", "ragcode", "bin"), 0o755))
+	qdrant := filepath.Join(home, ".local", "share", "qdrant")
+	for _, d := range []string{"collections/ragcode-a", "aliases", ".deleted"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(qdrant, d), 0o755))
+	}
+	var out bytes.Buffer
+	require.NoError(t, Run(context.Background(), Options{SkipDownload: true, Yes: true, SkipIDE: true, Out: &out, srcDir: src(t)}), out.String())
+	assert.NoDirExists(t, qdrant, out.String())
+}

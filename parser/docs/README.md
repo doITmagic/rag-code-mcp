@@ -21,7 +21,7 @@ bytes it is given and never reads another file.
 |-----------|--------|---------------------------------|
 | `.md`, `.mdx`, `.markdown` | headings | there is no heading |
 | `.rst` | underlined titles | there is no title |
-| `.json` | keys | a key or value does not decode, there are comments, or the top level is not an object with keys |
+| `.json` | keys | it does not decode to the end, there are comments, or the top level is not an object with keys |
 | `.yaml`, `.yml` | keys | the first document is invalid, or no document is a mapping |
 | `.toml` | tables and keys | there is no table or key |
 | `.txt` | 200-line windows | |
@@ -49,7 +49,8 @@ of the file.
 Lines inside fenced blocks, or indented by more than three spaces, are not
 headings. A closing `#` is removed only after a space: `Guide #` becomes
 `Guide`, and `C#` stays `C#`. Text before the first heading becomes a chunk
-named after the file.
+named after the file. YAML front matter belongs to that text: a `# comment` in it
+is no heading.
 
 A section over 400 lines is split into `Name (1/3)`, `Name (2/3)` and so on.
 Every part keeps the heading as its signature.
@@ -58,12 +59,11 @@ Each local link adds an `imports` relation to the section that contains it,
 not to the parent sections. The target is the module of the linked file
 (`specs/spec`) when that file is inside the root and has one of the extensions
 above. For any other local link the target is empty. Images, anchors (`#x`),
-absolute paths (`/x`) and anything with a `:` are skipped.
+absolute paths (`/x`), anything with a `:` and links inside fenced blocks are
+skipped.
 
-The target names a file, not a chunk, so the indexer normally stores the relation
-without linking it. It links only when the path happens to match the qualified
-name of a symbol. A link to `api/server.md` can then point at a function `server`
-in a module `api`.
+The target names a file, not a chunk, so the indexer stores the relation without
+linking it to a symbol.
 
 ### Example
 
@@ -145,18 +145,13 @@ window takes the name of the file. Several are named `stem (1/3)`,
 ## Known limitations visible in the code
 
 - Markdown headings underlined with `===` or `---` are not recognized.
-- Front matter is read as text, so a `# comment` in it becomes a heading.
-- Markdown links inside fenced blocks count as links. Reference links
-  (`[text][ref]`) do not.
-- JSON cut off after a complete member still gives its keys, and text after the
-  top-level object is ignored.
+- TOML front matter (`+++`) is read as text, so a `# comment` in it becomes a
+  heading.
+- Reference links (`[text][ref]`) do not count as links.
 - The TOML scanner reads line by line. A line `k = v` inside a multi-line
-  string is taken for a key. A row `[1, 2]` of a nested array without a
-  trailing comma is taken for a table, which then owns the keys after it.
+  string is taken for a key.
 - A one-line YAML mapping gives every key up to 16 KiB of that line.
-- reST titles underlined with backticks are not recognized. Lengths are
-  compared in bytes, so a title with accented letters needs an underline
-  longer than the text.
+- reST titles underlined with backticks are not recognized.
 
 ## Files
 

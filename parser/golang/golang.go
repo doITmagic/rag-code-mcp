@@ -5,6 +5,7 @@ package golang
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,14 +63,16 @@ type file struct {
 
 	fwPkgs map[string]*framework // local import name -> the router of that import
 	// top-level vars and struct field names of a router type or set from a
-	// router constructor: the receivers a route may have besides locals.
-	routerVars, routerFields map[string]bool
+	// router constructor, with their framework (nil when two structs disagree on
+	// a field name): the receivers a route may have besides locals.
+	routerVars, routerFields map[string]*framework
 	consts                   map[string]string // top-level string consts: a route path may name one
 	declLocals               map[string]bool   // locals of the declaration whose routes are read
 }
 
 // Analyze parses one Go file. Malformed input yields whatever declarations
-// tree-sitter could recover; only a parser failure returns an error.
+// tree-sitter could recover; an error means a parser failure or a break that
+// left none of them.
 func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	tree, lang, err := parser.ParseTree("go", f.Source)
 	if err != nil {
@@ -85,7 +88,7 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 		values:  map[string]bool{},
 		fields:  map[string]bool{},
 		test:    strings.HasSuffix(f.Path, "_test.go"),
-		fwPkgs:  map[string]*framework{}, routerVars: map[string]bool{}, routerFields: map[string]bool{},
+		fwPkgs:  map[string]*framework{}, routerVars: map[string]*framework{}, routerFields: map[string]*framework{},
 		consts:     map[string]string{},
 		valueRels:  map[uint32]parser.Relation{},
 		fieldTypes: map[string]map[string]string{},
@@ -119,10 +122,14 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 			}
 			parser.Walk(n, func(c *gotreesitter.Node) bool {
 				if c.Type(lang) == "field_declaration" {
-					router := fc.routerType(parser.Field(c, lang, "type")) != nil
+					fw := fc.routerType(parser.Field(c, lang, "type"))
 					for _, name := range fc.names(c) {
 						fc.fields[name] = true
-						fc.routerFields[name] = fc.routerFields[name] || router
+						if old, dup := fc.routerFields[name]; dup && fw != nil && old != fw {
+							fc.routerFields[name] = nil
+						} else if fw != nil {
+							fc.routerFields[name] = fw
+						}
 					}
 				}
 				return true
@@ -130,11 +137,16 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 		case "var_declaration", "const_declaration":
 			for _, spec := range fc.specs(n, "var_spec", "const_spec") {
 				v := parser.NamedChildren(parser.Field(spec, lang, "value"))
-				router := fc.routerType(parser.Field(spec, lang, "type")) != nil || len(v) == 1 && fc.newRouter(v[0]) != nil
+				fw := fc.routerType(parser.Field(spec, lang, "type"))
+				if fw == nil && len(v) == 1 {
+					fw = fc.newRouter(v[0])
+				}
 				names := fc.names(spec)
 				for _, name := range names {
 					fc.values[name] = true
-					fc.routerVars[name] = fc.routerVars[name] || router
+					if fw != nil {
+						fc.routerVars[name] = fw
+					}
 				}
 				if s, ok := fc.stringLit(v); ok && n.Type(lang) == "const_declaration" && len(names) == 1 {
 					fc.consts[names[0]] = s
@@ -169,6 +181,11 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 			syms = fc.appendValues(syms, n, "var_spec", parser.KindVariable)
 		case "const_declaration":
 			syms = fc.appendValues(syms, n, "const_spec", parser.KindConstant)
+		}
+	}
+	if len(syms) == 0 {
+		if err := parser.Swallowed("go", root, lang, "func", "type", "var", "const"); err != nil {
+			return nil, err
 		}
 	}
 	if len(fc.routers) > 0 && !fc.test { // a test's router setup is no route of the app
@@ -239,6 +256,15 @@ func (fc *file) specs(decl *gotreesitter.Node, kinds ...string) []*gotreesitter.
 	return out
 }
 
+// lone is the node of a declaration's only spec: the declaration itself, or
+// the spec when it stands in parentheses, as in a longer group.
+func (fc *file) lone(decl, spec *gotreesitter.Node) *gotreesitter.Node {
+	if bytes.IndexByte(fc.src[decl.StartByte():spec.StartByte()], '(') >= 0 {
+		return spec
+	}
+	return decl
+}
+
 // base builds the symbol shared fields from the node that holds the whole
 // declaration text.
 func (fc *file) base(n *gotreesitter.Node, name string, kind parser.Kind, owner string) parser.Symbol {
@@ -307,7 +333,7 @@ func (fc *file) appendTypes(syms []parser.Symbol, decl *gotreesitter.Node) []par
 		}
 		node := spec
 		if len(specs) == 1 {
-			node = decl
+			node = fc.lone(decl, spec)
 		}
 		kind := parser.KindType
 		typ := parser.Field(spec, fc.lang, "type")
@@ -318,6 +344,9 @@ func (fc *file) appendTypes(syms []parser.Symbol, decl *gotreesitter.Node) []par
 			kind = parser.KindInterface
 		}
 		s := fc.base(node, name, kind, "")
+		if s.Doc == "" && len(specs) == 1 { // the comment above a group of one is about it
+			s.Doc = fc.docAbove(decl)
+		}
 		rels, elems := fc.relations(spec, "", "")
 		s.Relations = rels
 		var methods []parser.Symbol // no relations: the interface symbol holds its type uses once
@@ -338,7 +367,7 @@ func (fc *file) appendValues(syms []parser.Symbol, decl *gotreesitter.Node, spec
 		names := fc.names(spec)
 		node := spec
 		if len(specs) == 1 {
-			node = decl
+			node = fc.lone(decl, spec)
 		}
 		rels, _ := fc.relations(spec, "", "")
 		for _, name := range names {
@@ -346,6 +375,9 @@ func (fc *file) appendValues(syms []parser.Symbol, decl *gotreesitter.Node, spec
 				continue
 			}
 			s := fc.base(node, name, kind, "")
+			if s.Doc == "" && len(specs) == 1 {
+				s.Doc = fc.docAbove(decl)
+			}
 			s.Relations = rels
 			syms = append(syms, s)
 		}

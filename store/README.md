@@ -146,8 +146,6 @@ run when the count changes, because the new file may hold anything.
 `Memory` is safe for concurrent use and scans every point on each call. It
 follows the same rules as `SQLite`, but a test may notice these differences:
 
-- When an `Upsert` contains a vector of the wrong size, the items before it
-  stay stored. `SQLite` rejects the whole batch.
 - `ByFile` returns the symbols in random order. `SQLite` orders them by id.
 - `Reopens` does not exist.
 

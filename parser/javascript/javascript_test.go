@@ -1027,3 +1027,61 @@ func TestBarrelWithManyStarExports(t *testing.T) {
 	}
 	assert.Equal(t, []string{"src/hooks/use001.use001", "src/hooks/use130.use130"}, got)
 }
+
+// A function or class declared inside a function hides the import of its
+// name: calling it names no symbol. A shadowing parameter leaves new and JSX
+// without a target, as it does calls.
+func TestNestedDeclarationsAndLocalsHideImports(t *testing.T) {
+	syms := analyze(t, "a.tsx", `import { go, Foo, Bar, Baz } from './x';
+export function h() { function go() {} class Bar {} go(); new Bar(); new Foo(); }
+export function p(Foo: any) { new Foo(); return <Foo.Item><Baz/></Foo.Item>; }
+`)
+	got := map[string][]string{}
+	for _, s := range syms {
+		for _, r := range s.Relations {
+			got[s.Name] = append(got[s.Name], string(r.Kind)+" "+r.TargetName+"="+r.TargetQualifiedName)
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"h": {"uses_type Foo=x.Foo"},
+		"p": {"uses_type Foo=", "uses_type Item=", "uses_type Baz=x.Baz"},
+	}, got)
+}
+
+// Function-valued class fields are methods in both grammars.
+func TestClassFieldFunctions(t *testing.T) {
+	for _, f := range []string{"f.jsx", "f.ts"} {
+		syms := analyze(t, f, "class A { fld = () => go(); static s = function () {}; #p = () => 1; n = 1; m() {} }\nfunction go() {}\n")
+		assert.Equal(t, "f.go", rel(t, find(t, syms, "f.A.fld"), parser.RelCall, "go").TargetQualifiedName, f)
+		find(t, syms, "f.A.s")
+		find(t, syms, "f.A.m")
+		assert.False(t, find(t, syms, "f.A.#p").Exported)
+		assert.Len(t, syms, 6, f)
+	}
+}
+
+// Any require of a string makes a file a CommonJS module, however its result
+// is used; AMD's require([...], fn) does not.
+func TestRequireChainIsCommonJS(t *testing.T) {
+	for src, global := range map[string]string{
+		"const fs = require('fs').promises;":   "",
+		"const app = require('express')();":    "",
+		"const { a } = require('./a').b.c(1);": "",
+		"require('./setup');":                  "",
+		"require('dotenv').config();":          "",
+		"require(['a'], function (a) {});":     "true",
+		"const x = notRequire('fs').promises;": "true",
+	} {
+		s := find(t, analyze(t, "a.js", src+"\nfunction top1() {}\n"), "a.top1")
+		assert.Equal(t, global, s.Metadata["global"], src)
+	}
+}
+
+// window.show = g of a const function g is a global like that of a declared g.
+func TestWindowAliasOfConstFunction(t *testing.T) {
+	syms := analyze(t, "a.js", "const g = () => {}; window.show = g; const n = 1; window.num = n;")
+	s := find(t, syms, "a.show")
+	assert.Equal(t, "true", s.Metadata["global"])
+	assert.Equal(t, "a.g", rel(t, s, parser.RelCall, "g").TargetQualifiedName)
+	assert.Len(t, syms, 3)
+}

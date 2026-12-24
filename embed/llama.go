@@ -216,6 +216,9 @@ func (l *Llama) Status() Status {
 	l.stMu.Lock()
 	state, lastErr := l.state, l.lastErr
 	l.stMu.Unlock()
+	if s := l.up.Load(); state == "running" && s != nil && s.exited() {
+		state = "" // it died on its own: the next call starts another
+	}
 	switch {
 	case state != "":
 		s.State = state

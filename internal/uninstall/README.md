@@ -20,7 +20,7 @@ v1 and the v2 pre-releases created.
 graph LR
     I[cmd/rag-code-install] -->|Run| UN[uninstall]
     S[cmd/rag-code-mcp] -->|Run, Binary, Ollama steps| UN
-    IN[internal/install] -->|Binary, StopProcess, Ollama steps| UN
+    IN[internal/install] -->|Ask, Mark, Binary, StopProcess, Ollama steps| UN
     UN -->|HomeDir| CFG[internal/config]
     UN -->|Targets, Remove| IDE[internal/idepaths]
     UN -->|ReadRoots, PointerFiles, IDEPointer| ENG[engine]
@@ -47,9 +47,22 @@ graph LR
 `Options.Docker` also removes the containers of earlier versions. `In` and `Out`
 default to stdin and stdout.
 
-A step that cannot be done prints a warning and the run continues. `Run` returns
-an error only when it needs an answer and `In` is closed. The client entries are
-already gone by then, but `~/.ragcode` is still there.
+A step that cannot be done prints a warning and the run continues. All questions
+come before the first change. `Run` returns an error only when it needs an answer
+and `In` is closed or the context is cancelled (Ctrl+C). Nothing is changed then.
+A context cancelled after the questions does not stop the run.
+
+### `Ask(ctx, in, out, question) (string, error)`
+
+Prints the question and returns the answer in lower case. The installer uses it
+too. A cancelled context ends the wait. On a Windows console Ctrl+C also ends the
+read as if the input were closed, so after a failed read `Ask` waits up to half a
+second for the cancellation.
+
+### `Mark(w, color, s) string`
+
+Colours the sign in front of a message, for this package and the installer. Only
+a terminal gets colours, and none when `NO_COLOR` is set.
 
 ### `Binary(home string) string`
 
@@ -106,11 +119,11 @@ are terminated, with up to 5 seconds of waiting for each.
 
 ```mermaid
 flowchart TD
-    A[StopProcess ~/.ragcode/bin/rag-code-mcp<br/>and the llama-server of each runtime variant] --> B[idepaths: Remove ragcode from every client]
+    Q[ask for each root/.ragcode, unless -y] --> A[StopProcess ~/.ragcode/bin/rag-code-mcp<br/>and the llama-server of each runtime variant] --> B[idepaths: Remove ragcode from every client]
     B --> C[for each root in ~/.ragcode/roots.json]
     C --> C1[strip pointer line from instruction files]
     C1 --> C2{root/.ragcode exists?}
-    C2 -- yes --> C3[ask unless -y, then delete]
+    C2 -- yes --> C3[delete if the answer was yes or -y]
     C --> D[delete ~/.ragcode, with safety check]
     D --> E[strip PATH pair from .bashrc and .zshrc]
     E --> F{-docker?}
@@ -141,8 +154,8 @@ For each workspace two things are removed:
   resolves outside the workspace. Anything else that is not a regular file is
   skipped too, because reading a FIFO would block forever.
 - The directory `<root>/.ragcode`. Without `Yes` the user is asked
-  `Remove <dir>? [y/N]`. Answering no keeps the directory, but the pointer lines
-  are already gone.
+  `Remove <dir>? [y/N]` at the start of the run. Answering no keeps the
+  directory, but the pointer lines are still removed.
 
 ### Global directory
 
@@ -196,7 +209,8 @@ go test ./internal/uninstall/
 The tests run against a temporary `HOME`. Those that need shell scripts, such as
 the fake `docker`, skip on Windows. Three files have build tags: `fifo_test.go`
 (`unix`), `stop_unix_test.go` (`!windows`) and `stop_windows_test.go`
-(`windows`). `zz_verify_test.go` covers damaged input, a closed stdin and the
+(`windows`). `prompt_test.go` covers Ctrl+C at a question and the colours.
+`zz_verify_test.go` covers damaged input, a closed stdin and the
 protection of a custom `RAGCODE_HOME`.
 
 ## See also

@@ -55,7 +55,7 @@ contains it. A `uid://` path cannot be mapped and gives an empty target.
 | `extends X` without a `class_name` | `class`, named after the file | |
 | `func f()`, `func _init()` in the script | `function` | |
 | `func f()` in an inner class | `method` | |
-| `class Inner extends Node:` | `class` | |
+| `class Inner extends Node:` | `class` | `gd=inner` |
 | `signal died(reason)` | `variable` | `gd=signal` |
 | `var x` | `variable` | `export=true`, `onready=true` |
 | `const MAX = 5` | `constant` | |
@@ -198,10 +198,11 @@ Links that fail:
 - A scene connection to a script with a `class_name` stays unresolved. The
   target is `res://x/y.method`, but the symbol is `res://x/y.Player.method`.
 - A relation that names a script by path (`extends "res://x.gd"`, an attached
-  script) goes to the one top-level class of that module. An inner class counts
-  as top-level too, so a script that has one makes the link `ambiguous`.
+  script) goes to the class of the script. A script with neither `class_name` nor
+  `extends` has no class symbol, so the link stays unresolved.
 
-A script broken by a syntax error can give no symbols and no error.
+A script broken by a syntax error keeps the symbols tree-sitter recovered. If
+there are none, the file is reported as failed.
 
 ## Files
 

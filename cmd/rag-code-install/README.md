@@ -52,16 +52,17 @@ dist/rag-code-install -y -skip-download -skip-ide
 dist/rag-code-install -uninstall -y -docker   # remove everything, and old containers
 ```
 
+Ctrl+C at a prompt ends the program with exit code 1, and nothing is changed.
+With `-uninstall`, closing the input (Ctrl+D on an empty line) does the same.
+The answer `n` there keeps only that workspace's `.ragcode`, and `~/.ragcode` is
+still deleted.
+
+The output has colours only on a terminal, and not when `NO_COLOR` is set.
+
 ## Known limitations
 
-Ctrl+C cancels the context but does not end the program. A running download
-stops, and the remaining steps still run. At a prompt Ctrl+C has no visible
-effect: the program keeps waiting, and Enter then accepts the default answer.
-
-- To refuse the replacement of an installed server, answer `n`.
-- With `-uninstall`, the answer `n` keeps only that workspace's `.ragcode`, and
-  `~/.ragcode` is still deleted. Closing the input (Ctrl+D on an empty line)
-  stops the run before that.
+Outside a prompt Ctrl+C does not end the program. A running download stops, and
+the remaining steps still run.
 
 ## See also
 

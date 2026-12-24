@@ -53,3 +53,31 @@ export function load() { return api.read(); }
 		assert.Equal(t, parser.ResolutionExact, r.Resolution, c.why)
 	}
 }
+
+// './decl' names decl.d.ts when no decl.ts or decl.js declares the name.
+func TestResolveDeclarationFileImport(t *testing.T) {
+	parser.Register(realJS)
+	e := newEnv(t)
+	decl := e.write(t, "decl.d.ts", "export interface T {}\nexport default class D {}\n")
+	e.write(t, "both.d.ts", "export function f(): void;\n")
+	both := e.write(t, "both.js", "export function f() {}\n")
+	use := e.write(t, "use.ts", "import D, { T } from './decl';\nimport { f } from './both';\nexport function g(a: T) { new D(); f(); }\n")
+	check := func(t *testing.T) {
+		got := map[string]parser.Relation{}
+		for _, r := range e.symbols(t, use)["g"].Relations {
+			got[r.TargetName] = r
+		}
+		for name, want := range map[string]string{"T": e.symbols(t, decl)["T"].ID, "D": e.symbols(t, decl)["D"].ID, "f": e.symbols(t, both)["f"].ID} {
+			assert.Equal(t, want, got[name].TargetID, name)
+			assert.Equal(t, parser.ResolutionExact, got[name].Resolution, name)
+		}
+	}
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	t.Run("full run", check)
+
+	e.write(t, "decl.d.ts", "\nexport interface T {}\nexport default class D {}\n")
+	_, err = e.run(t, func(o *Options) { o.Files = []string{decl} })
+	require.NoError(t, err)
+	t.Run("files run", check)
+}

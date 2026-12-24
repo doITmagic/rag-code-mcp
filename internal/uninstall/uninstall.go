@@ -77,7 +77,8 @@ func Binary(home string) string {
 }
 
 // Run uninstalls everything. Steps that cannot be done (service down, IDE
-// absent) are reported and skipped; only reading stdin can fail Run.
+// absent) are reported and skipped. Every question is asked before anything is
+// changed; only reading the answers can fail Run.
 func Run(ctx context.Context, o Options) error {
 	if o.Out == nil {
 		o.Out = os.Stdout
@@ -86,6 +87,22 @@ func Run(ctx context.Context, o Options) error {
 		o.In = os.Stdin
 	}
 	home := config.HomeDir()
+	in := bufio.NewReader(o.In)
+	rs, rootsErr := engine.ReadRoots()
+	remove := map[string]bool{} // roots whose .ragcode goes
+	for _, root := range rs {
+		dir := filepath.Join(root, ".ragcode")
+		if _, err := os.Stat(dir); err != nil || o.Yes {
+			remove[root] = o.Yes
+			continue
+		}
+		a, err := Ask(ctx, in, o.Out, "Remove "+dir+"? [y/N]: ")
+		if err != nil {
+			return fmt.Errorf("uninstall: read answer: %w", err)
+		}
+		remove[root] = a == "y" || a == "yes"
+	}
+
 	step(o.Out, "Stopping rag-code-mcp processes")
 	StopProcess(ctx, Binary(home))
 	for _, p := range llama.ServerPaths(home) {
@@ -105,10 +122,8 @@ func Run(ctx context.Context, o Options) error {
 	}
 
 	step(o.Out, "Removing per-workspace data")
-	in := bufio.NewReader(o.In)
-	rs, err := engine.ReadRoots()
-	if err != nil {
-		warn(o.Out, err.Error()+": per-workspace .ragcode folders are not removed")
+	if rootsErr != nil {
+		warn(o.Out, rootsErr.Error()+": per-workspace .ragcode folders are not removed")
 	}
 	for _, root := range rs {
 		for _, p := range engine.PointerFiles(root) {
@@ -117,18 +132,8 @@ func Run(ctx context.Context, o Options) error {
 			}
 		}
 		dir := filepath.Join(root, ".ragcode")
-		if _, err := os.Stat(dir); err != nil {
+		if _, err := os.Stat(dir); err != nil || !remove[root] {
 			continue
-		}
-		if !o.Yes {
-			fmt.Fprintf(o.Out, "Remove %s? [y/N]: ", dir)
-			line, err := in.ReadString('\n')
-			if err != nil && line == "" {
-				return fmt.Errorf("uninstall: read answer: %w", err)
-			}
-			if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
-				continue
-			}
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			warn(o.Out, err.Error())
@@ -182,6 +187,36 @@ func Run(ctx context.Context, o Options) error {
 	}
 	ok(o.Out, "RagCode MCP uninstalled")
 	return nil
+}
+
+// Ask prints question and returns the line typed on in, trimmed and in lower
+// case. A cancelled ctx (Ctrl+C) ends the wait with its error; the read itself
+// cannot be stopped, so in must not be used again then.
+func Ask(ctx context.Context, in *bufio.Reader, out io.Writer, question string) (string, error) {
+	fmt.Fprint(out, question)
+	var line string
+	var err error
+	done := make(chan struct{})
+	go func() { line, err = in.ReadString('\n'); close(done) }()
+	select {
+	case <-ctx.Done():
+	case <-done:
+		if err != nil {
+			// On a Windows console Ctrl+C also ends the read like a closed input, maybe before ctx is cancelled.
+			select {
+			case <-ctx.Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintln(out)
+		return "", ctx.Err()
+	}
+	if line != "" {
+		err = nil // a last line without a newline is an answer
+	}
+	return strings.ToLower(strings.TrimSpace(line)), err
 }
 
 // StopProcess terminates every running instance of binary except this
@@ -301,9 +336,20 @@ func stripPath(rc, binDir string) error {
 	return os.WriteFile(rc, []byte(strings.Join(kept, "\n")), 0o644)
 }
 
-func step(w io.Writer, s string) { fmt.Fprintf(w, "\033[0;34m==>\033[0m %s\n", s) }
-func ok(w io.Writer, s string)   { fmt.Fprintf(w, "\033[0;32m✓\033[0m %s\n", s) }
-func warn(w io.Writer, s string) { fmt.Fprintf(w, "\033[1;33m!\033[0m %s\n", s) }
+// Mark returns s in the ANSI color when w is a terminal and NO_COLOR is not
+// set, else s alone.
+func Mark(w io.Writer, color, s string) string {
+	if f, ok := w.(*os.File); ok && os.Getenv("NO_COLOR") == "" {
+		if st, err := f.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+			return "\033[" + color + "m" + s + "\033[0m"
+		}
+	}
+	return s
+}
+
+func step(w io.Writer, s string) { fmt.Fprintf(w, "%s %s\n", Mark(w, "0;34", "==>"), s) }
+func ok(w io.Writer, s string)   { fmt.Fprintf(w, "%s %s\n", Mark(w, "0;32", "✓"), s) }
+func warn(w io.Writer, s string) { fmt.Fprintf(w, "%s %s\n", Mark(w, "1;33", "!"), s) }
 
 // ErrNoDocker says RemoveOllama could not ask Docker: it is not on PATH or
 // the daemon did not answer.

@@ -69,8 +69,7 @@ Some behaviour is easy to trip over:
 - A list in the file replaces the default list. To add one directory to
   `exclude_patterns`, repeat the others. An empty `exclude_patterns:` turns
   off all exclusions by name except hidden directories.
-- Durations need a unit: `30m`, `1s`. A bare `0` works for `embed_idle_stop`
-  only. For `watch_debounce` write `0s`.
+- Durations need a unit: `30m`, `1s`. Only `0` works without one.
 - Numbers must not be negative.
 - `embed_threads`, `embed_model` and `llama_server` are commented out in
   `default.yaml`. The file would otherwise pin the CPU count or a path of the
@@ -139,9 +138,8 @@ memory, lower `embed_max_tokens` as well.
 The environment wins over the file, and the server's `-log-level` flag wins
 over both. An empty variable changes nothing.
 
-`RAGCODE_ALLOWED_PATHS` is an exception to watch for: a value with only
-separators or spaces is not empty. It clears the list from the file, and with
-it the restriction.
+A `RAGCODE_ALLOWED_PATHS` that holds only separators or spaces is refused and the
+server does not start, because an empty list would allow every path.
 
 ## Key functions
 
@@ -169,8 +167,8 @@ you change a field by hand, as the server does for `-log-level`.
 
 Hides the password in a `user:password@` URL. Use it for `update_source` in
 every message and log line. In a mistyped URL that cannot be parsed, it hides
-everything before the last `@`. A token written as the user name, as in
-`https://<token>@host`, is not hidden.
+everything before the last `@`. A user name without a password is hidden too,
+since it is often a token, as in `https://<token>@host`.
 
 ### `NewLogger(level string, w io.Writer) *slog.Logger`
 
@@ -187,9 +185,7 @@ limit in between.
 Several server processes write to the same file, and any of them may rotate
 it. Before each write, the writer checks that the path still leads to the file
 it holds open, and reopens it if not. Otherwise it would go on writing to the
-renamed backup. This does not cover a log file that was deleted and not created
-again: a running server keeps writing to the deleted file, and those lines are
-lost. Restart the server after deleting the log.
+renamed backup. A log file that was deleted is created again the same way.
 
 On Windows, a file that another process holds open cannot be renamed. The two
 moments of rotation handle this differently:

@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/odvcencio/gotreesitter"
 
@@ -67,7 +69,7 @@ func (htmlAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 // reHandler matches an inline event handler attribute (onclick="..."),
 // reCall a plain call in its code: not a member (`.f(`), not a keyword.
 var (
-	reHandler  = regexp.MustCompile(`(?i)\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	reHandler  = regexp.MustCompile(`(?i)\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))`)
 	reCall     = regexp.MustCompile(`(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*\(`)
 	reComment  = regexp.MustCompile(`(?s)<!--.*?-->`)
 	reGoAction = regexp.MustCompile(`\{\{.*?\}\}`)
@@ -92,6 +94,12 @@ func (c *htmlCtx) handlers() {
 		from, to := m[2], m[3]
 		if from < 0 {
 			from, to = m[4], m[5]
+		}
+		if from < 0 { // without quotes the same text in a script or in prose is no attribute
+			from, to = m[6], m[7]
+			if tag := bytes.LastIndexAny(c.f.Source[:m[0]], "<>"); tag < 0 || c.f.Source[tag] != '<' || !unicode.IsLetter(rune(c.f.Source[tag+1])) {
+				continue
+			}
 		}
 		code := reGoAction.ReplaceAllLiteral(c.f.Source[from:to], []byte("0")) // resolveError({{.ID}})
 		code = reString.ReplaceAllLiteral(code, []byte(`""`))
@@ -222,7 +230,7 @@ func (c *htmlCtx) addImport(ref string, n *gotreesitter.Node) {
 
 // reAction matches the actions that open or close a scope, plus template
 // calls, capturing the keyword and the quoted name when present.
-var reAction = regexp.MustCompile(`\{\{-?\s*(define|block|template|range|if|with|end)\b(?:\s+"([^"]*)")?[^}]*\}\}`)
+var reAction = regexp.MustCompile(`\{\{-?\s*(define|block|template|range|if|with|end)\b(?:\s+(?:"([^"]*)"|` + "`([^`]*)`" + `))?[^}]*\}\}`)
 
 type action struct {
 	kw, name   string
@@ -238,6 +246,8 @@ func (c *htmlCtx) goTemplates() {
 		a := action{kw: string(c.f.Source[m[2]:m[3]]), start: m[0], end: m[1]}
 		if m[4] >= 0 {
 			a.name = string(c.f.Source[m[4]:m[5]])
+		} else if m[6] >= 0 {
+			a.name = string(c.f.Source[m[6]:m[7]])
 		}
 		if (a.kw == "define" || a.kw == "block") && a.name != "" {
 			defined[a.name] = true

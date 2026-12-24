@@ -35,7 +35,7 @@ func removeV1(ctx context.Context, home string, out io.Writer) {
 		return
 	}
 	step(out, "Removing RagCode v1 (its indexes are not compatible with v2; projects are indexed again)")
-	// The v1 Ollama container is removed by Run through uninstall.RemoveOllama.
+	// The v1 Ollama container is removed by removeOllama, which Run calls after this.
 	_ = exec.CommandContext(ctx, "docker", "rm", "-f", "ragcode-qdrant").Run()
 
 	removeV1IDE(home, v1ConfigDir(runtime.GOOS, home), out)

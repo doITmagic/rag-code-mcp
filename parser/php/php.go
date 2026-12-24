@@ -19,7 +19,8 @@ func (analyzer) Language() string     { return "php" }
 func (analyzer) Extensions() []string { return []string{".php", ".blade.php"} }
 
 // Analyze parses one PHP or Blade file. Malformed input yields the
-// declarations tree-sitter could still recover, never an error.
+// declarations tree-sitter could still recover; an error means a parser
+// failure or a break that left none of them.
 func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	if strings.HasSuffix(strings.ToLower(f.Path), ".blade.php") {
 		return parser.Finalize(f, blade(f)), nil
@@ -776,9 +777,10 @@ func (c *collector) method(n *gotreesitter.Node, owner string, props map[string]
 func (c *collector) call(n *gotreesitter.Node, sym *parser.Symbol, owner string) {
 	kind, track := parser.RelCall, false // track: plain and static calls feed the framework pass
 	var recv, recvFQN, name, target string
-	viewCall := false // view('x') or View::make('x')
-	routeRef := false // route('x'), to_route('x'), redirect()->route('x'), URL::route('x')
-	at := n           // the node whose line the relation takes
+	viewCall := false    // view('x') or View::make('x')
+	var chain *routeInfo // of Route::middleware('auth')->get(...): what the chain sets
+	routeRef := false    // route('x'), to_route('x'), redirect()->route('x'), URL::route('x')
+	at := n              // the node whose line the relation takes
 	switch n.Type(c.lang) {
 	case "function_call_expression":
 		track = true
@@ -833,6 +835,10 @@ func (c *collector) call(n *gotreesitter.Node, sym *parser.Symbol, owner string)
 		}
 		if name == "group" {
 			c.fluentGroup(n)
+		} else if chainedVerbs[name] {
+			if ri, ok := c.routeChain(n, true); ok {
+				chain, track, recv = &ri, true, "Route"
+			}
 		}
 		// A Mailable's $this->view('x') / ->markdown('x'), also a
 		// MailMessage's or response()->view('x'): the template rendered.
@@ -902,6 +908,13 @@ func (c *collector) call(n *gotreesitter.Node, sym *parser.Symbol, owner string)
 		if isRouteRecv(recv, recvFQN) {
 			rc.route = c.routeInfo(n, name, pos, owner)
 			rc.route.name += c.names[n.StartByte()] // 'as' => 'users.' then ->name('index'): users.index
+		}
+		if chain != nil {
+			// The chain's prefix, namespace and controller apply as those of a
+			// group around the route, which starts at its arguments to lie inside.
+			c.calls = append(c.calls, rawCall{recv: recv, name: "group", from: rc.from, to: rc.to,
+				route: routeInfo{prefix: chain.prefix, ns: chain.ns, ctrlFQN: chain.ctrlFQN}})
+			rc.from, rc.route.name = c.field(n, "arguments").StartByte(), chain.name+rc.route.name
 		}
 		c.calls = append(c.calls, rc)
 	}

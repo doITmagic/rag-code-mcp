@@ -55,6 +55,9 @@ func script(f parser.File) ([]parser.Symbol, error) {
 	sc := scope{owner: className, defs: c.declared(root), base: c.baseName(extNode)}
 	var syms []parser.Symbol
 	c.collect(root, sc, classNode, extNode, &syms)
+	if len(syms) == 0 {
+		return nil, parser.Swallowed("gdscript", root, lang, "func", "class", "class_name")
+	}
 	return syms, nil
 }
 
@@ -167,6 +170,7 @@ func (c *scriptCtx) collect(body *gotreesitter.Node, sc scope, classNode, extNod
 			}
 		case "class_definition":
 			s.Name, s.Kind, s.Owner, s.Signature = c.name(n), parser.KindClass, "", c.header(n, "class_body")
+			s.Metadata = map[string]string{"gd": "inner"} // the script's path does not name it
 			if e := c.child(n, "extends_statement"); e != nil {
 				s.Relations = []parser.Relation{c.extendsRel(e)}
 			}

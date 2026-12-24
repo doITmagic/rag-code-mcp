@@ -68,6 +68,12 @@ func jsonObject(src []byte, base int) ([]jsonEntry, error) {
 		end := int(dec.InputOffset())
 		out = append(out, jsonEntry{key: key, keyStart: base + keyStart, valStart: base + end - len(raw), end: base + end, raw: raw})
 	}
+	if _, err := dec.Token(); err != nil { // the closing brace: cut off without it
+		return out, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return out, errors.New("text after the JSON object")
+	}
 	return out, nil
 }
 
@@ -181,6 +187,28 @@ var (
 	tomlKey   = regexp.MustCompile(`^\s*("[^"]*"|'[^']*'|[A-Za-z0-9_.-]+)\s*=`)
 )
 
+// tomlOpen is how many more [ than ] the line has outside strings and comments.
+func tomlOpen(line string) int {
+	n := 0
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; c {
+		case '#':
+			return n
+		case '[':
+			n++
+		case ']':
+			n--
+		case '"', '\'':
+			for i++; i < len(line) && line[i] != c; i++ {
+				if c == '"' && line[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return n
+}
+
 // toml is a line scanner: [table] and [[table]] headers become chunks, keys
 // become chunks owned by the current table. A key spans to the line before
 // the next key or header, so multi-line values stay attached.
@@ -192,16 +220,19 @@ func (d *doc) toml() []parser.Symbol {
 		start       int
 	}
 	var items []item
-	table := ""
+	table, open := "", 0 // open: brackets of an array value still open
 	for i, line := range d.lines {
 		if len(items) > maxSymbols { // the extra item only bounds the last emitted one
 			break
 		}
-		if m := tomlTable.FindStringSubmatch(line); m != nil {
+		if m := tomlKey.FindStringSubmatch(line); m != nil { // also inside brackets: an array left open does not hide the keys after it
+			items = append(items, item{name: strings.Trim(m[1], `"'`), owner: table, start: i + 1})
+			open = tomlOpen(line[len(m[0]):])
+		} else if open > 0 { // a row [1, 2] is no table
+			open += tomlOpen(line)
+		} else if m := tomlTable.FindStringSubmatch(line); m != nil {
 			table = m[1]
 			items = append(items, item{name: table, table: true, start: i + 1})
-		} else if m := tomlKey.FindStringSubmatch(line); m != nil {
-			items = append(items, item{name: strings.Trim(m[1], `"'`), owner: table, start: i + 1})
 		}
 	}
 	if len(items) == 0 {

@@ -26,6 +26,7 @@ import (
 func TestWatcher(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.WatchEnabled = true
+	cfg.WatchDebounce = 500 * time.Millisecond // a busy Windows runner pauses for more than the usual 50 ms between two writes
 	cfg.ExcludePatterns = []string{"vendor"}
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
@@ -49,7 +50,7 @@ func TestWatcher(t *testing.T) {
 				}
 			}
 			return false
-		}, 2*time.Second, 10*time.Millisecond, name)
+		}, 5*time.Second, 10*time.Millisecond, name)
 		return found
 	}
 	has := func(f string) func(index.Options) bool {

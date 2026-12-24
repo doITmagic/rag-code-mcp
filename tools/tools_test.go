@@ -576,7 +576,10 @@ func TestIndexWorkspace(t *testing.T) {
 	data(t, r, &plan)
 	assert.Contains(t, plan.Full, "index format")
 	assert.Contains(t, plan.Full, "every file is re-indexed")
-	// The same for an index embedded up to another token limit.
+	// The same for an index embedded up to another token limit, once the run
+	// that call queued has saved its state.
+	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running }, 10*time.Second, 20*time.Millisecond)
+	plan.Full = ""
 	st.Format, st.EmbedTokens = index.Format, 500
 	require.NoError(t, st.Save())
 	r, _ = v.call(t, "rag_index_workspace", map[string]any{"workspace_root": v.root})
@@ -1374,6 +1377,18 @@ func TestReadFileBinaryUnknownExtension(t *testing.T) {
 	assert.Contains(t, r.Message, "binary")
 	data(t, r, &out)
 	assert.Empty(t, out.Lines)
+}
+
+// A text file without a parser says why its outline is empty.
+func TestReadFileTextWithoutParser(t *testing.T) {
+	v := newEnv(t, false, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(v.root, "notes.txt"), []byte("one\ntwo\n"), 0o644))
+	var out struct{ Lines string }
+	r, res := v.call(t, "rag_read_file_context", map[string]any{"workspace_root": v.root, "file_path": "notes.txt"})
+	require.False(t, res.IsError, r.Message)
+	assert.Equal(t, "no outline: the file is not parsed (no analyzer)", r.Message)
+	data(t, r, &out)
+	assert.Contains(t, out.Lines, "    2 | two\n")
 }
 
 // Twins (overload signatures, a get/set pair: one qualified name in one

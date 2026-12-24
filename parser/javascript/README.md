@@ -80,8 +80,9 @@ without errors is accepted however deep it nests.
 
 ### Classic browser scripts
 
-A file is a classic script when it has no `import`, no `export`, no
-`const x = require('y')` and no CommonJS export at the top level. Such scripts
+A file is a classic script when it has no `import`, no `export`, no `require('y')`
+and no CommonJS export at the top level. The `require` may start a longer
+expression, as in `require('fs').promises`. Such scripts
 usually wrap their code in a function, so the analyzer also looks inside the
 wrappers of top-level expression statements:
 
@@ -211,7 +212,7 @@ Limits of the search:
 | `exports.x = ...`, `module.exports.x = ...`, `window.x = ...` | `function` for a function value, else `variable` | |
 | `class A`, `abstract class A`, `enum E` | `class` | |
 | Class methods, accessors, abstract signatures | `method` | the class |
-| Class fields that hold a function, in TypeScript only | `method` | the class |
+| Class fields that hold a function | `method` | the class |
 | `interface I` | `interface` | |
 | `type T = ...` | `type` | |
 | `export default {...}`, `export default defineComponent({...})` | `method` for each method and function-valued key, also inside `methods`, `computed` and `watch` | the component |
@@ -243,7 +244,8 @@ A function that an inline HTML handler can reach has the metadata
 are the top-level functions of a classic script, and functions assigned to
 `window.f` in any file. A function declared inside a wrapper is not one of them.
 
-`window.f = g` moves the name. If the file declares a function `g` and no `f`,
+`window.f = g` moves the name. If the file declares a function `g`, also as
+`const g = () => {}`, and no `f`,
 the assignment becomes an exported global function `f` with one call to `g`. If
 the file also declares an `f`, that `f` is no longer global. The last assignment
 of the file wins.
@@ -303,8 +305,10 @@ that constant. The values of an object literal are not walked, because its
 methods own their calls.
 
 For calls, a parameter or local variable shadows an import or top-level name of
-the same name in the whole function, wherever it is declared. `new Foo()`, JSX
-tags and types ignore this and still point to the import. There is no type
+the same name in the whole function, wherever it is declared. The same goes for
+`new Foo()` and JSX tags. Type annotations ignore this and still point to the
+import. A function or class declared inside the function is no symbol, so its
+uses there are not recorded. There is no type
 inference, so a call on a variable (`obj.m()`) has an empty target. The index may
 still bind it by name.
 
@@ -332,9 +336,6 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 - Functions declared inside other functions, except in the wrappers of a classic
   script.
-- Class fields that hold a function, in files parsed with the `javascript`
-  grammar (`.js`, `.jsx`, `.mjs`, `.cjs`, plain Vue scripts). The code looks for
-  `public_field_definition`, the node name of the TypeScript grammars.
 - Other class fields, and overload signatures of a class method. Overloads of a
   top-level function are all symbols.
 - The members of `const K = class {...}`. `K` itself is a constant.
@@ -364,8 +365,8 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 - `require` is recognized only as `const x = require('y')` or with a
   destructuring pattern. `require('y').z` and dynamic `import()` bind nothing. A
-  file that has only such forms also counts as a classic script, so its
-  functions are marked `global`.
+  file whose only module syntax is a dynamic `import()` counts as a classic
+  script, so its functions are marked `global`.
 - After `const C = require('./c')`, `C` is the module, not the class it exports.
   `C.m()` and `new C()` keep the targets `<module>.m` and `<module>`, which match
   no symbol.
@@ -376,7 +377,8 @@ components (`<router-view>`) and of Nuxt auto-imports.
   in `as const`, `satisfies` or `Object.freeze()`, or when the declaring module is
   a `.vue` file.
 - The module of `types.d.ts` is `types.d`, while `import './types'` names
-  `types`. Imports of a declaration file do not link to its symbols.
+  `types`. The [index](../../index/README.md) links the two for top-level names,
+  not for the members of a class.
 - Package `extends` (`@tsconfig/node20`), an inherited `baseUrl` and the
   `references` of a tsconfig are not followed.
 - Editing a barrel, or an object literal whose members are re-exported, does not
@@ -408,8 +410,6 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 ### `window` assignments
 
-- `window.f = g` creates the global `f` only when `g` is a function declaration.
-  With `const g = () => {}` there is no symbol `f`.
 - When the file also declares its own `f`, `onclick="f()"` links to nothing. A
   second `f` would share the qualified name of the declared one.
 

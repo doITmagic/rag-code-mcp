@@ -101,6 +101,7 @@ type Status struct {
 	Phase     string    `json:"phase"`               // scanning|parsing|embedding|done|failed
 	Recreated bool      `json:"recreated,omitempty"` // the collection was dropped by this run
 	Warning   string    `json:"warning,omitempty"`   // the run went on with less than asked: git refused the repository, a file was locked
+	Refused   string    `json:"refused,omitempty"`   // the ErrTooManyFiles text of the last full run; files runs keep it, a full run that gets through clears it
 	Busy      []string  `json:"-"`                   // files another process held locked (counted in Failed); the engine retries them
 }
 
@@ -140,7 +141,8 @@ type run struct {
 }
 
 // Run indexes one root and returns the final status. The returned error is
-// also in Status.Error.
+// also in Status.Error. A files run after a full run refused for MaxFiles
+// returns no error and keeps the refusal in Status.Error and Status.Refused.
 func Run(ctx context.Context, o Options) (Status, error) {
 	root, err := filepath.Abs(o.Root)
 	if err != nil {
@@ -160,8 +162,11 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	}
 	defer unlock()
 	r.prev, _ = ReadStatus(root)
-	if r.prev.Phase != "done" {
+	if r.prev.Phase != "done" && r.prev.Refused == "" { // a refused walk would be refused again: a files run stays one
 		r.Files = nil // the last run failed, was cut short or crashed (or none ran): the index is partial
+	}
+	if r.Files != nil {
+		r.status.Refused = r.prev.Refused
 	}
 	defer func() {
 		if r.Files == nil {
@@ -235,8 +240,8 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	r.state.Model, r.state.Format, r.state.EmbedTokens = model, Format, tokens
 	if o.Recreate {
 		r.touched = true
-		// Saved before the drop: after a crash in between, a stale state.json
-		// would match every file and incremental runs would never re-embed them.
+		// Saved before the drop: a state.json never lists files the store no
+		// longer has. After a crash in between, the next run reads every file again.
 		r.state = newState(root)
 		r.state.Model, r.state.Format, r.state.EmbedTokens = model, Format, tokens
 		if err := r.state.Save(); err != nil {
@@ -451,6 +456,14 @@ func (r *run) finish(ctx context.Context, err error) (Status, error) {
 			r.status.Phase = "interrupted" // stopped by shutdown; Resume restarts it
 		}
 	}
+	switch {
+	case errors.Is(err, ErrTooManyFiles):
+		r.status.Refused = err.Error()
+	case r.Files == nil: // also a files run widened to a walk
+		r.status.Refused = ""
+	case err == nil && r.status.Refused != "": // its files are indexed, the rest of the tree is not known to be
+		r.status.Phase, r.status.Error = "failed", r.status.Refused
+	}
 	if n := len(r.status.Busy); n > 0 {
 		// A files run leaves the previous points of a file it could not read.
 		w := fmt.Sprintf("%d file(s) locked by another process were not read (%s); their symbols may be out of date until they are indexed again", n, r.status.Busy[0])
@@ -472,8 +485,10 @@ func (r *run) finish(ctx context.Context, err error) (Status, error) {
 		switch {
 		case idle: // the index matches this run's HEAD: complete, on its branch
 			kept.Phase, kept.Error, kept.Branch, kept.Warning = "done", "", r.status.Branch, r.status.Warning
+			kept.Refused = ""
 		case failed:
 			kept.Phase, kept.Error, kept.Branch, kept.Warning = "failed", r.status.Error, r.status.Branch, r.status.Warning
+			kept.Refused = r.status.Refused
 		}
 		data, _ := json.Marshal(kept)
 		if err := WriteAtomic(statusPath(r.root), data); err != nil {
@@ -1115,6 +1130,12 @@ type nameIndex struct {
 	changed   map[string]bool        // files of the run: their stored points are stale
 }
 
+// topClass reports a top-level class of its module; a GDScript inner class has
+// no owner either.
+func topClass(s parser.Symbol) bool {
+	return s.Kind == parser.KindClass && s.Owner == "" && s.Metadata["gd"] != "inner"
+}
+
 // place groups twins: symbols sharing file and qualified name (overloads,
 // getter/setter pairs, merged declarations) are one target. A function or
 // method and another kind of one name (a PHP property and its accessor
@@ -1165,7 +1186,7 @@ func newNameIndex(files []parsed) nameIndex {
 				}
 			}
 			idx.byName[[2]string{s.Language, s.Name}] = append(idx.byName[[2]string{s.Language, s.Name}], s.ID)
-			if s.Kind == parser.KindClass && s.Owner == "" {
+			if topClass(s) {
 				idx.byModule[s.Module] = append(idx.byModule[s.Module], s.ID)
 			}
 			if s.Owner == "" {
@@ -1381,7 +1402,10 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 				var ids []string
 				nameOnly := false
 				resolution := parser.ResolutionUnique
-				if name, ok := strings.CutPrefix(rel.TargetQualifiedName, "window."); ok && lang == "html" {
+				if rel.Kind == parser.RelImports && (lang == "html" || lang == "docs") {
+					// A script src or a link names a file: docs/api/server
+					// is not the function server of docs/api.
+				} else if name, ok := strings.CutPrefix(rel.TargetQualifiedName, "window."); ok && lang == "html" {
 					// An html inline handler (onclick="f()") calls the browser
 					// global window.f: a JavaScript function of that name that
 					// is a global (top level of a classic script, or window.f),
@@ -1404,6 +1428,10 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 				} else if tqn := rel.TargetQualifiedName; tqn != "" {
 					resolution = parser.ResolutionExact
 					ids = exact(lang, tqn)
+					// import { T } from './decl' of a decl.d.ts, whose module is decl.d
+					if dot := strings.LastIndex(tqn, "."); len(ids) == 0 && dot > 0 && lang == "javascript" {
+						ids = exact(lang, tqn[:dot]+".d"+tqn[dot:])
+					}
 					// A TQN that normalizes to a bare name ("..delta") is
 					// only a name: matched by name, never exact.
 					if key := parser.Normalize(tqn); len(ids) == 0 && !strings.Contains(key, ".") {
@@ -1424,7 +1452,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 					// whatever that class is called.
 					if len(ids) == 0 && (rel.Kind == parser.RelExtends || rel.Kind == parser.RelUsesType && lang == "gdscript") {
 						ids = lookup(lang, byModule[tqn], "m:"+tqn, store.Filter{Module: tqn, Kinds: []parser.Kind{parser.KindClass}}, func(s parser.Symbol) bool {
-							return s.Module == tqn && s.Kind == parser.KindClass && s.Owner == ""
+							return s.Module == tqn && topClass(s)
 						})
 					}
 					// import { sleep } of a JS declaration both named and

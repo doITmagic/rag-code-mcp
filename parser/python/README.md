@@ -127,12 +127,15 @@ def helper():
 | `super().m()` | `call` | empty; `super()` itself is not recorded |
 | `obj.m()` on an unknown name, `self.x.m()`, `f().m()` | `call` | empty |
 | `class C(Base, pkg.Other, Generic[T])` | `extends` | same as for a call; `Generic[T]` counts as `Generic`, keyword arguments are skipped |
+| `class C(six.with_metaclass(Meta, Base))` | `extends` | that of `Base`; any other call as a base gives no relation |
 
 The calls on the right-hand side of a module-level assignment belong to its first
 target. In `a, b = f()` that is `a`.
 
 A parameter or local hides an import or module-level name. After
-`def clean(remove):` the call `remove()` has an empty target.
+`def clean(remove):` the call `remove()` has an empty target. A `def` or `class`
+nested in a function hides them too. It is not a symbol, so a call to it is not
+recorded.
 
 ### `__init__.py` re-exports
 
@@ -190,17 +193,14 @@ they name.
 
 Targets:
 
-- A base class that is a call, such as `namedtuple("P", "x y")` or
-  `six.with_metaclass(Meta, Base)`, is recorded with the text of the call as its
-  name. `Base` itself gets no relation.
 - There is no type inference, so `obj.method()` on a local has an empty target.
   A call through `super()` is not resolved to the parent class.
 - `from m import *` is ignored, both in the file and in an `__init__.py` it goes
   through. Names it brings in stay unresolved.
 - A local name hides an import in the whole function, not only after its
   assignment (`shortcut:` in `locals`). `self` and `cls` are exempt.
-- A nested `def` or `class` does not hide a module-level one of the same name. A
-  call to the nested one gets the module-level symbol as its target.
+- In a class body, a method does not hide a module-level function of the same
+  name. A class-level call after it gets the module-level symbol as its target.
 - A stdlib call can be linked to project code by name. If some project symbol ends
   in `.json`, `json.dumps()` may bind to the only project function called `dumps`.
   The link is always marked `by_name`. When the symbol is added later, the link can

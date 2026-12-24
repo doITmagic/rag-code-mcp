@@ -153,8 +153,8 @@ func TestWriteMergeAndRemove(t *testing.T) {
 	}
 }
 
-// v1's env (marked by QDRANT_URL) loses the keys v1 wrote, so its
-// OLLAMA_EMBED cannot override config.yaml; a key the user added stays.
+// v1's env (marked by QDRANT_URL) loses the keys v1 wrote, which v2 never
+// reads; a key the user added stays.
 func TestWriteDropsV1Env(t *testing.T) {
 	tempHome(t)
 	for _, tc := range []struct {

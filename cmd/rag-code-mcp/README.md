@@ -51,7 +51,7 @@ Everything is in `main.go`.
 
 `-update` works even with `auto_update` off, and asks the release source
 directly instead of using the daily cache. If another process is installing an
-update at that moment, it prints `no newer release than ...`.
+update at that moment, it says so and exits with 1.
 
 Go accepts both `-flag` and `--flag`. A positional argument is refused with
 exit code 2, because Go stops parsing at the first one and would silently
@@ -204,8 +204,7 @@ store is closed last.
 
 A normal stop logs `rag-code-mcp stopped` and exits with 0. In HTTP mode,
 requests in progress get 10 s to finish (`closeTimeout`). If one is still open
-after that, the server logs `server stopped` with
-`context deadline exceeded` and exits with 1.
+after that, the server logs a warning, closes the connection and exits with 0.
 
 ### Version
 

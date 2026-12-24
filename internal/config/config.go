@@ -44,12 +44,13 @@ type Config struct {
 }
 
 // UnmarshalYAML reads the file into c. yaml.v3 takes a duration from text
-// only, so a bare 0 in embed_idle_stop (never stop the model) would be refused
-// as a number: it is read as the text "0", which is a duration.
+// only, so a bare 0 would be refused as a number: it is read as the text "0", which
+// is a duration.
 func (c *Config) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			if v := n.Content[i+1]; n.Content[i].Value == "embed_idle_stop" && v.Tag == "!!int" && v.Value == "0" {
+			k, v := n.Content[i].Value, n.Content[i+1]
+			if (k == "embed_idle_stop" || k == "watch_debounce") && v.Tag == "!!int" && v.Value == "0" {
 				v.Tag = "!!str"
 			}
 		}
@@ -130,14 +131,16 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("config: parse %s: %w", path, err)
 		}
 	}
-	cfg.applyEnv()
+	if err := cfg.applyEnv(); err != nil {
+		return cfg, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
-func (c *Config) applyEnv() {
+func (c *Config) applyEnv() error {
 	set := func(dst *string, key string) {
 		if v := os.Getenv(key); v != "" {
 			*dst = v
@@ -155,7 +158,11 @@ func (c *Config) applyEnv() {
 				c.AllowedWorkspacePaths = append(c.AllowedWorkspacePaths, p)
 			}
 		}
+		if len(c.AllowedWorkspacePaths) == 0 { // an empty list would allow every path
+			return fmt.Errorf("config: RAGCODE_ALLOWED_PATHS %q names no directory; set absolute paths, or unset it to use allowed_workspace_paths", v)
+		}
 	}
+	return nil
 }
 
 // Validate reports the first invalid field.
@@ -209,9 +216,13 @@ func (c Config) Validate() error {
 }
 
 // Redacted returns raw with the password of a user:password@ URL replaced by
-// "xxxxx", for messages and logs; anything else is returned unchanged.
+// "xxxxx", or a user name without a password (often a token), for messages and
+// logs; anything else is returned unchanged.
 func Redacted(raw string) string {
 	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		if _, ok := u.User.Password(); !ok {
+			u.User = url.User("xxxxx")
+		}
 		return u.Redacted()
 	}
 	// A mistyped URL (http:user:pw@host) has no user part to parse: what

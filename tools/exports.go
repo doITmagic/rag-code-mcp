@@ -86,7 +86,7 @@ func (t *tools) listExports(ctx context.Context, req *mcp.CallToolRequest, in Ex
 			continue
 		}
 		if n++; n > exportsCap {
-			break
+			continue // the methods of an interface already listed may follow
 		}
 		modules[s.Module] = true
 		byKind[string(s.Kind)] = append(byKind[string(s.Kind)], Export{Name: s.Name, QualifiedName: s.QualifiedName,

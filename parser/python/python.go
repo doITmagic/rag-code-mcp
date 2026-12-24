@@ -275,12 +275,18 @@ func (c *fileCtx) class(n, decl *gotreesitter.Node, owner string, decorators []s
 	name := parser.Text(parser.Field(n, c.lang, "name"), c.src)
 	s := c.base(n, decl, owner, name, parser.KindClass, decorators)
 	line, _ := parser.Lines(n)
-	sup := parser.Field(n, c.lang, "superclasses")
-	for _, b := range parser.NamedChildren(sup) {
+	bases := parser.NamedChildren(parser.Field(n, c.lang, "superclasses"))
+	if len(bases) > 0 && bases[0].Type(c.lang) == "call" { // six.with_metaclass(Meta, Base, ...): Base and what follows
+		fn := parser.Text(parser.Field(bases[0], c.lang, "function"), c.src)
+		if args := parser.NamedChildren(parser.Field(bases[0], c.lang, "arguments")); fn[strings.LastIndex(fn, ".")+1:] == "with_metaclass" && len(args) > 0 {
+			bases = append(args[1:], bases[1:]...)
+		}
+	}
+	for _, b := range bases {
 		for b != nil && b.Type(c.lang) == "subscript" { // Generic[T] -> Generic
 			b = parser.Field(b, c.lang, "value")
 		}
-		if b == nil || b.Type(c.lang) == "keyword_argument" {
+		if b == nil || b.Type(c.lang) == "keyword_argument" || b.Type(c.lang) == "call" { // namedtuple("P", "x"): a class without a name
 			continue
 		}
 		text := parser.Text(b, c.src)
@@ -439,7 +445,7 @@ func (c *fileCtx) callsUnder(scope, body *gotreesitter.Node, owner string, skipD
 		return nil
 	}
 	var rels []parser.Relation
-	locals := c.locals(scope, skipDefs)
+	locals, nested := c.locals(scope, skipDefs)
 	// Imports inside the scope (often to dodge a circular import) resolve
 	// its calls only.
 	// shortcut: they apply to the whole scope, not only after the import statement.
@@ -478,7 +484,7 @@ func (c *fileCtx) callsUnder(scope, body *gotreesitter.Node, owner string, skipD
 		switch fn.Type(c.lang) {
 		case "identifier":
 			name := parser.Text(fn, c.src)
-			if name == "super" { // super().m() is reported as the m call
+			if name == "super" || nested[name] { // super().m() is reported as the m call; a nested def is no symbol
 				return true
 			}
 			qn := c.resolveDotted(name)
@@ -504,15 +510,34 @@ func (c *fileCtx) callsUnder(scope, body *gotreesitter.Node, owner string, skipD
 
 // locals returns the parameter and assignment / for / with / except target
 // names bound anywhere in def, nested functions and lambdas included (unless
-// skipDefs). self and cls stay out: resolveMethod handles them.
+// skipDefs). self and cls stay out: resolveMethod handles them. nested are the
+// defs and classes among them, methods of a nested class left out.
 // shortcut: one set for the whole function, so a local shadows an import everywhere in it, not only after its declaration.
-func (c *fileCtx) locals(def *gotreesitter.Node, skipDefs bool) map[string]bool {
-	set := map[string]bool{}
+func (c *fileCtx) locals(def *gotreesitter.Node, skipDefs bool) (set, nested map[string]bool) {
+	set, nested = map[string]bool{}, map[string]bool{}
+	members := map[uint32]bool{} // start bytes of the statements of nested class bodies
 	parser.Walk(def, func(n *gotreesitter.Node) bool {
+		if !skipDefs && n != def && c.isDef(n) && !members[n.StartByte()] {
+			d := n
+			if n.Type(c.lang) == "decorated_definition" {
+				d = parser.Field(n, c.lang, "definition")
+			}
+			name := parser.Text(parser.Field(d, c.lang, "name"), c.src)
+			set[name], nested[name] = true, true
+		}
 		if skipDefs && n != def && c.isDef(n) {
 			return false
 		}
 		switch n.Type(c.lang) {
+		case "class_definition":
+			if n != def {
+				for _, m := range parser.NamedChildren(parser.Field(n, c.lang, "body")) {
+					members[m.StartByte()] = true
+					if m.Type(c.lang) == "decorated_definition" {
+						members[parser.Field(m, c.lang, "definition").StartByte()] = true
+					}
+				}
+			}
 		case "function_definition", "lambda":
 			c.bind(parser.Field(n, c.lang, "parameters"), set)
 		case "assignment", "for_statement", "for_in_clause":
@@ -526,7 +551,7 @@ func (c *fileCtx) locals(def *gotreesitter.Node, skipDefs bool) map[string]bool 
 	})
 	delete(set, "self")
 	delete(set, "cls")
-	return set
+	return set, nested
 }
 
 // bind adds the names declared by a parameter list or assignment target,

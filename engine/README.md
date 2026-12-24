@@ -292,8 +292,9 @@ are not held back meanwhile.
 would fail the same way, so there is none. Later full runs that the engine queues by
 itself are dropped, because each would walk the whole tree to be refused
 again. File runs are dropped too if there is no index. `Index` still runs, and
-a run that gets through lifts the refusal. When an older index exists, file runs
-are still started, but see [Known limitations](#known-limitations).
+a full run that gets through lifts the refusal. When an older index exists, file
+runs still index the edited files, and the status keeps the refusal as its error,
+because the rest of the tree was not checked.
 
 **The index belongs to a newer RagCode** (`index.ErrNewerFormat`). This
 happens to a server left running after an update. It writes nothing to that
@@ -489,9 +490,6 @@ itself only `WriteIDERules` writes.
   last content.
 - The text of `ErrNotIndexed` suggests waiting for the automatic index even
   when `auto_index` is off.
-- After a full run was refused for `max_files`, an older index of that root no
-  longer follows edits. Each files run finds that the last run failed, walks the
-  whole tree and is refused again.
 - If the index directory is deleted while servers run (possible on Linux and
   macOS), the locks in it lose their effect, because their holders keep the
   deleted files open. A second server can then start an index run during the

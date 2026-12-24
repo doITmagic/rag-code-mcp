@@ -116,3 +116,28 @@ func TestResolveGDScriptPathReferrersOfAddedScript(t *testing.T) {
 	require.Len(t, rels, 1)
 	assert.Equal(t, id, rels[0].TargetID, "scene script")
 }
+
+// An inner class is not what a script's path names: it neither makes the
+// link to the script's own class ambiguous nor takes it.
+func TestResolveGDScriptPathIgnoresInnerClasses(t *testing.T) {
+	e := newEnv(t)
+	e.write(t, "project.godot", "")
+	player := e.write(t, "actors/player.gd", "class_name Player extends Node\n\nclass Inner extends Node:\n\tvar v = 1\n")
+	e.write(t, "actors/bare.gd", "class Only extends Node:\n\tvar v = 1\n")
+	orc := e.write(t, "actors/orc.gd", "extends \"res://actors/player.gd\"\n")
+	gob := e.write(t, "actors/gob.gd", "extends \"res://actors/bare.gd\"\n")
+	check := func(t *testing.T) {
+		r := e.symbols(t, orc)["orc"].Relations[0]
+		assert.Equal(t, e.symbols(t, player)["Player"].ID, r.TargetID)
+		assert.Equal(t, parser.ResolutionExact, r.Resolution)
+		assert.Empty(t, e.symbols(t, gob)["gob"].Relations[0].TargetID)
+	}
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	t.Run("full run", check)
+
+	e.write(t, "actors/orc.gd", "extends \"res://actors/player.gd\"\n\nfunc a():\n\tpass\n")
+	_, err = e.run(t, func(o *Options) { o.Files = []string{orc} })
+	require.NoError(t, err)
+	t.Run("files run", check)
+}

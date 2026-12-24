@@ -281,7 +281,6 @@ func TestMalformed(t *testing.T) {
 		{"empty", ""},
 		{"garbage", "}}}} func ( {{{"},
 		{"unterminated", "package p\n\nfunc Broken(a int {\n\tfoo(\n\nfunc OK() {}\n"},
-		{"no name", "package p\n\nfunc () {}\ntype struct{}\nvar = 1\n"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,6 +292,8 @@ func TestMalformed(t *testing.T) {
 			}
 		})
 	}
+	_, err := Analyzer{}.Analyze(parser.File{Path: "/x/p.go", Root: "/x", Source: []byte("package p\n\nfunc () {}\ntype struct{}\nvar = 1\n"), Language: "go"})
+	require.Error(t, err, "no declaration has a name: failed, not empty")
 	syms, err := Analyzer{}.Analyze(parser.File{Path: "/x/p.go", Root: "/x", Source: []byte("package p\n\nfunc Broken(a int {\n\tfoo(\n}\n\nfunc OK() {}\n"), Language: "go"})
 	require.NoError(t, err)
 	names := map[string]bool{}
@@ -1079,4 +1080,34 @@ func (s *Svc) Run() {
 			assert.Empty(t, r.TargetQualifiedName, "line %d", r.Line)
 		}
 	}
+}
+
+// A group with one spec is a group: the symbol is the spec, with its comment.
+func TestSingleSpecGroup(t *testing.T) {
+	syms, err := Analyzer{}.Analyze(parser.File{Path: "/ws/a.go", Root: "/ws", Language: "go", Source: []byte(`package p
+
+const (
+	// X doc.
+	X = 1
+)
+
+// Group doc.
+var (
+	Y = 2
+)
+
+type (
+	// T doc.
+	T struct{}
+)
+
+// Z doc.
+const Z = 3
+`)})
+	require.NoError(t, err)
+	var got []string
+	for _, s := range syms {
+		got = append(got, fmt.Sprintf("%s|%s|%d", s.Signature, s.Doc, s.StartLine))
+	}
+	assert.ElementsMatch(t, []string{"X = 1|X doc.|5", "Y = 2|Group doc.|10", "T struct{}|T doc.|15", "const Z = 3|Z doc.|19"}, got)
 }

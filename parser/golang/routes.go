@@ -121,7 +121,7 @@ func (fc *file) newRouter(e *gotreesitter.Node) *framework {
 }
 
 // grp is a router expression: its path prefix and its framework, nil when the
-// file does not show it (a top-level var or a struct field).
+// file does not show it (a field name two structs give different routers).
 type grp struct {
 	prefix string
 	fw     *framework
@@ -139,11 +139,13 @@ func (fc *file) frameworksOf(g grp) []*framework {
 // routes returns one route symbol per registration call in the function and
 // method declarations decls; syms[at[i]] is the symbol of decls[i]. A group
 // variable passed to a function of this file gives that function's parameter
-// its prefix when every call agrees; a few rounds follow such chains.
+// its prefix when every call agrees; each round follows such chains one call
+// further, until nothing changes.
 func (fc *file) routes(decls []*gotreesitter.Node, at []int, syms []parser.Symbol) []parser.Symbol {
 	var out []parser.Symbol
 	params := map[string]map[int]string{}
-	for round := 0; round < 4; round++ {
+	const last = 16 // a function calling itself with a longer prefix never settles
+	for round := 0; ; round++ {
 		out = out[:0]
 		seen := map[string]map[int]string{}
 		for i, d := range decls {
@@ -153,8 +155,17 @@ func (fc *file) routes(decls []*gotreesitter.Node, at []int, syms []parser.Symbo
 			}
 			out = fc.declRoutes(d, &syms[at[i]], p, seen, out)
 		}
-		if fmt.Sprint(seen) == fmt.Sprint(params) { // fmt prints maps sorted
+		if round == last || fmt.Sprint(seen) == fmt.Sprint(params) { // fmt prints maps sorted
 			break
+		}
+		if round == last-1 { // what still changes stays as written
+			for name, p := range seen {
+				for j, prefix := range p {
+					if params[name][j] != prefix {
+						p[j] = ""
+					}
+				}
+			}
 		}
 		params = seen
 	}
@@ -205,7 +216,7 @@ func (fc *file) declRoutes(decl *gotreesitter.Node, sym *parser.Symbol, params m
 					p, ok = fc.router(r[0], groups)
 					// r := chi.NewRouter() mounted below at one path: its routes are served under it
 					if m := mounts[c.StartByte()]; ok && m != nil && fc.newRouter(r[0]) != nil && p.fw.name == "chi" {
-						if at, ok := fc.router(m.recv, groups); ok {
+						if at, ok := fc.mountedOn(m, mounts, groups, 0); ok {
 							p.prefix = p.fw.join(at.prefix, m.path)
 						}
 					}
@@ -254,6 +265,20 @@ func (fc *file) declRoutes(decl *gotreesitter.Node, sym *parser.Symbol, params m
 	}
 	walk(parser.Field(decl, fc.lang, "body"), groups, map[string]bool{})
 	return out
+}
+
+// mountedOn is the router m mounts on. One this function creates, also below
+// the mounted router, takes its prefix from its own mount.
+func (fc *file) mountedOn(m *mount, mounts map[uint32]*mount, groups map[string]grp, depth int) (grp, bool) {
+	if m.made == 0 {
+		return fc.router(m.recv, groups)
+	}
+	if up := mounts[m.made]; up != nil && depth < 16 { // two routers mounted on each other end somewhere
+		if at, ok := fc.mountedOn(up, mounts, groups, depth+1); ok {
+			return grp{prefix: strings.TrimSuffix(at.prefix, "/") + up.path}, true
+		}
+	}
+	return grp{}, true
 }
 
 // scope matches chi's r.Route("/x", func(r chi.Router) {...}) and
@@ -390,8 +415,8 @@ func (fc *file) groupPrefix(e *gotreesitter.Node, groups map[string]grp) (grp, b
 // a top-level var or a struct field of a router type, the net/http package.
 // The prefix is "" for the root or a router whose prefix the file does not
 // show (a parameter, a field set elsewhere).
-// shortcut: a local that is no router shadows a top-level router var or the
-// http import of its name only in the tracked groups, not in that fallback.
+// A local that is none of these hides the top-level var or the http import of
+// its name.
 func (fc *file) router(e *gotreesitter.Node, groups map[string]grp) (grp, bool) {
 	if g, ok := fc.groupPrefix(e, groups); ok {
 		return g, true
@@ -416,16 +441,21 @@ func (fc *file) router(e *gotreesitter.Node, groups map[string]grp) (grp, bool) 
 		if fw := fc.fwPkgs[fc.text(parser.Field(e, fc.lang, "operand"))]; fw != nil && fw.vars[field] {
 			return grp{fw: fw}, true
 		}
-		return grp{}, fc.routerFields[field]
+		fw, ok := fc.routerFields[field]
+		return grp{fw: fw}, ok
 	case "identifier":
 		name := fc.text(e)
 		if g, ok := groups[name]; ok {
 			return g, true
 		}
+		if fc.declLocals[name] {
+			return grp{}, false
+		}
 		if fw := fc.fwPkgs[name]; fw != nil && fw.pattern { // http.HandleFunc
 			return grp{fw: fw}, true
 		}
-		return grp{}, fc.routerVars[name]
+		fw, ok := fc.routerVars[name]
+		return grp{fw: fw}, ok
 	}
 	return grp{}, false
 }
@@ -518,6 +548,7 @@ var blockScope = map[string]bool{"block": true, "if_statement": true, "for_state
 type mount struct {
 	recv *gotreesitter.Node
 	path string
+	made uint32 // start byte of the assignment that created recv in this function, 0 when none did
 }
 
 // assigned gives the two sides of x := v, x = v or var x = v (which declares
@@ -589,10 +620,11 @@ func (fc *file) mounts(decl *gotreesitter.Node) map[uint32]*mount {
 					return true
 				}
 				p, ok := fc.static(args[0])
+				recv := parser.Field(fn, fc.lang, "operand")
 				if m, dup := out[at]; !ok || dup && (m == nil || m.path != p) {
 					out[at] = nil
 				} else {
-					out[at] = &mount{parser.Field(fn, fc.lang, "operand"), p}
+					out[at] = &mount{recv, p, last[fc.text(recv)]}
 				}
 			}
 			return true

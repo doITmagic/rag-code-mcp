@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"     // database/sql driver "sqlite"
 	_ "modernc.org/sqlite/vec" // vec_distance_cosine
@@ -240,18 +241,75 @@ func (d *DB) Ensure(ctx context.Context, coll string, n int) (recreated bool, er
 		return false, d.wrap(coll, err)
 	}
 	if recreated {
-		shrink(ctx, db)
+		_ = shrink(ctx, db) // best effort: the pages are reused otherwise
 	}
 	return recreated, nil
 }
 
-// shrink gives the space of an emptied collection back to the disk: SQLite
-// keeps the pages of deleted rows in the file. Best effort: with a reader in
-// another process it fails, and the pages are reused instead.
-func shrink(ctx context.Context, db *sql.DB) {
-	if _, err := db.ExecContext(ctx, "VACUUM"); err == nil {
-		_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+// shrink gives the space of deleted rows back to the disk: SQLite keeps their
+// pages in the file. Readers do not stop it and are not stopped. A VACUUM that
+// fails (full disk, cancelled) leaves the data as it was, but may leave a large
+// log behind, so the checkpoint runs either way.
+// shortcut: needs up to twice the live size free for a moment and does not look first, check the free space when a user reports a full disk.
+func shrink(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, "VACUUM")
+	checkpoint(ctx, db)
+	return err
+}
+
+// checkpoint moves the log into index.db and empties it. PASSIVE copies without
+// waiting; TRUNCATE then waits for the readers of old data, and gives up after
+// 2 s: the next Shrink, or the last process to close the file, does it.
+func checkpoint(ctx context.Context, db *sql.DB) {
+	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+}
+
+const (
+	shrinkMin   = 16 << 20       // bytes to win below which Shrink does nothing
+	shrinkEvery = 24 * time.Hour // between two VACUUMs of one collection
+)
+
+// Shrink gives disk space back when more than half of coll's file, and at least
+// shrinkMin, is free pages, or when the log is that large; otherwise it only
+// reads three numbers. The time of a VACUUM is kept in the file before it
+// starts, so one that fails or is killed is not repeated by every run or server
+// start, and a disk too full for that note is left alone.
+func (d *DB) Shrink(ctx context.Context, coll string) error {
+	db, _, err := d.open(ctx, coll)
+	if err != nil {
+		return err
 	}
+	var pages, free, pageSize int64
+	if err := db.QueryRowContext(ctx, "SELECT page_count, freelist_count, page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size").Scan(&pages, &free, &pageSize); err != nil {
+		return d.wrap(coll, err)
+	}
+	if free*2 > pages && free*pageSize >= shrinkMin {
+		var last int64
+		if err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='vacuum'").Scan(&last); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return d.wrap(coll, err)
+		}
+		if time.Since(time.Unix(last, 0)).Abs() >= shrinkEvery { // Abs: a clock that was ahead
+			if _, err := db.ExecContext(ctx, "INSERT INTO meta(key, value) VALUES('vacuum', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
+				return d.wrap(coll, err)
+			}
+			return d.wrap(coll, shrink(ctx, db))
+		}
+	}
+	// A log grown under a long read, or a VACUUM not yet moved into index.db.
+	size := func(path string) int64 {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return 0
+		}
+		return fi.Size()
+	}
+	if max(size(d.Path(coll)+"-wal"), size(d.Path(coll))-pages*pageSize) >= shrinkMin {
+		checkpoint(ctx, db)
+	}
+	return nil
 }
 
 // Exists reports whether coll exists. It never creates anything.
@@ -295,7 +353,7 @@ func (d *DB) Drop(ctx context.Context, coll string) error {
 	if err := tx.Commit(); err != nil {
 		return d.wrap(coll, err)
 	}
-	shrink(ctx, db)
+	_ = shrink(ctx, db) // best effort: the pages are reused otherwise
 	return nil
 }
 

@@ -20,7 +20,7 @@ or workspaces. Keep it so: it could then move to its own repository unchanged.
 ```mermaid
 graph LR
     ENG[engine / index] --> ST[store.SQLite]
-    ST -->|Ensure, Upsert, Delete, Search, Scan, Points, Drop| VDB[vecdb.DB]
+    ST -->|Ensure, Upsert, Delete, Search, Scan, Points, Shrink, Drop| VDB[vecdb.DB]
     VDB --> F1[(~/.ragcode/index/ragcode-aaaa/index.db)]
     VDB --> F2[(~/.ragcode/index/ragcode-bbbb/index.db)]
 ```
@@ -32,7 +32,7 @@ graph LR
 | File | Contents |
 |---|---|
 | [`doc.go`](doc.go) | Package documentation |
-| [`vecdb.go`](vecdb.go) | `DB`, the schema, connections, and the life of a collection: `Ensure`, `Exists`, `Dim`, `Drop` |
+| [`vecdb.go`](vecdb.go) | `DB`, the schema, connections, and the life of a collection: `Ensure`, `Exists`, `Dim`, `Shrink`, `Drop` |
 | [`query.go`](query.go) | Points and conditions: `Upsert`, `Delete`, `Search`, `Scan`, `Points` |
 
 `concurrency_test.go` hooks into the SQLite operations to force a given
@@ -76,8 +76,10 @@ CREATE INDEX fields_lookup ON fields(name, value, pk);
 CREATE INDEX fields_pk ON fields(pk);
 ```
 
-`meta` holds one row, `dim`, with the vector size. **A collection exists
-exactly when that row exists.** A file without it counts as missing.
+`meta` holds the row `dim`, with the vector size. **A collection exists
+exactly when that row exists.** A file without it counts as missing. A second
+row, `vacuum`, appears when `Shrink` first compacts the file. It is the Unix
+time of the last attempt.
 
 `fields` has one row per value, so a field can hold several values for a
 point.
@@ -94,6 +96,7 @@ concurrent use, and several processes may use the same directory. After
 |---|---|
 | `Ensure` | Creates the collection. With another vector size it **deletes every point** and returns `recreated` as `true`. |
 | `Drop` | Empties the collection and shrinks the file. A missing collection is `ErrNotFound`. The file itself stays, because Windows cannot delete one that another process holds open. |
+| `Shrink` | Gives free space in the file back to the disk when there is a lot of it. See [Free space](#free-space). |
 | `Upsert` | Inserts or replaces by id, in one transaction. The fields of a replaced point are replaced as well. |
 | `Delete` | Refuses an empty condition, which would match everything. |
 | `Search`, `Scan` | With `limit <= 0` they return nothing and do not look at the collection, so a missing one is not reported. |
@@ -173,10 +176,35 @@ to a deleted file that no other process sees.
 copy restored by hand, so a caller that sees the count change has to bring the
 collection up to date.
 
-SQLite does not return the space of deleted rows to the disk. `Drop`, and an
-`Ensure` that changes the size, therefore run `VACUUM`. This fails while
-another process is reading. The file then keeps its size and the space is
-reused.
+### Free space
+
+SQLite does not return the space of deleted rows to the disk. It keeps their
+pages in the file and reuses them. `Drop`, and an `Ensure` that changes the
+size, therefore always run `VACUUM`. `Shrink` runs it when more than half of the
+pages and at least 16 MiB are free. Otherwise it only reads a few numbers, which
+takes well under a millisecond.
+
+`VACUUM` copies the live rows into a temporary file and back through the log,
+and a checkpoint then cuts `index.db`:
+
+- **Time.** A file of 1.8 GB with 0.5 GB of live data took 2.4 s, and one of
+  526 MB with 155 MB of live data took 0.8 s (2026-12-24, Linux, SSD).
+- **Disk space.** It needs up to the live size in the temporary directory of the
+  system and the same again next to `index.db`. On a full disk it fails, the
+  data stays as it was and the space it took is free again.
+- **Searches** go on during it, in this process and in others. A read that began
+  before it keeps its old data, and `index.db` cannot be cut until that read
+  ends. The checkpoint waits 2 s for it. After that the next `Shrink` or the last
+  process to close the file does the work.
+- **A cancelled context** stops it. The final copy into `index.db` cannot be
+  stopped once it runs. A process killed in the middle leaves the last
+  committed data.
+- **Repeats.** `Shrink` runs `VACUUM` at most once in 24 hours per collection,
+  also when it failed. It writes the time into `meta` before it starts.
+
+The log, `index.db-wal`, normally stays at about 5 MB. A long read during many
+writes makes it grow, and SQLite does not cut it afterwards. `Shrink` empties
+it when it has reached 16 MiB.
 
 ### Snapshot reads across Drop
 

@@ -79,6 +79,11 @@ If any step before the last fails, `target` is not touched. Each HTTP request of
 `Install` has a timeout of 5 minutes and reads at most 256 MiB. `Latest` uses
 the client it is given, so the caller sets the timeout there.
 
+Without a token GitHub answers 60 API requests an hour from one internet
+address, which many computers may share. When a server answers 403 or 429
+because of such a limit, the error says so and gives the time to try again, from
+`Retry-After` or `X-RateLimit-Reset`. Any other status is reported as it is.
+
 ## Automatic update
 
 With `auto_update` on, the server looks for a newer release in the background

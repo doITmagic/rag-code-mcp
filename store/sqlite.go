@@ -56,6 +56,10 @@ func (s *SQLite) DeleteCollection(ctx context.Context, name string) error {
 	return mapErr(s.db.Drop(ctx, name))
 }
 
+func (s *SQLite) Shrink(ctx context.Context, name string) error {
+	return mapErr(s.db.Shrink(ctx, name))
+}
+
 func (s *SQLite) Upsert(ctx context.Context, collection string, items []Item) error {
 	pts := make([]vecdb.Point, 0, len(items))
 	for _, it := range items {

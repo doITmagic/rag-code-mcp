@@ -435,7 +435,13 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	if _, now, _ := gitHead(ctx, root); now != head {
 		return r.finish(ctx, ErrHeadChanged)
 	}
-	return r.finish(ctx, nil)
+	st, err := r.finish(ctx, nil)
+	// After the status says done, so a shutdown during it does not leave a run to
+	// repeat; under index.lock, so no other run waits for the write lock.
+	if err := o.Store.Shrink(ctx, o.Collection); err != nil && ctx.Err() == nil {
+		o.Log.Warn("index: cannot give free disk space back, a later run tries again", "root", root, "err", err)
+	}
+	return st, err
 }
 
 // fail ends a run that never got far enough to own the status file.

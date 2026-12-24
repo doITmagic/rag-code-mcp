@@ -560,8 +560,8 @@ These are tool errors:
 A file the index skips, for example because it is minified or too large, is not
 parsed here either, because parsing a large bundle takes too much time and
 memory. Without `symbol` the answer has the first 120 lines and a message with
-the reason. A file of a type RagCode has no parser for returns an empty `outline`
-and the lines, with no message. A binary file, one with a NUL byte in its first
+the reason. A file of a type RagCode has no parser for returns the same, with an
+empty `outline`. A binary file, one with a NUL byte in its first
 8 KiB, never returns lines.
 
 ```json
@@ -638,14 +638,12 @@ when no check has finished yet or the last one failed. The rules are in
 
 - `rag_list_package_exports` does not accept the workspace root as a directory.
   Files directly in the root are reached through their module path or one by one.
-- When a package has more than 300 exports, a Go interface row can lack some of its
-  `methods`, because the loop stops at the limit. Nothing in the row shows it.
-  Asking for `kinds: ["interface"]` avoids the problem in most packages.
+- In a module with 1000 symbols or more, a Go interface row can lack some of its
+  `methods`, because one read of the store returns at most 1000 symbols. The answer
+  then has `truncated: true`.
 - A nested directory is found by its short name only through indexed files. One
   that is unreadable, or whose files hold no symbols, gives "no match". Its path
   gives the precise reason.
-- With a `limit` over 999, a cut answer of `rag_find_usages` can blame deleted
-  files when there are simply more callers.
 - A Vue component whose `.vue` file has no script does not get its tags listed as
   usages, because that file has no `default` symbol.
 - The hint about a failed or interrupted run is left out when a tool has its own

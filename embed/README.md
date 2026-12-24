@@ -87,8 +87,7 @@ thing in each of them:
 | `not_installed` | The next call downloads the files first. |
 
 `error` in the status says why the last start or download failed. If the server
-dies on its own, the state stays `running` until the next call that needs the
-server, or until the idle stop.
+dies on its own, the state is `stopped`.
 
 `Close` stops the server and ends calls that wait for a download or a model
 load. Later calls that need the server fail with `ErrUnavailable`.

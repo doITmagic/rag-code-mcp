@@ -195,17 +195,14 @@ func natLess(a, b string) bool {
 
 // Run installs a newer release from source over target, holding
 // HomeDir()/cache/update.lock so concurrent servers do not race. It returns
-// the installed version, or "" when there is nothing newer or another
-// process holds the lock.
+// the installed version, or "" when there is nothing newer; index.ErrLocked
+// when another process holds the lock, since nothing was checked then.
 func Run(ctx context.Context, source, target, current string) (string, error) {
 	lockPath := filepath.Join(config.HomeDir(), "cache", "update.lock")
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		return "", err
 	}
 	unlock, err := index.LockFile(lockPath)
-	if errors.Is(err, index.ErrLocked) {
-		return "", nil
-	}
 	if err != nil {
 		return "", err
 	}

@@ -742,6 +742,8 @@ func (e *Engine) runJobs(w *Workspace) {
 			if ok, _ := e.store.CollectionExists(e.ctx, w.Collection); !ok {
 				refuse = kindFiles // no index: a file run would walk the tree too
 			}
+		} else if err == nil && st.Refused != "" {
+			refuse = kindFull // a files run got through, the walk is still refused
 		}
 
 		e.mu.Lock()
@@ -749,6 +751,8 @@ func (e *Engine) runJobs(w *Workspace) {
 		w.lastErr = err
 		if errors.Is(err, index.ErrLocked) {
 			w.lastErr = ErrLocked // nothing ran: the status stays
+		} else if err == nil && st.Refused != "" {
+			w.lastErr, w.status = errors.New(st.Refused), st
 		} else if err == nil && st.Total == 0 && st.Deleted == 0 && st.Failed == 0 && !st.Recreated {
 			w.status = index.Status{} // nothing to do: Status reads the last real run index kept on disk
 		} else {

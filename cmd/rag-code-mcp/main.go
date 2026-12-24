@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/app"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/uninstall"
@@ -31,7 +32,8 @@ import (
 // Version is set at build time: -ldflags "-X main.Version=v2.x.y" (goreleaser: {{.Tag}}).
 var Version = "dev"
 
-const closeTimeout = 10 * time.Second
+// closeTimeout is how long a stop waits for open HTTP requests; tests shorten it.
+var closeTimeout = 10 * time.Second
 
 func versionLine() string { return "rag-code-mcp " + Version }
 
@@ -85,6 +87,8 @@ func updateNow(ctx context.Context, cfgPath string) error {
 	src := cmp.Or(cfg.UpdateSource, update.Source(Version))
 	v, err := update.Run(ctx, src, uninstall.Binary(config.HomeDir()), Version)
 	switch {
+	case errors.Is(err, index.ErrLocked):
+		return errors.New("another process is installing an update; nothing was checked, try again in a minute")
 	case err != nil:
 		return err
 	case v == "":
@@ -112,6 +116,8 @@ func autoUpdate(ctx context.Context, source string, log *slog.Logger) {
 	}
 	v, err := update.Run(ctx, source, target, Version)
 	switch {
+	case errors.Is(err, index.ErrLocked):
+		log.Debug("update: another process is installing one")
 	case err != nil && ctx.Err() == nil:
 		log.Warn("update: failed", "source", config.Redacted(source), "err", err)
 	case v != "":
@@ -316,6 +322,11 @@ func serveHTTP(ctx context.Context, addr string, a *app.App, log *slog.Logger) e
 	case <-ctx.Done():
 		sctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
-		return srv.Shutdown(sctx)
+		err := srv.Shutdown(sctx)
+		if errors.Is(err, context.DeadlineExceeded) { // the stop was asked for: a slow client is no failure of it
+			log.Warn("server stopped with requests still open", "waited", closeTimeout)
+			return srv.Close()
+		}
+		return err
 	}
 }

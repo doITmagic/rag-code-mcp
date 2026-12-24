@@ -125,9 +125,6 @@ func TestVerifyCancelledContext(t *testing.T) {
 
 // A stalled release URL never delays the answer.
 func TestVerifyServerInfoStalledEndpoints(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes ~9 s")
-	}
 	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():

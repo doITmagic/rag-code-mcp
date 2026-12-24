@@ -384,3 +384,18 @@ func TestVerifyParityEdges(t *testing.T) {
 		assert.ElementsMatch(t, []string{"iface", "v"}, ids(hits))
 	})
 }
+
+// One vector of the wrong size rejects the whole batch.
+func TestVerifyUpsertBadVectorKeepsNothing(t *testing.T) {
+	eachStore(t, func(t *testing.T, s Store) {
+		ctx := context.Background()
+		col := newCol(t, s, 2)
+		require.Error(t, s.Upsert(ctx, col, []Item{
+			{Vector: []float32{1, 0}, Symbol: sym("a", "x.a", "a", parser.KindFunction, "a.go")},
+			{Vector: []float32{1}, Symbol: sym("b", "x.b", "b", parser.KindFunction, "a.go")},
+		}))
+		hits, err := s.Scroll(ctx, col, Filter{}, 10)
+		require.NoError(t, err)
+		assert.Empty(t, hits)
+	})
+}

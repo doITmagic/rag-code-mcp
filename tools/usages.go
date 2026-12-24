@@ -348,7 +348,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	switch {
 	case cut && n == in.Limit && in.Limit < store.MaxScroll-1:
 		msg += fmt.Sprintf("; only the first %d referencing symbols: raise limit for the rest", in.Limit)
-	case cut && n == store.MaxScroll-1:
+	case cut && n >= store.MaxScroll-1: // more when a method is also called through an interface
 		msg += fmt.Sprintf("; only the first %d referencing symbols, the most one answer holds: grep the name for the rest", n)
 	case cut: // fewer than limit: rows of files deleted from disk filled the store's scroll
 		msg += fmt.Sprintf("; the store scroll (%d rows) filled up with callers in files deleted from disk, more may follow: grep the name for the rest", store.MaxScroll)

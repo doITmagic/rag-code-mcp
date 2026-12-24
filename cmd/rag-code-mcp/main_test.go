@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,4 +89,44 @@ func TestRunWarmStart(t *testing.T) {
 			assert.NoDirExists(t, filepath.Join(home, "llama"), "nothing downloaded")
 		})
 	}
+}
+
+// -update must not say "no newer release" when it could not look for one.
+func TestUpdateNowWhileLocked(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("RAGCODE_HOME", home)
+	t.Setenv("RAGCODE_UPDATE_SOURCE", t.TempDir())
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "cache"), 0o755))
+	unlock, err := index.LockFile(filepath.Join(home, "cache", "update.lock"))
+	require.NoError(t, err)
+	defer unlock()
+	assert.ErrorContains(t, updateNow(context.Background(), filepath.Join(home, "config.yaml")), "another process is installing an update")
+}
+
+// A stop with a request still open after the drain is a normal stop.
+func TestServeHTTPStopsWithOpenRequest(t *testing.T) {
+	old := closeTimeout
+	closeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { closeTimeout = old })
+	a := verifyApp(t)
+	defer a.Close(context.Background())
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- serveHTTP(ctx, addr, a, slog.New(slog.DiscardHandler)) }()
+	var c net.Conn
+	require.Eventually(t, func() bool {
+		c, err = net.Dial("tcp", addr)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	defer c.Close()
+	_, err = c.Write([]byte("POST / HTTP/1.1\r\nHost: " + addr + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 100\r\n\r\n{"))
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond) // the server must be reading the body
+	cancel()
+	require.NoError(t, <-errc)
 }

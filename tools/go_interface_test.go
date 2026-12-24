@@ -1,11 +1,14 @@
 package tools
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	_ "github.com/doITmagic/rag-code-mcp/v2/parser/golang"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -289,4 +292,53 @@ func TestGrepNoteNamesTheDirectory(t *testing.T) {
 	assert.Contains(t, r.Message, "under "+filepath.Join(v.root, "pkg"))
 	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Foo::$bar"})
 	assert.Contains(t, r.Message, `finds "$bar" on 1 lines`)
+}
+
+// The cap on the exports listed does not cut the methods of an interface listed.
+func TestExportsCapKeepsInterfaceMethods(t *testing.T) {
+	v := newEnv(t, false, nil)
+	var src strings.Builder
+	src.WriteString("package api\n")
+	for i := range 6 {
+		fmt.Fprintf(&src, "\ntype Repo%d interface {\n", i)
+		for c := 'A'; c <= 'H'; c++ {
+			fmt.Fprintf(&src, "\t%c%c()\n", c, c+32)
+		}
+		src.WriteString("}\n")
+	}
+	for i := range 400 {
+		fmt.Fprintf(&src, "\nfunc F%d() {}\n", i)
+	}
+	v.addFiles(t, map[string]string{"go.mod": goMod, "api/a.go": src.String()})
+	var out struct {
+		Exports   map[string][]Export `json:"exports"`
+		Truncated bool                `json:"truncated"`
+	}
+	r, _ := v.call(t, "rag_list_package_exports", map[string]any{"workspace_root": v.root, "package": "example.com/app/api"})
+	data(t, r, &out)
+	assert.True(t, out.Truncated)
+	assert.Contains(t, r.Message, "300 exported symbols")
+	require.NotEmpty(t, out.Exports["interface"]) // which ones are kept follows their ids
+	for _, e := range out.Exports["interface"] {
+		assert.Len(t, e.Methods, 8, e.Name)
+	}
+}
+
+// Over 999 callers through two sources: the message blames the size of the
+// answer, not files deleted from disk.
+func TestUsagesOverStoreCapMessage(t *testing.T) {
+	v := newEnv(t, false, func(c *config.Config) { c.AutoIndex = false })
+	var src strings.Builder
+	src.WriteString("package api\n\ntype Store interface{ Save() }\n\ntype disk struct{}\n\nfunc (disk) Save() {}\n")
+	for i := range 1100 {
+		fmt.Fprintf(&src, "\nfunc d%d(d disk) { d.Save() }\n", i)
+	}
+	for i := range 11 {
+		fmt.Fprintf(&src, "\nfunc s%d(s Store) { s.Save() }\n", i)
+	}
+	v.addFiles(t, map[string]string{"go.mod": goMod, "api/a.go": src.String()})
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "api.disk.Save", "limit": 5000})
+	require.Equal(t, "ok", r.Status, r.Message)
+	assert.NotContains(t, r.Message, "deleted from disk")
+	assert.Contains(t, r.Message, "only the first 1010 referencing symbols")
 }

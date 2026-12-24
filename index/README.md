@@ -100,6 +100,7 @@ missing, empty or incomplete, or has to be rebuilt.
 | `Deleted` | Files purged from the index. |
 | `Phase` | `scanning`, `parsing`, `embedding`, `done`, `failed`, or `interrupted` when the context was cancelled. |
 | `Error` | The error of a run that ended `failed` or `interrupted`. |
+| `Refused` | The `ErrTooManyFiles` message of the last full run. Files runs keep it; a full run that gets through clears it. |
 | `Recreated` | This run dropped the collection. |
 | `Warning` | The run went on, but git refused the repository or some files were locked. |
 | `Busy` | The failed files that another process held locked. Not saved to disk; the engine retries them. |
@@ -182,7 +183,10 @@ runs over one root produce the same points.
 
 If the last saved phase is not `done`, the index may be partial, so a files run
 is widened to a full one. This is how a killed run resumes: the files it had
-recorded are unchanged and only the rest is indexed.
+recorded are unchanged and only the rest is indexed. The exception is a full run
+refused for `MaxFiles`, since the walk would be refused again: the files run
+indexes its files, returns no error and leaves `Phase` `failed` with the refusal
+in `Error`.
 
 ### 2. Model, Format and recreate
 
@@ -324,8 +328,9 @@ The first step that finds a candidate wins:
 | Step | Applies to | Result |
 |------|------------|--------|
 | 1. Same qualified name | Every relation with a `TargetQualifiedName` | `exact` |
+| 1b. Same name in the declaration file | JavaScript: `decl.T` is `decl.d.T` when only `decl.d.ts` declares `T` | `exact` |
 | 2. Qualified name ends with the target | Same | `exact` in Python and GDScript, `unique` elsewhere |
-| 3. The one top-level class of the module | `extends` of a whole module, or the script attached to a GDScript scene node (see [gdscript](../parser/gdscript/README.md#known-limitations-visible-in-the-code)) | `exact` |
+| 3. The one top-level class of the module | `extends` of a whole module, or the script attached to a GDScript scene node . GDScript inner classes (metadata `gd=inner`) do not count | `exact` |
 | 4. Top-level symbol of that name in the module | JavaScript, for `import { n }` of a declaration that is also the default export | `exact` |
 | 5. Member of a base of the owner | `X.m()` where `X` inherits `m` | `exact` |
 | 6. Name only | The owner exists but neither it nor its own bases declare the member, or the parser gave no qualified name | `unique` |
@@ -353,7 +358,8 @@ qualifier left after normalizing, goes from step 1 to its name.
 The relation also limits what it may point at:
 
 - Code never links to another language. Relations from `html` and `docs` do, on
-  purpose.
+  purpose. Their `imports` relations name a file, not a symbol, and stay without
+  a `TargetID`.
 - Only `imports` relations may target a template, scene node, doc chunk, route or
   hook. Otherwise `->default(0)` could link to a Blade view named `default`.
 - A call matched by name alone never binds to a variable, a constant or a Go

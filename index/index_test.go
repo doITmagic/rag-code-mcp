@@ -55,6 +55,10 @@ func (a lineAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 				s.Relations = append(s.Relations, parser.Relation{Kind: kind, TargetName: b[strings.LastIndex(b, ".")+1:], TargetQualifiedName: b, Line: i + 1})
 			}
 			syms = append(syms, s)
+		case strings.HasPrefix(line, "src "): // src path/file.ext: the page or doc imports a file
+			ref := strings.TrimPrefix(line, "src ")
+			syms = append(syms, parser.Symbol{Name: module, Kind: parser.KindTemplate, Module: module, Content: line, StartLine: i + 1, Relations: []parser.Relation{
+				{Kind: parser.RelImports, TargetName: ref, TargetQualifiedName: strings.TrimSuffix(ref, filepath.Ext(ref)), Line: i + 1}}})
 		case strings.HasPrefix(line, "method "): // method Owner.Name
 			owner, name, _ := strings.Cut(strings.TrimPrefix(line, "method "), ".")
 			syms = append(syms, parser.Symbol{Name: name, Owner: owner, Kind: parser.KindMethod, Module: module, Content: line, StartLine: i + 1})
@@ -1556,6 +1560,53 @@ func TestRunMaxFiles(t *testing.T) {
 	_, err = e.run(t, func(o *Options) { o.MaxFiles = 1 })
 	require.ErrorIs(t, err, ErrTooManyFiles)
 	assert.Equal(t, 2, e.count(t, store.Filter{}))
+}
+
+// After a refused full run a files run still indexes its files and keeps the
+// refusal, also over a partial index and past a failure of its own.
+func TestRunFilesAfterRefusal(t *testing.T) {
+	for _, before := range []string{"done", "interrupted"} {
+		t.Run(before, func(t *testing.T) {
+			e := newEnv(t)
+			a := e.write(t, "a.go", "func A\n")
+			e.write(t, "b.go", "func B\n")
+			_, err := e.run(t, nil)
+			require.NoError(t, err)
+			prev, _ := ReadStatus(e.root)
+			(&run{root: e.root, status: Status{Root: e.root, StartedAt: prev.StartedAt, Phase: before}}).writeStatus()
+			_, err = e.run(t, func(o *Options) { o.MaxFiles = 1 })
+			require.ErrorIs(t, err, ErrTooManyFiles)
+
+			files := func(o *Options) { o.MaxFiles = 1; o.Files = []string{a} }
+			src := "func A\n"
+			for i := range 3 { // the last one finds nothing to do
+				if i < 2 {
+					src += fmt.Sprintf("func A%d\n", i)
+					e.write(t, "a.go", src)
+				}
+				if i == 1 { // a run that fails does not lose the refusal
+					ok := e.emb.before
+					e.emb.before = func(context.Context, int32) error { return errors.New("embedder down") }
+					_, err = e.run(t, files)
+					e.emb.before = ok
+					require.Error(t, err)
+					require.NotErrorIs(t, err, ErrTooManyFiles)
+				}
+				st, err := e.run(t, files)
+				require.NoError(t, err)
+				assert.Contains(t, st.Error, "max_files (1)")
+				disk, _ := ReadStatus(e.root)
+				assert.Equal(t, "failed", disk.Phase)
+				assert.Contains(t, disk.Error, "max_files (1)")
+				assert.Len(t, e.symbols(t, a), min(i, 1)+2)
+			}
+			_, err = e.run(t, nil)
+			require.NoError(t, err)
+			disk, _ := ReadStatus(e.root)
+			assert.Equal(t, "done", disk.Phase)
+			assert.Empty(t, disk.Error+disk.Refused)
+		})
+	}
 }
 
 // A referrer re-indexed because its target moved is not read once it became a

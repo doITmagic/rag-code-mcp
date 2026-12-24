@@ -1376,6 +1376,18 @@ func TestReadFileBinaryUnknownExtension(t *testing.T) {
 	assert.Empty(t, out.Lines)
 }
 
+// A text file without a parser says why its outline is empty.
+func TestReadFileTextWithoutParser(t *testing.T) {
+	v := newEnv(t, false, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(v.root, "notes.txt"), []byte("one\ntwo\n"), 0o644))
+	var out struct{ Lines string }
+	r, res := v.call(t, "rag_read_file_context", map[string]any{"workspace_root": v.root, "file_path": "notes.txt"})
+	require.False(t, res.IsError, r.Message)
+	assert.Equal(t, "no outline: the file is not parsed (no analyzer)", r.Message)
+	data(t, r, &out)
+	assert.Contains(t, out.Lines, "    2 | two\n")
+}
+
 // Twins (overload signatures, a get/set pair: one qualified name in one
 // file) are one entry everywhere: one hierarchy node in both directions and
 // at every depth, one export, one search hit. A call naming another

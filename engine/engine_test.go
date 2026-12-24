@@ -1061,3 +1061,56 @@ func TestIDERulesRefuseSymlinkedDir(t *testing.T) {
 		t.Fatalf("project .gitignore overwritten through .ragcode symlink: got %q, want %q", data, original)
 	}
 }
+
+// An index from before the limit keeps following edits after a full run was
+// refused for max_files.
+func TestMaxFilesRefusalKeepsFileRuns(t *testing.T) {
+	cfg := testConfig(t)
+	st := store.NewMemory()
+	root := t.TempDir()
+	a := filepath.Join(root, "a.go")
+	writeFile(t, a, "func A\n")
+	writeFile(t, filepath.Join(root, "b.go"), "func B\n")
+	runs := func(e *Engine, queue func(w *Workspace)) Status {
+		w, err := e.Workspace(root)
+		require.NoError(t, err)
+		queue(w)
+		require.Eventually(t, func() bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return !w.running
+		}, 5*time.Second, 10*time.Millisecond)
+		return w.Status()
+	}
+	full := func(w *Workspace) { w.Index(false) }
+	e := New(cfg, st, &embed.Fake{}, nil)
+	require.Empty(t, runs(e, full).LastError)
+	e.Close()
+
+	cfg.MaxFiles = 1
+	e = New(cfg, st, &embed.Fake{}, nil)
+	defer e.Close()
+	require.Contains(t, runs(e, full).LastError, "max_files (1)")
+	src := "func A\n"
+	for i := range 2 {
+		src += fmt.Sprintf("func A%d\n", i)
+		writeFile(t, a, src)
+		s := runs(e, func(w *Workspace) { w.IndexFiles([]string{a}, nil) })
+		assert.Contains(t, s.LastError, "max_files (1)", "the refusal stays visible")
+		assert.Equal(t, "failed", s.Phase)
+		w, err := e.Workspace(root)
+		require.NoError(t, err)
+		hits, err := w.Scroll(context.Background(), store.Filter{FilePath: a}, 10)
+		require.NoError(t, err)
+		assert.Len(t, hits, i+2, "the edit after the refusal is indexed")
+	}
+	e.Close()
+
+	cfg.MaxFiles = 2
+	e = New(cfg, st, &embed.Fake{}, nil)
+	defer e.Close()
+	s := runs(e, full)
+	assert.Empty(t, s.LastError)
+	assert.Empty(t, s.Error)
+	assert.Equal(t, "done", s.Phase)
+}

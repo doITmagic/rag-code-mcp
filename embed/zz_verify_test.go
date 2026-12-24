@@ -41,3 +41,15 @@ func TestVerifyFakeEdges(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, int32(5), failed.Load())
 }
+
+// A server that died on its own is not reported as running.
+func TestStatusAfterServerDied(t *testing.T) {
+	l, _, _ := newTestLlama(t)
+	_, err := l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	require.Equal(t, "running", l.Status().State)
+	s := l.up.Load()
+	require.NoError(t, s.cmd.Process.Kill())
+	<-s.done
+	assert.Equal(t, "stopped", l.Status().State)
+}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -67,13 +68,14 @@ func (w *logFile) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.n++
-	// Another server rotated the shared log: follow it, or a second rotation
-	// would leave this process appending to an unlinked file.
-	if st, err := os.Stat(w.path); err == nil && w.fi != nil && !os.SameFile(st, w.fi) {
-		w.f.Close()
+	// Another server rotated the shared log, or someone deleted it: follow, or
+	// this process would keep appending to an unlinked file.
+	if st, err := os.Stat(w.path); errors.Is(err, os.ErrNotExist) || err == nil && w.fi != nil && !os.SameFile(st, w.fi) {
+		old := w.f
 		if err := w.open(); err != nil {
 			return 0, err
 		}
+		old.Close()
 	}
 	if w.n%1000 == 0 {
 		st, err := w.f.Stat()

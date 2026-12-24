@@ -47,7 +47,7 @@ and a final release ask different ones.
 `Run(ctx, source, target, current)` calls `Install` while holding
 `cache/update.lock`, so that several servers starting together do not race. Both
 return the installed version, or `""` with a nil error when there is nothing
-newer. `Run` gives the same answer when another process holds the lock.
+newer. `Run` returns `index.ErrLocked` when another process holds the lock.
 
 `Remember(path)` records the binary this process started from. `Replaced()`
 becomes true once another file is at that path, after an update or a reinstall.

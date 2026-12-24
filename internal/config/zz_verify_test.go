@@ -108,9 +108,11 @@ func TestVerifyEnvAppliesOnMissingFileAndIsValidated(t *testing.T) {
 	assert.ErrorContains(t, err, "allowed_workspace_paths")
 
 	t.Setenv("RAGCODE_ALLOWED_PATHS", string(os.PathListSeparator))
-	cfg, err = Load(path)
-	require.NoError(t, err)
-	assert.Empty(t, cfg.AllowedWorkspacePaths, "separator-only env clears the list")
+	_, err = Load(path)
+	assert.ErrorContains(t, err, "RAGCODE_ALLOWED_PATHS", "a value without a path must not lift the restriction")
+	t.Setenv("RAGCODE_ALLOWED_PATHS", " ")
+	_, err = Load(path)
+	assert.ErrorContains(t, err, "RAGCODE_ALLOWED_PATHS")
 }
 
 func TestVerifyEnvEmptyValueDoesNotOverride(t *testing.T) {
@@ -254,4 +256,28 @@ func TestVerifyLoggerThroughLogFile(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), "msg=hello n=1")
+}
+
+// A log file deleted by hand is created again at the next line.
+func TestVerifyLogFileDeleted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses to delete an open file")
+	}
+	p := filepath.Join(t.TempDir(), "r.log")
+	w, err := OpenLogFile(p, 1)
+	require.NoError(t, err)
+	defer w.Close()
+	_, err = w.Write([]byte("one\n"))
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(p))
+	_, err = w.Write([]byte("two\n"))
+	require.NoError(t, err)
+	data, err := os.ReadFile(p)
+	require.NoError(t, err)
+	assert.Equal(t, "two\n", string(data))
+}
+
+// A token written as the user name is a secret too.
+func TestVerifyRedactedToken(t *testing.T) {
+	assert.Equal(t, "https://xxxxx@h/x", Redacted("https://tok@h/x"))
 }

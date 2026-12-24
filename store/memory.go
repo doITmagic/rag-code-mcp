@@ -93,6 +93,8 @@ func (m *Memory) Upsert(ctx context.Context, collection string, items []Item) er
 		if len(it.Vector) != c.dim {
 			return fmt.Errorf("store: vector size %d, collection %q has %d", len(it.Vector), collection, c.dim)
 		}
+	}
+	for _, it := range items {
 		c.points[it.Symbol.ID] = it
 	}
 	return nil

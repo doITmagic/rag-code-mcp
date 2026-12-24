@@ -177,7 +177,11 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 	data["outline"] = outline
 	data["start_line"], data["end_line"] = 1, end
 	data["lines"] = numbered(lines, 1, 1, end)
-	return answer("ok", "", data, w, false)
+	msg := ""
+	if why != "" {
+		msg = "no outline: the file is not parsed (" + why + ")"
+	}
+	return answer("ok", msg, data, w, false)
 }
 
 // numbered formats lines start..end (1-based, inclusive) with line numbers,

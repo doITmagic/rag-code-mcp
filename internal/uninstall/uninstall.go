@@ -32,6 +32,43 @@ type Options struct {
 	Out    io.Writer
 }
 
+// owned lists what RagCode writes below its global directory.
+var owned = []string{"config.yaml", "roots.json*", "bin/rag-code-mcp*", "bin/.rag-code-mcp-*", "logs/ragcode.log*",
+	"cache/update.*", "cache/llama.lock", "cache/ollama-*", "index/ragcode-*", "llama/b[0-9]*-*", "llama/.b[0-9]*", "llama/.download-*",
+	"models/" + llama.ModelName + ".gguf", "models/.download-*", "run/*"}
+
+// removeHome deletes the global directory home: all of it when it is std, the
+// ~/.ragcode that only RagCode uses, else only what RagCode writes there and
+// then the directories left empty. A directory the user named in RAGCODE_HOME
+// may hold other files.
+func removeHome(home, std string) error {
+	if filepath.Clean(home) == filepath.Clean(std) {
+		return os.RemoveAll(home)
+	}
+	var errs []error
+	for _, o := range owned {
+		ps, _ := filepath.Glob(filepath.Join(globEscape(home), filepath.FromSlash(o)))
+		for _, p := range ps {
+			errs = append(errs, os.RemoveAll(p))
+		}
+	}
+	for _, d := range []string{"bin", "logs", "cache", "index", "llama", "models", "run", ""} {
+		_ = os.Remove(filepath.Join(home, d)) // only an empty one goes
+	}
+	if es, err := os.ReadDir(home); err == nil && len(es) > 0 {
+		errs = append(errs, fmt.Errorf("kept %s: it holds files that are not of RagCode (%s, ...)", home, es[0].Name()))
+	}
+	return errors.Join(errs...)
+}
+
+// globEscape quotes what filepath.Glob would read as a pattern in dir.
+func globEscape(dir string) string {
+	if runtime.GOOS == "windows" { // no escape character there; brackets in a path are rare
+		return dir
+	}
+	return regexp.MustCompile(`[\\*?\[]`).ReplaceAllString(dir, `\$0`)
+}
+
 // Binary is the installed server path for the global dir.
 func Binary(home string) string {
 	p := filepath.Join(home, "bin", "rag-code-mcp")
@@ -114,7 +151,7 @@ func Run(ctx context.Context, o Options) error {
 	if abs, err := filepath.Abs(home); err != nil || resolve(abs) == resolve(userHome) || filepath.Dir(abs) == abs ||
 		strings.HasPrefix(resolve(userHome), resolve(abs)+string(filepath.Separator)) {
 		warn(o.Out, "not removing "+home+": it is the home directory, one of its parents or a filesystem root; check RAGCODE_HOME")
-	} else if err := os.RemoveAll(home); err != nil {
+	} else if err := removeHome(home, filepath.Join(userHome, ".ragcode")); err != nil {
 		warn(o.Out, err.Error())
 	}
 

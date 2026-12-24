@@ -55,7 +55,7 @@ Tests:
 | `stop_test.go` | `sameExe`: the same path in another case or with `..` matches, a same-named file in another folder does not. Runs on every OS. |
 | `stop_windows_test.go` | Build tag `windows`. Two copies of the test binary under one unique image name in two folders: `StopProcess` stops the one at `binary` and the other keeps running (`TestStopProcessOnlyStopsThisPath`). |
 | `ollama_test.go` | `RemoveOllama` and its steps against a fake `docker` that keeps the container and volume as files: the container and its volume go; a host directory or another volume is never removed; image names (tag, digest, registry prefix accepted, `evil/ollama` and `ollama/ollama-fork` refused); the image without the `/root/.ollama` mount is foreign; no container, a container that vanishes between `ps` and `inspect`, a Docker that does not answer; a failed `rm -f` or `volume rm` with and without the object being gone; `-docker` leaves a foreign container, removes an orphan volume by name and warns when it cannot. |
-| `zz_verify_test.go` | Verification tests: garbage `roots.json` and a cancelled context neither panic nor hang, and the home is still removed; closed stdin when an answer is needed fails `Run`; a `RAGCODE_HOME` override is removed and its PATH line stripped while `~/.ragcode` stays; `RAGCODE_HOME` set to the user home or one of its parents is never deleted. |
+| `zz_verify_test.go` | Verification tests: garbage `roots.json` and a cancelled context neither panic nor hang, and the home is still removed; closed stdin when an answer is needed fails `Run`; a `RAGCODE_HOME` override is removed and its PATH line stripped while `~/.ragcode` stays; `RAGCODE_HOME` set to the user home or one of its parents is never deleted; files that are not of RagCode in a `RAGCODE_HOME` directory are kept (`TestRunKeepsForeignFilesInRagcodeHome`). |
 
 ## Key types and functions
 
@@ -155,8 +155,11 @@ warning and no per-workspace folder is removed. For each root:
 
 ### Global directory
 
-`config.HomeDir()` (`$RAGCODE_HOME` or `~/.ragcode`) is removed recursively:
-binary, `config.yaml`, logs, `roots.json` and every index under `index/`.
+The default `~/.ragcode` is removed recursively: binary, `config.yaml`, logs,
+`roots.json`, the runtime, the model and every index under `index/`. A
+directory set by `RAGCODE_HOME` may hold other files: only the ones RagCode
+writes are removed (`owned`), then the directories left empty, and a warning
+names the directory when something else is left in it.
 Because `RAGCODE_HOME` is user input, the directory is **not** removed when it
 resolves (following symlinks) to the user's home directory or one of its
 parents (`/home`), or is a filesystem root; a warning tells the user to check `RAGCODE_HOME`.

@@ -56,7 +56,8 @@ graph LR
   packages). Nothing is installed in the system. If it still does not start,
   nothing is kept and the error gives the server's output and the package to
   install by hand. The process remembers that failure for an hour and answers
-  with it, so the retries of an index run do not download the runtime again.
+  with it, so the retries of an index run do not download the runtime again; a
+start that got no answer within a minute is not remembered.
 
 ## Where files go
 

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -304,6 +305,13 @@ func TestFetchRuntimeServerDoesNotStart(t *testing.T) {
 	failed.Store(dir, failure{time.Now().Add(-2 * time.Hour), err})
 	require.Error(t, o.fetchRuntime(context.Background(), dir))
 	assert.Greater(t, reqs.Load(), before, "after an hour it is tried again")
+
+	o.Home = t.TempDir()
+	dir = filepath.Dir(o.ServerPath())
+	tryServer = func(context.Context, string) error { return fmt.Errorf("no answer: %w", context.DeadlineExceeded) }
+	require.Error(t, o.fetchRuntime(context.Background(), dir))
+	tryServer = func(context.Context, string) error { return nil }
+	require.NoError(t, o.fetchRuntime(context.Background(), dir), "one that ran out of time is tried again at once")
 }
 
 func TestTryServerReportsTheOutput(t *testing.T) {

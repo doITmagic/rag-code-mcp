@@ -138,6 +138,9 @@ var tryServer = func(ctx context.Context, server string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute) // an antivirus scans it first
 	defer cancel()
 	out, err := exec.CommandContext(ctx, server, "--version").CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("no answer within a minute: %w", ctx.Err())
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -407,7 +410,8 @@ func (o Options) fetchRuntime(ctx context.Context, dir string) error {
 	}
 	if err := tryServer(ctx, server); err != nil {
 		if err := o.addLibraries(ctx, server, err); err != nil {
-			if errors.Is(err, errDoesNotStart) && ctx.Err() == nil {
+			// one that ran out of time (an antivirus, a busy disk) may start the next time
+			if errors.Is(err, errDoesNotStart) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				failed.Store(dir, failure{time.Now(), err})
 			}
 			return err

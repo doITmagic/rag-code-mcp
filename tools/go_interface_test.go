@@ -242,6 +242,8 @@ func TestUsagesOfGoInterfaceListItsImplementers(t *testing.T) {
 		"ast/a.go": "package ast\n\ntype Expr interface{ exprNode() }\n\ntype Lit struct{}\n\nfunc (Lit) exprNode() {}\n\nfunc Walk(e Expr) { e.exprNode() }\n",
 		"cql/b.go": "package cql\n\ntype Expr interface{ exprNode() }\n\ntype Col struct{}\n\nfunc (Col) exprNode() {}\n",
 		"cyc/c.go": "package cyc\n\ntype I interface {\n\tM()\n\tN()\n}\n\ntype A struct {\n\t*B\n\t*C\n}\n\ntype B struct{ *A }\n\nfunc (*A) N() {}\n\ntype C struct{}\n\nfunc (C) M() {}\n",
+		"api/coded.go": "package api\n\nimport \"io\"\n\ntype Coded interface {\n\terror\n\tCode() int\n}\n\ntype Both struct{}\n\nfunc (Both) Error() string { return \"\" }\n\nfunc (Both) Code() int { return 0 }\n\n" +
+			"type OnlyCode struct{}\n\nfunc (OnlyCode) Code() int { return 0 }\n\ntype R = io.Reader\n\ntype Aliased interface {\n\tR\n\tID() string\n}\n",
 		"net/n.go": "package net\n\nimport \"io\"\n\ntype Conn interface {\n\tio.Closer\n\tID() string\n}\n\ntype User struct{}\n\nfunc (User) ID() string { return \"\" }\n",
 	})
 	got, _ = impls("ast.Expr", 0)
@@ -253,7 +255,13 @@ func TestUsagesOfGoInterfaceListItsImplementers(t *testing.T) {
 	assert.ElementsMatch(t, []string{"example.com/app/cyc.A", "example.com/app/cyc.B"}, got, "types that embed each other")
 	got, r = impls("net.Conn", 0)
 	assert.Equal(t, []string{"example.com/app/net.User"}, got)
-	assert.Contains(t, r.Message, "the methods of io.Closer, which it embeds from outside the workspace, were not checked")
+	assert.Contains(t, r.Message, "the methods of io.Closer, which it embeds, were not checked")
+	got, r = impls("api.Coded", 0)
+	assert.Equal(t, []string{"example.com/app/api.Both"}, got, "an embedded error asks for Error() string")
+	assert.NotContains(t, r.Message, "not checked")
+	got, r = impls("api.Aliased", 0)
+	assert.Equal(t, []string{"example.com/app/net.User"}, got)
+	assert.Contains(t, r.Message, "the methods of example.com/app/api.R, which it embeds, were not checked")
 }
 
 func TestGoShape(t *testing.T) {

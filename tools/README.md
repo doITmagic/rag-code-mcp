@@ -485,8 +485,11 @@ types have. Each is a usage of kind `implements` on the line the type is
 declared; the message counts them and says they were worked out, not
 declared. A type that has the methods only with a pointer receiver counts; an
 interface that embeds it is an `extends` usage instead, and an empty
-interface lists none. The message names the interfaces from outside the
-workspace it embeds (`net.Conn`), whose methods were not checked. They come first within `limit`. Checked against the Go
+interface lists none. The message names the embedded interfaces whose
+methods were not checked: those from outside the workspace (`net.Conn`; the
+`Error` of an embedded `error` is known) and those behind another name
+(`type R = io.Reader`). A type that gets a method from two embedded types at
+one depth is listed too, though Go calls it ambiguous. They come first within `limit`. Checked against the Go
 type checker on two repositories (187 interfaces): precision 0.99, recall
 0.99; the wrong ones come from what `via` does not know either (methods of
 embedded external interfaces, equal type names of two packages).

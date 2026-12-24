@@ -356,7 +356,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if len(impls) > 0 {
 		msg += fmt.Sprintf("; %d are the types that implement it, kind implements (worked out from their methods, not declared)", len(impls))
 		if len(outside) > 0 {
-			msg += "; the methods of " + strings.Join(outside, ", ") + ", which it embeds from outside the workspace, were not checked"
+			msg += "; the methods of " + strings.Join(outside, ", ") + ", which it embeds, were not checked"
 		}
 	}
 	if viaCount > 0 {
@@ -605,8 +605,8 @@ func goVia(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []
 // interface sym, as goVia decides it: Go has no implements clause, so the
 // index holds no relation for them.
 // shortcut: the limits of goVia; the first MaxScroll methods of a name only.
-// outside are the interfaces from outside the workspace it embeds, whose
-// methods are not known.
+// outside are the interfaces it embeds whose methods are not known: those from
+// outside the workspace and those behind another name.
 func goImplementers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol, limit int) (out []parser.Symbol, outside []string) {
 	if sym.Language != "go" || sym.Kind != parser.KindInterface {
 		return nil, nil
@@ -660,7 +660,7 @@ type goSets struct {
 	w       *engine.Workspace
 	found   map[string][]parser.Symbol // scroll cache, by filter key
 	known   map[goHas]bool
-	outside []string // interfaces need met that are not in the workspace
+	outside []string // embedded interfaces need could not follow
 }
 
 type goHas struct {
@@ -751,10 +751,14 @@ func (g *goSets) need(qn string) (need []goMethod) {
 	for len(queue) > 0 && len(seen) < candidateLimit {
 		i := queue[0]
 		queue = queue[1:]
-		if seen[i.ID] || i.Kind != parser.KindInterface {
+		if seen[i.ID] {
 			continue
 		}
 		seen[i.ID] = true
+		if i.Kind != parser.KindInterface { // type Reader = io.Reader
+			g.skip(i.QualifiedName)
+			continue
+		}
 		if ns := i.Metadata["methods"]; ns != "" {
 			for _, n := range strings.Split(ns, ",") {
 				m := goMethod{name: n}
@@ -775,13 +779,22 @@ func (g *goSets) need(qn string) (need []goMethod) {
 				queue = append(queue, g.scroll("id:"+r.TargetID, store.Filter{IDs: []string{r.TargetID}})...)
 			case r.TargetQualifiedName != "":
 				up := iface(r.TargetQualifiedName)
-				if queue = append(queue, up...); len(up) == 0 && !slices.Contains(g.outside, r.TargetQualifiedName) {
-					g.outside = append(g.outside, r.TargetQualifiedName)
+				if queue = append(queue, up...); len(up) == 0 {
+					g.skip(r.TargetQualifiedName)
 				}
+			case r.TargetName == "error":
+				need = append(need, goMethod{name: "Error", shape: "func() string"})
 			}
 		}
 	}
 	return need
+}
+
+// skip notes an embedded interface whose methods are not known.
+func (g *goSets) skip(qn string) {
+	if !slices.Contains(g.outside, qn) {
+		g.outside = append(g.outside, qn)
+	}
 }
 
 var (

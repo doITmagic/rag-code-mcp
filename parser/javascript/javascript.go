@@ -225,7 +225,7 @@ var (
 	reCondFraction = regexp.MustCompile(`\?\.([0-9])`)
 )
 
-// parse is parser.ParseTree for a script. The javascript grammar refuses every
+// parse is parseTree (parser.ParseTree or ParseImported) for a script. The javascript grammar refuses every
 // `@(...)` on a class member, the typescript ones a call chain inside it, so a
 // file they refuse is parsed again with " @(" read as the call "@_(", "?.5" as
 // the name "?_5" (as "? 5" it could take no ".toFixed()") and, for javascript, "@(x()) class"
@@ -233,8 +233,8 @@ var (
 // parenthesis; the same bytes in a string or a comment stay inside it. Names and
 // Content come from the real source, where that callee reads "@". The second
 // tree counts only when it is not refused.
-func parse(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
-	tree, lang, err := parser.ParseTree(grammar, src)
+func parse(parseTree func(string, []byte) (*gotreesitter.Tree, *gotreesitter.Language, error), grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
+	tree, lang, err := parseTree(grammar, src)
 	if err != nil || !refused(tree, lang) {
 		return tree, lang, err
 	}
@@ -246,7 +246,7 @@ func parse(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Langua
 	if bytes.Equal(alt, src) {
 		return tree, lang, nil
 	}
-	again, _, err := parser.ParseTree(grammar, alt)
+	again, _, err := parseTree(grammar, alt)
 	if err != nil {
 		return tree, lang, nil
 	}
@@ -270,7 +270,7 @@ func refused(tree *gotreesitter.Tree, lang *gotreesitter.Language) bool {
 // export lists, so calls resolve forward references. The caller releases
 // the tree.
 func scanScript(grammar string, src []byte, shared *sync.Map, wsRoot, module, dir, component string, sfc bool) (*fileCtx, *gotreesitter.Tree, error) {
-	tree, lang, err := parse(grammar, src)
+	tree, lang, err := parse(parser.ParseTree, grammar, src)
 	if err != nil {
 		return nil, nil, err
 	}

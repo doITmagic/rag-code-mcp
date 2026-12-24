@@ -229,7 +229,7 @@ func TestVerifyRobustness(t *testing.T) {
 			}()
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(30 * time.Second): // over the 12 s a source of 860 KB may take, more with -race
 				t.Fatal("hang")
 			}
 			if err != nil && (strings.Contains(err.Error(), "parse stopped") || strings.Contains(err.Error(), "brackets")) {

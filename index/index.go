@@ -58,8 +58,8 @@ const (
 	// the longest run one token can span, so a text over it cannot fit the
 	// model anyway. A symbol under it goes whole and the model decides: the
 	// embedder cuts a text the server refuses, by the token count the server
-	// reports. Walk skips files over 256 KiB, so the bound only bites for an
-	// embed_max_tokens below 4096.
+	// reports. Walk skips files over 1 MiB, so with the default limit the
+	// bound only bites for a symbol over 512 KiB.
 	embedMaxBytesPerToken = 64
 	lookupBatch           = 500 // values per lookup: ids, qualified names or names
 )
@@ -779,7 +779,7 @@ func parseOne(root, path string, shared *sync.Map, budget *semaphore.Weighted) (
 		p.err = fmt.Errorf("%s is no longer a regular file", path)
 		return p
 	}
-	if p.info.Size() > maxFileSize {
+	if p.info.Size() > sizeCap(path) {
 		return p // grew past the cap since the walk: indexed as empty
 	}
 	at := clock()

@@ -621,12 +621,20 @@ index nor the embedder.
 |---|---|
 | a line range | `start_line`, `end_line`, `lines` |
 | `symbol` | `symbols`: every match in the file, with content, doc, relations, metadata and `name` as in `rag_search` |
-| neither | `outline`, plus the first 120 lines as in a range |
+| neither | `outline`, `more_symbols` when the outline is too large, plus the first 120 lines as in a range |
 
 `symbol` takes precedence over the line numbers. A relation is written as
 `<kind> <target>`, for example `call store.Open`, and each appears once.
 `language` is added in the last two modes when the parser found symbols. Lines
 are cut at 2000 bytes and signatures at 200 bytes.
+
+Clients refuse an answer that is too large, so the content of the symbols stops at
+40,000 bytes together, and its last line says from which `start_line` to go on.
+The outline keeps to the same size. In a file with some 200 symbols or more only the
+first ones are whole in `outline`. The others are in `more_symbols` as `<start_line>
+<name>`, without the package or module that all of them share. Each name works as the
+`symbol` input. With more than about 1000 symbols the names do not fit either, and the
+message says from which line on they are left out.
 
 These are tool errors:
 
@@ -636,9 +644,9 @@ These are tool errors:
 - a range that is negative, reversed or past the end of the file;
 - a `symbol` that is not in the file, or a file that is not parsed.
 
-A file the index skips, for example because it is minified or too large, is not
-parsed here either, because parsing a large bundle takes too much time and
-memory. Without `symbol` the answer has the first 120 lines and a message with
+A file the index skips, for example because it is minified, over 1 MiB or a
+document over 256 KiB, is not parsed here either, because parsing a large bundle
+takes too much time and memory. Without `symbol` the answer has the first 120 lines and a message with
 the reason. A file of a type RagCode has no parser for returns the same, with an
 empty `outline`. A binary file, one with a NUL byte in its first
 8 KiB, never returns lines.

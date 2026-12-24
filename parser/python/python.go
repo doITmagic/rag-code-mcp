@@ -652,7 +652,7 @@ func (c *fileCtx) reexports(pkg string) map[string]string {
 	for _, d := range dirs {
 		path := filepath.Join(d, filepath.Join(strings.Split(pkg, ".")...), "__init__.py")
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 || !parser.InRoot(c.root, path) { // a symlinked directory may lead out of the root
+		if err != nil || !info.Mode().IsRegular() || info.Size() > parser.MaxSource || !parser.InRoot(c.root, path) { // a symlinked directory may lead out of the root
 			continue
 		}
 		m = initTable(c.root, path, info)
@@ -688,7 +688,7 @@ func initTable(root, path string, info os.FileInfo) map[string]string {
 	if err != nil {
 		return nil
 	}
-	tree, lang, err := parser.ParseTree("python", src)
+	tree, lang, err := parser.ParseImported("python", src)
 	if err != nil {
 		return nil
 	}

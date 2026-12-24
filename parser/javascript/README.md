@@ -242,8 +242,9 @@ Limits of the search:
 - When nothing declares the name, the target stays `<module>.<name>`. A named
   re-export whose source cannot be read still maps to that source.
 - Cycles are safe. The search for one name stops after 4096 modules.
-- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 4 MiB are read. The
-  file itself may not be a symlink.
+- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 1 MiB
+  (`parser.MaxSource`) are read. The file itself may not be a symlink. They are
+  parsed with `parser.ParseImported`, which limits how many are parsed at once.
 - The cache is keyed by root and path and checked against mtime and size. A file
   read within 2 seconds of its mtime is not cached (`parser.Racy`), because a
   second write could leave the mtime unchanged. It is also read again when the
@@ -477,8 +478,9 @@ components (`<router-view>`) and of Nuxt auto-imports.
   as open.
 - The parse time of the `javascript` grammar grows faster than the number of
   top-level statements. On 2026-12-24, on an i9-14900K, 20,000 declarations took
-  1.7 s and 30,000 hit the 3 s parse timeout, which makes the file count as
-  failed. The `typescript` grammar parsed 40,000 in 0.4 s.
+  2.6 s and 40,000, a file of 838 KiB, took 11.8 s. The timeout for a file of that
+  size is 12 s, and one that reaches it counts as failed. The `typescript` grammar
+  parsed 40,000 in 0.4 s.
 
 ### `window` assignments
 

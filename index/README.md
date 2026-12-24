@@ -67,7 +67,7 @@ graph LR
 
 | File | Covers |
 |------|--------|
-| `budget_test.go` | The limit on source bytes parsed at once. |
+| `budget_test.go` | The limit on source bytes parsed at once, and source files over 256 KiB. |
 | `probe_test.go` | When a run may, and may not, start the embedder to ask for the vector size. |
 | `racy_test.go` | Files rewritten with the same size and mtime. |
 | `twins_test.go` | Several symbols with one qualified name in one file. |
@@ -116,7 +116,7 @@ The doc comments cover the rest. These have a contract that is easy to miss:
 
 | Function | Watch out for |
 |----------|---------------|
-| `Skip(path, info, head)` | With a `nil` head it cannot detect a binary file. |
+| `Skip(path, info, head)` | With a `nil` head it cannot detect a binary file of up to 256 KiB. A larger source file it opens itself to read the head. |
 | `GitIgnored(root, files)` | Files outside a git work tree are never ignored. |
 | `LoadState(root)` | A missing file is an empty state and no error. A corrupt one gives an empty state and the error. |
 | `Running(root)` | Always `false` where the lock is a no-op. |
@@ -277,10 +277,13 @@ workspace. The run parses twice instead:
 - Pass 2 parses again in batches of about 4 MiB of source. Each batch is
   resolved, embedded and stored before the next one is parsed.
 
-Two workers parse, with at most 256 KiB of source in progress between them.
-Tree-sitter can need several hundred times the size of a file while it parses,
-and a laptop needs its CPU for the embedding model. A panic in an analyzer
-counts as a failure of that file.
+Two workers parse, with at most 256 KiB of source in progress between them. A
+larger file is parsed alone. The JavaScript and Python analyzers also parse
+modules that a file imports. Those count against a second limit of the same size
+([`ParseImported`](../parser/README.md#tree-sitter-helpers-tsgo)), so at most one
+large module is parsed next to the file that needs it. Tree-sitter can need 2000
+times the size of a file while it parses, and a laptop needs its CPU for the
+embedding model. A panic in an analyzer counts as a failure of that file.
 
 Files can change while the run works:
 
@@ -288,7 +291,7 @@ Files can change while the run works:
   state holds the older mtime and the next run picks the file up again.
 - A file deleted before pass 1 reaches it is purged and is not a failure. This is
   common during a checkout.
-- A file that grew past 256 KiB since the walk is recorded without symbols.
+- A file that grew past its size limit since the walk is recorded without symbols.
 - If pass 2 finds other IDs than pass 1, or finds the file gone, the state also
   keeps the pass 1 IDs and gets a zero mtime. Callers may already point at those IDs, and
   the next run has to see them vanish.
@@ -409,8 +412,9 @@ The text of a symbol is its kind, qualified name, signature, doc and content,
 wrapped with the document prefix of the model (`embed.DocText`). The indexer does
 not guess whether the text fits the model. The [embedder](../embed/README.md)
 cuts a text the model refuses. The only cut here is a memory bound of 64 bytes
-per token of the limit. With files capped at 256 KiB it matters only for a limit
-under 4096 tokens. The stored content is always whole.
+per token of the limit. With the default limit of 8192 tokens that is 512 KiB, so
+it matters only for a symbol that is most of a very large file. The stored content
+is always whole.
 
 A symbol whose text did not change keeps its stored vector. After an edit only
 the symbols whose text changed are embedded, and a file that is parsed again only
@@ -474,13 +478,33 @@ leaving it out:
 | Reason | Rule |
 |--------|------|
 | `not a regular file` | Symlinks, FIFOs, devices. They are never opened. |
-| `over 256 KiB` | Usually bundles or generated code, and costly for tree-sitter. |
+| `over 1 MiB` | Usually bundles or generated code, and costly for tree-sitter. |
+| `over 256 KiB` | Documents, data files, HTML and Godot scenes only. A changelog or a dump of that size adds hundreds of chunks that are not worth a search. |
 | `path is not valid UTF-8` | The store keeps paths as JSON text and could not return the same path. |
 | `minified` | `*.min.js`, `*.min.css`, `*.map`. |
 | `lockfile` | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `composer.lock`, `go.sum`, `Cargo.lock`, `poetry.lock`. |
 | `secret` | The name marks credentials, see below. |
 | `no analyzer` | No parser is registered for the file. |
 | `binary` | A NUL byte in the first 8 KiB. |
+| `over 256 KiB and minified` | A larger source file with a line over 2 KiB in its first 8 KiB: a bundle, or data such as a font in base64. |
+| `over 256 KiB and generated` | A larger source file with a header that says so in its first 8 KiB, see below. |
+
+Source files of up to 256 KiB are indexed even when they are generated. In large
+projects the central file is often hand-written and over that size, so size alone
+decides only from 1 MiB.
+
+A line marks the file as generated when it starts, after the comment characters,
+with one of these:
+
+- `@generated`
+- `Code generated by`, `via` or `from`
+- `This file is generated`, also `was`, `has been`, `auto-generated`,
+  `automatically generated`, and `code` or `module` for `file`
+- `Generated by` and similar, when `do not edit` or `do not modify` follows within
+  200 characters, on the same line or below
+
+A comment that only mentions generated code does not count. A header in other
+words is not recognised, and the file is then indexed.
 
 `Secret` matches these names, ignoring case:
 
@@ -490,11 +514,12 @@ leaving it out:
   `.yml`, `.toml`, `.ini`, `.xml`, `.properties`, `.conf`, `.cfg`, `.txt`. A
   `credentials.go` is code and is indexed.
 
-The binary check comes last because it has to open the file, and on Windows each
-first open can cost an antivirus scan. The walk does not open files that git
-ignores, nor files the state already knows with the same size and mtime. A full run
-with nothing to do therefore opens no source file, apart from recently written
-ones that still have a hash.
+The checks of the content come last because they have to open the file, and on
+Windows each first open can cost an antivirus scan. The walk does not open files
+that git ignores, nor files the state already knows with the same size and mtime.
+A full run with nothing to do therefore opens no source file, apart from recently
+written ones that still have a hash and source files over 256 KiB, of which every
+walk reads the first 8 KiB.
 
 ### .gitignore handling
 
@@ -521,6 +546,9 @@ owner.
 - A hidden file with a source extension (`pkg/.hidden.py`) is indexed. Only
   hidden directories are pruned.
 - A secret inside a file with an ordinary name is not detected.
+- A bundle of 256 KiB to 1 MiB that is neither minified nor marked as generated,
+  such as a vendored `leaflet-src.js`, is indexed. So is a data table, for example
+  a character set in Go. Put its directory in `exclude_patterns`.
 - Replacing an old file with other bytes of the same size and the same old mtime
   (`tar -x`, `cp -p`, `rsync -a`) is not noticed.
 - A member inherited from a base of a base resolves by name only.

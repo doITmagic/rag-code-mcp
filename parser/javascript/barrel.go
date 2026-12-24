@@ -90,7 +90,7 @@ func (c *fileCtx) barrel(m string) *barrel {
 	for _, ext := range []string{".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"} {
 		p := filepath.Join(c.root, filepath.FromSlash(m)+ext)
 		info, err := os.Lstat(p)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > parser.MaxSource {
 			continue
 		}
 		key, pkgs := c.root+"\x00"+p, packagesOf(c.shared, c.root, path.Dir(m)).sum
@@ -121,7 +121,7 @@ func readBarrel(shared *sync.Map, root, m, p, ext string) *barrel {
 		return b
 	}
 	grammar := map[string]string{".ts": "typescript", ".tsx": "tsx"}[ext]
-	tree, lang, err := parse(or(grammar, "javascript"), src)
+	tree, lang, err := parse(parser.ParseImported, or(grammar, "javascript"), src)
 	if err != nil {
 		return b
 	}

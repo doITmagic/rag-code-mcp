@@ -233,11 +233,22 @@ Once the mtime is old enough the hash is dropped and the file is no longer
 opened. Git calls such files "racily clean" and compares their contents too.
 
 A full run purges every state entry that the walk did not list. It also compares
-the project files, `go.mod`, `tsconfig*.json` and `jsconfig.json`, with
-`State.Projects`. When the module line of a `go.mod` or the content of one of the
-others changes, or such a file appears or goes, every Go or JavaScript file below
-it is parsed again. Without this, files nobody edited would keep symbols under
-the old import path.
+the project files with `State.Projects`. When the key of one changes, or such a
+file appears or goes, every Go or JavaScript file below it is parsed again.
+Without this, files nobody edited would keep symbols and links under the old
+import path.
+
+| Project file | Its key |
+|---|---|
+| `go.mod` | the module line |
+| `tsconfig*.json`, `jsconfig.json` | the whole content |
+| `package.json` or `pnpm-workspace.yaml` that declares a workspace | the names, directories and entry points of all its packages |
+| any other `package.json` | none |
+
+A new version or dependency in a `package.json` therefore parses nothing again.
+The first full run over an index that has no key yet for such a monorepo parses
+its JavaScript files once. Their symbols do not change, so nothing is embedded
+again.
 
 If the walk finds more than `MaxFiles` files, the run stops with
 `ErrTooManyFiles`. A collection that was just created or empty is deleted, so

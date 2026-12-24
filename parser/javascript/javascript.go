@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/odvcencio/gotreesitter"
@@ -41,6 +42,7 @@ type fileCtx struct {
 	imports   map[string]string      // local name -> qualified name ("m.default", "m.name", "m")
 	defs      map[string]parser.Kind // top-level declared names and what they are
 	exported  map[string]bool        // names exported by export {}, module.exports, exports.x
+	shared    *sync.Map              // parser.File.Shared, holds the packages of the workspace
 	alias     *aliases               // tsconfig paths and project dir, loaded on the first bare specifier
 	noFollow  bool                   // a barrel being read: imports are not followed through re-exports
 	anonDef   bool                   // an `export default` with no local name (function, object, call)
@@ -56,8 +58,8 @@ type fileCtx struct {
 	winAlias  map[string]string      // window.x = y: x -> y, the last assignment of the file winning
 }
 
-func newCtx(src []byte, lang *gotreesitter.Language, wsRoot, module, dir, component string) *fileCtx {
-	return &fileCtx{src: src, lang: lang, module: module, dir: dir, root: wsRoot, component: component,
+func newCtx(src []byte, lang *gotreesitter.Language, shared *sync.Map, wsRoot, module, dir, component string) *fileCtx {
+	return &fileCtx{src: src, lang: lang, module: module, dir: dir, shared: shared, root: wsRoot, component: component,
 		imports: map[string]string{}, defs: map[string]parser.Kind{}, exported: map[string]bool{},
 		exportAs: map[string]string{}, reexp: map[string]string{}, bare: map[string]bool{},
 		props: map[string]string{}, picked: map[string]bool{}, windowed: map[string]bool{}, winAlias: map[string]string{}}
@@ -65,6 +67,9 @@ func newCtx(src []byte, lang *gotreesitter.Language, wsRoot, module, dir, compon
 
 func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	module, dir := moduleName(f)
+	if f.Shared == nil {
+		f.Shared = &sync.Map{}
+	}
 	component := pascal(strings.TrimSuffix(filepath.Base(f.Path), filepath.Ext(f.Path)))
 	var syms []parser.Symbol
 	if strings.EqualFold(filepath.Ext(f.Path), ".vue") {
@@ -87,7 +92,7 @@ func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 			}
 			// Leading newlines keep tree-sitter rows equal to .vue file rows.
 			src := append(bytes.Repeat([]byte{'\n'}, bytes.Count(f.Source[:b.start], []byte{'\n'})), f.Source[b.start:b.end]...)
-			c, tree, err := scanScript(b.grammar, src, f.Root, module, dir, component, true)
+			c, tree, err := scanScript(b.grammar, src, f.Shared, f.Root, module, dir, component, true)
 			if err != nil {
 				return nil, err
 			}
@@ -149,7 +154,7 @@ func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 		grammar = "tsx"
 	}
 	// shortcut: top-level expression statements of a plain script (describe/it in tests) stay unattributed.
-	syms, _, err := analyzeScript(grammar, f.Source, f.Root, module, dir, component)
+	syms, _, err := analyzeScript(grammar, f.Source, f.Shared, f.Root, module, dir, component)
 	if err != nil {
 		return nil, err
 	}
@@ -171,8 +176,8 @@ func appendDefault(syms []parser.Symbol, d parser.Symbol) []parser.Symbol {
 // analyzeScript returns the symbols of one script and the relations of its
 // top-level expression statements (watch(...), defineProps<T>()), which no
 // symbol owns.
-func analyzeScript(grammar string, src []byte, wsRoot, module, dir, component string) ([]parser.Symbol, []parser.Relation, error) {
-	c, tree, err := scanScript(grammar, src, wsRoot, module, dir, component, false)
+func analyzeScript(grammar string, src []byte, shared *sync.Map, wsRoot, module, dir, component string) ([]parser.Symbol, []parser.Relation, error) {
+	c, tree, err := scanScript(grammar, src, shared, wsRoot, module, dir, component, false)
 	if err != nil || tree == nil {
 		return nil, nil, err
 	}
@@ -211,7 +216,7 @@ func (c *fileCtx) hidden(n *gotreesitter.Node, inErr bool) bool {
 // scanScript parses one script and runs pass 1: imports, top-level names and
 // export lists, so calls resolve forward references. The caller releases
 // the tree.
-func scanScript(grammar string, src []byte, wsRoot, module, dir, component string, sfc bool) (*fileCtx, *gotreesitter.Tree, error) {
+func scanScript(grammar string, src []byte, shared *sync.Map, wsRoot, module, dir, component string, sfc bool) (*fileCtx, *gotreesitter.Tree, error) {
 	tree, lang, err := parser.ParseTree(grammar, src)
 	if err != nil {
 		return nil, nil, err
@@ -223,7 +228,7 @@ func scanScript(grammar string, src []byte, wsRoot, module, dir, component strin
 		// an error, so the file counts as failed instead of indexed as empty
 		return nil, nil, fmt.Errorf("parser: %s: not parsed: syntax errors and more than %d unclosed brackets", grammar, maxUnclosed)
 	}
-	c := newCtx(src, lang, wsRoot, module, dir, component)
+	c := newCtx(src, lang, shared, wsRoot, module, dir, component)
 	for _, nc := range parser.NamedChildren(tree.RootNode()) {
 		c.scan(nc)
 	}
@@ -819,7 +824,8 @@ func windowProp(left string) string {
 // resolveSpec maps an import specifier to a module: relative paths are joined
 // to this file's directory and stripped of their extension, and a directory
 // with no sibling file of that name becomes its index module; aliases
-// ('@/lib/x', '~/composables/y') resolve to the file they name; bare
+// ('@/lib/x', '~/composables/y') resolve to the file they name, and the
+// name of a package of the workspace to that package's source; other bare
 // specifiers ('react', '@scope/pkg') stay as they are, under node_modules/
 // when a root file has that name: its module must not be the package's.
 func (c *fileCtx) resolveSpec(spec string) string {
@@ -828,6 +834,9 @@ func (c *fileCtx) resolveSpec(spec string) string {
 	}
 	if spec != "." && spec != ".." && !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
 		if m := c.aliasSpec(spec); m != "" {
+			return m
+		}
+		if m := c.packageSpec(spec); m != "" {
 			return m
 		}
 		if c.root != "" && hasSource(filepath.Join(c.root, filepath.FromSlash(spec))) {

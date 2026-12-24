@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
@@ -100,13 +101,15 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 
 // ProjectLanguage is the language whose files below its directory are named or
 // linked through the project file name: a go.mod gives the import path of
-// every Go package, a tsconfig or jsconfig the aliases of the imports. "" for
-// any other file.
+// every Go package, a tsconfig or jsconfig the aliases of the imports,
+// a package.json or pnpm-workspace.yaml the packages of a monorepo. "" for any
+// other file.
 func ProjectLanguage(name string) string {
 	switch {
 	case name == "go.mod":
 		return "go"
-	case name == "jsconfig.json", strings.HasPrefix(name, "tsconfig") && strings.HasSuffix(name, ".json"):
+	case name == "jsconfig.json", strings.HasPrefix(name, "tsconfig") && strings.HasSuffix(name, ".json"),
+		name == "package.json", name == "pnpm-workspace.yaml":
 		return "javascript"
 	}
 	return ""
@@ -114,8 +117,16 @@ func ProjectLanguage(name string) string {
 
 // projectKey changes when a project file changes what the parsers take from
 // it: the module line of a go.mod (its requirements do not count), the whole
-// of a tsconfig.
-func projectKey(path string) string {
+// of a tsconfig, the packages a monorepo declares (keyed by the file that
+// declares them: another package's entry point moves imports in all of it).
+func projectKey(root, path string, shared *sync.Map) string {
+	switch filepath.Base(path) {
+	case "package.json", "pnpm-workspace.yaml":
+		if k, ok := parser.ForLanguage("javascript").(parser.ProjectKeyer); ok {
+			return k.ProjectKey(parser.File{Path: path, Root: root, Shared: shared})
+		}
+		return ""
+	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
 		return ""

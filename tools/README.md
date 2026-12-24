@@ -252,6 +252,10 @@ its own name is the query. The last test is needed for JavaScript default
 exports, which are qualified `<module>.default`. These hits get score 1 and
 `match: "exact"`.
 
+The members of a default-exported class are qualified `<module>.default.<member>`.
+They and the class are also looked up under the class's own name: `Store.delete`
+finds `app/base.default.delete`. All tools that take a symbol do this.
+
 If a qualified name matches nothing, the caller probably guessed the owner
 wrong. The last segment is then looked up alone, and its hits get
 `match: "name"`. For `Base.Data` that finds every symbol called `Data`.
@@ -285,8 +289,10 @@ hits have `match: "fallback"`, and the status is `not_indexed` or `indexing`.
 The same happens when the index was built with another embedding model, and while
 a run fills an index that is still empty.
 
-`data` is `{results: [...]}`. A result has `name` only when `qualified_name`
-does not end with it, and `signature` only when `content` does not contain it.
+`data` is `{results: [...]}`. A result has `name` only when `qualified_name` does
+not tell it: `Store` for `app/base.default`, `Store.delete` for
+`app/base.default.delete`. It has `signature` only when `content` does not
+contain it.
 
 ```json
 {"name": "rag_search", "arguments": {
@@ -319,14 +325,15 @@ of each.
 
 | Field | Content |
 |---|---|
-| `symbol` | the symbol the query resolved to |
-| `files` | `[{file_path, usages: [{caller, kind, line, text, caller_start_line, by_name?, via?}]}]` |
+| `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
+| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?}]}]` |
 | `total` | number of usages; one caller can have several |
 | `by_name` | how many of them were matched by name only |
 | `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not listed |
 | `truncated` | `true` when there are, or may be, more callers than listed |
 
-`kind` is `call`, `extends`, `implements`, `uses_type` or `imports`.
+`kind` is `call`, `extends`, `implements`, `uses_type` or `imports`. `caller_name`
+is the caller's own name when `caller` does not tell it (a default export).
 
 #### Which symbol is meant
 
@@ -344,9 +351,12 @@ narrows them down in this order:
    because reads of a property are not tracked.
 6. A symbol whose qualified name equals the query wins over those that only end
    with it, if there is exactly one.
+7. A symbol whose qualified name ends with the query wins over the members of
+   default-exported classes, if there is exactly one. The message then names the
+   default-exported one, which `file_path` selects.
 
 If several remain, the status is `ambiguous`. Each entry of `data.candidates` has
-`id`, `qualified_name`, `kind`, `file_path` and `start_line`. The caller can pass
+`id`, `qualified_name`, `name?`, `kind`, `file_path` and `start_line`. The caller can pass
 an `id` as `symbol`. That is the only way to choose between symbols that share a
 qualified name and a file, such as the routes of one path.
 
@@ -541,7 +551,7 @@ index nor the embedder.
 | Arguments | `data`, besides `file_path` and `total_lines` |
 |---|---|
 | a line range | `start_line`, `end_line`, `lines` |
-| `symbol` | `symbols`: every match in the file, with content, doc, relations and metadata |
+| `symbol` | `symbols`: every match in the file, with content, doc, relations, metadata and `name` as in `rag_search` |
 | neither | `outline`, plus the first 120 lines as in a range |
 
 `symbol` takes precedence over the line numbers. A relation is written as

@@ -53,6 +53,7 @@ type File struct {
 	Root     string // workspace root (absolute), used to derive Module
 	Source   []byte
 	Language string // set by parser.Analyze from the chosen analyzer
+	Shared   *sync.Map // read once for many files, see below; may be nil
 }
 ```
 
@@ -61,6 +62,16 @@ indexer parses files in parallel. Per-file state belongs in a value created
 inside `Analyze`. A cache shared between files must have a key and be safe
 for concurrent use. Three exist: Go module lines, Python `__init__.py` import
 tables and JavaScript re-exports.
+
+`File.Shared` is for what many files need and one run should read once: the
+JavaScript analyzer keeps the packages of a monorepo there. The indexer makes one
+per run, so the next run sees an edited project file. With `nil` nothing is
+shared between calls.
+
+An analyzer may also implement `ProjectKeyer`. `ProjectKey` gives a value that
+changes when a project file changes what the analyzer takes from it, and the
+indexer then parses the files below it again. Only `javascript` has one, for the
+file that declares a monorepo.
 
 Two helpers matter when an analyzer reads a project file other than the one
 it was given:

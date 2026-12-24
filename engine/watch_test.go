@@ -195,8 +195,8 @@ func TestWatcherRestartRetried(t *testing.T) {
 }
 
 // Only a full walk applies ignore rules to files already indexed (or newly
-// eligible) and compares the project files: an edit of a .gitignore, a go.mod
-// or a tsconfig.json, at any depth, queues one.
+// eligible) and compares the project files: an edit of a .gitignore, a go.mod,
+// a tsconfig.json or a package.json, at any depth, queues one.
 func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.WatchEnabled = true
@@ -209,7 +209,7 @@ func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	w, err := e.Workspace(root)
 	require.NoError(t, err)
 	require.NotNil(t, w.watch)
-	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore"), "go.mod", filepath.Join("sub", "tsconfig.json")} {
+	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore"), "go.mod", filepath.Join("sub", "tsconfig.json"), filepath.Join("sub", "package.json"), "pnpm-workspace.yaml"} {
 		n := len(rec.snapshot())
 		writeFile(t, filepath.Join(root, p), "local.json\n")
 		require.Eventually(t, func() bool {

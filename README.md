@@ -170,7 +170,7 @@ also take a little of the assistant's context in every conversation.
 | [Go](parser/golang/README.md) | `.go` | interface implementations; Echo, Gin, Chi and net/http routes |
 | [PHP](parser/php/README.md) | `.php`, `.blade.php` | Laravel routes, Blade, Livewire, WordPress hooks |
 | [Python](parser/python/README.md) | `.py`, `.pyi` | decorators, re-exports through `__init__.py` |
-| [JavaScript, TypeScript, Vue](parser/javascript/README.md) | `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.vue` | Vue templates, `tsconfig` path aliases |
+| [JavaScript, TypeScript, Vue](parser/javascript/README.md) | `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.vue` | Vue templates, `tsconfig` path aliases, imports between the packages of a monorepo |
 | [GDScript](parser/gdscript/README.md) | `.gd`, `.tscn` | scene nodes, signal connections |
 | [HTML and Go templates](parser/web/README.md) | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` | template blocks, scripts, inline event handlers |
 | [Documents](parser/docs/README.md) | `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml` | sections and keys |

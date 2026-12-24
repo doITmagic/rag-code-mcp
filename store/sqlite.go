@@ -172,31 +172,32 @@ func cond(f Filter) vecdb.Cond {
 			c = append(c, vecdb.Match{Field: field, Values: vals})
 		}
 	}
+	// From the fewest points to the most: vecdb starts from the first one.
 	addAll("id", f.IDs)
-	add("language", f.Language)
-	add("file_path", f.FilePath)
-	if f.PathPrefix != "" {
-		add("dir_parts", filepath.Clean(f.PathPrefix))
-	}
-	add("name", f.Name)
 	add("qualified_name", f.QualifiedName)
 	if f.QualifiedSuffix != "" {
 		// A suffix that normalizes to "" matches nothing (parser.MatchQualified):
 		// qn_suffixes never holds "".
 		c = append(c, vecdb.Match{Field: "qn_suffixes", Values: []string{parser.Normalize(f.QualifiedSuffix)}})
 	}
+	add("file_path", f.FilePath)
+	addAll("rel_target_id", f.TargetIDs)
+	addAll("rel_target_qualified_name", f.TargetQualifiedNames)
+	add("name", f.Name)
+	addAll("rel_target_name", f.TargetNames)
+	addAll("rel_target_owner", f.TargetOwners)
 	add("module", f.Module)
+	if f.PathPrefix != "" {
+		add("dir_parts", filepath.Clean(f.PathPrefix))
+	}
 	if len(f.Kinds) > 0 {
 		kinds := make([]string, len(f.Kinds))
 		for i, k := range f.Kinds {
 			kinds[i] = string(k)
 		}
-		c = append(c, vecdb.Match{Field: "kind", Values: kinds})
+		addAll("kind", kinds)
 	}
-	addAll("rel_target_id", f.TargetIDs)
-	addAll("rel_target_qualified_name", f.TargetQualifiedNames)
-	addAll("rel_target_name", f.TargetNames)
-	addAll("rel_target_owner", f.TargetOwners)
+	add("language", f.Language)
 	if f.AfterID != "" {
 		c = append(c, vecdb.Match{After: f.AfterID})
 	}

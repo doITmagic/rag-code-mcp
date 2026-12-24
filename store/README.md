@@ -194,7 +194,9 @@ keyword matches:
   `\w\pkg\sub` ... `\`).
 
 **Queries.** `Filter` is translated to a `vecdb.Cond` (one `Match` per set
-field, AND between them). `Search` and `Scroll` decode each payload back into
+field, AND between them, the most selective field first: ids and qualified
+names before file, name, kind and language, since `vecdb` looks up the first
+one and checks the others on what it left). `Search` and `Scroll` decode each payload back into
 a `Symbol`; a payload that does not decode is an error naming the point id.
 
 **Scroll with limit 0** still reports a missing collection (`ErrNotFound`)

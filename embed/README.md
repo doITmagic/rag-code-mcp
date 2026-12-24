@@ -8,7 +8,7 @@ child process and talks to it over HTTP on `127.0.0.1`. Tests use `Fake`, which
 needs no model.
 
 The server starts on the first call that needs it and stops after 30 idle
-minutes. A search uses the server of another RagCode process when one is
+minutes, or after 2 when it has read long texts, as an index run does. A search uses the server of another RagCode process when one is
 running, so that several sessions that only search load the model once. Most of the code in this package deals with that process: starting it
 once for many callers, not blocking a search on a download, and leaving nothing
 behind when RagCode is killed.
@@ -177,6 +177,13 @@ when a caller abandons a model load. Searches of [other processes](#one-server-f
 count as use. To stop the server, `Llama` sends an interrupt and kills it after
 3 seconds. On Windows it kills it directly.
 
+The server keeps the memory of the longest text it has read until it ends.
+Measured on a CPU with 2 threads: 430 MB after loading the model, 500 MB after a
+text of 2 KiB, 640 MB after 6 KiB, 820 MB after 12 KiB. So a server that has
+read a text over 4 KiB (`longText`) stops after 2 idle minutes (`longIdle`), or
+after `IdleStop` when that is shorter. Index runs read such texts, searches do
+not. With `IdleNever` the server stays up in both cases.
+
 llama-server can also unload the model by itself (`--sleep-idle-seconds`), and
 `/health` requests do not count as activity. The flag is therefore set to
 `IdleStop` plus a minute, and at least 10 minutes, so our own stop comes first.
@@ -249,6 +256,12 @@ seconds of one load each start a server.
 A request holds at most 16 texts and 8 KiB of text. A longer text goes alone.
 The server embeds inputs one after another, so a bigger request would gain
 nothing and would delay a search query queued behind it.
+
+A slow CPU reads about 1 KiB a second, and a search would wait 8 seconds behind
+8 KiB. Each request of an index run therefore measures the speed, and the next
+one holds what the server reads in about a second (`batchTime`), between 1 KiB
+and 8 KiB. The first request holds 1 KiB. A single long text is never split, so
+a search can still wait for one.
 
 ### Inputs longer than the context
 

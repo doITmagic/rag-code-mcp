@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,9 @@ import (
 
 const (
 	batchSize  = 16
-	batchBytes = 8 << 10 // the server embeds inputs one by one: a big request only delays a queued query
+	batchBytes = 8 << 10 // the most text in one request of several; the server embeds inputs one by one, so more gains nothing
+	batchMin   = 1 << 10
+	batchTime  = time.Second // what a request of several texts should take at most: a search waits behind it
 	retryDelay = time.Second
 	probeText  = "dimension probe"
 	// DefaultTokens is the longest input, in tokens, the built-in model
@@ -30,9 +33,18 @@ const (
 	// model is loaded for the next search of a work session, and freed when the
 	// editor is left open and idle.
 	defaultIdle = 30 * time.Minute
+	// longText is a text, in bytes, after which the server is stopped sooner
+	// (longIdle): it keeps the memory of the longest input until it ends, on a
+	// CPU 200 MB more after 6 KB and 1 GB more after 24 KB.
+	longText = 4 << 10
 	// IdleNever, as Llama.IdleStop, keeps the server up until Close.
 	IdleNever time.Duration = -1
 )
+
+// longIdle is the idle stop of a server that has read a text over longText,
+// which index runs do and searches do not. A variable so that the tests can
+// lower it.
+var longIdle = 2 * time.Minute
 
 // Runtime finds the files the embedder runs: llama.cpp's llama-server and a
 // GGUF embedding model. internal/llama downloads and checks them.
@@ -91,6 +103,7 @@ type Llama struct {
 	runDir string // where the records of the running servers are kept, for orphan cleanup and borrow
 	client *http.Client
 	dim    atomic.Int32 // 0 until the first successful probe
+	batch  atomic.Int64 // bytes the server embeds in batchTime, by the last index request; 0 before it
 
 	sem     chan struct{} // one-slot lock over the fields below; a channel so that waiting honours a context
 	srv     *server
@@ -148,9 +161,9 @@ func (l *Llama) maxTokens() int {
 	return DefaultTokens
 }
 
-// Embed embeds texts in batches of at most 16 texts and 8 KiB (a longer
-// text goes alone), one request per batch. A text longer than the model
-// context is cut to fit. The server's refusal is the one place a symbol is
+// Embed embeds texts in batches of at most 16 texts and 8 KiB, less on a slow
+// machine (batchTime); a longer text goes alone. One request per batch. A text
+// longer than the model context is cut to fit. The server's refusal is the one place a symbol is
 // cut by tokens: the caller sends whole whatever it holds (the index bounds
 // only the bytes, far above what the model takes), so a text that fits the
 // model is never cut by an estimate.
@@ -158,7 +171,8 @@ func (l *Llama) Embed(ctx context.Context, texts []string) ([][]float32, error) 
 	out := make([][]float32, 0, len(texts))
 	for start, end := 0, 0; start < len(texts); start = end {
 		end = start + 1
-		for size := len(texts[start]); end < len(texts) && end-start < batchSize && size+len(texts[end]) <= batchBytes; end++ {
+		limit := int(max(batchMin, min(batchBytes, l.batch.Load())))
+		for size := len(texts[start]); end < len(texts) && end-start < batchSize && size+len(texts[end]) <= limit; end++ {
 			size += len(texts[end])
 		}
 		vecs, err := l.embedBatch(ctx, texts[start:end])
@@ -348,7 +362,7 @@ func (l *Llama) embedBatch(ctx context.Context, texts []string) ([][]float32, er
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		vecs, err = l.call(ctx, body, len(texts))
+		vecs, err = l.call(ctx, body, texts)
 		if err == nil {
 			return vecs, nil
 		}
@@ -367,17 +381,26 @@ func (l *Llama) embedBatch(ctx context.Context, texts []string) ([][]float32, er
 // call makes sure this process's server runs and posts body to it. While a call
 // of an index run is on it, the searches of other processes stay away: a batch
 // can hold the one slot for a minute.
-func (l *Llama) call(ctx context.Context, body []byte, n int) ([][]float32, error) {
+func (l *Llama) call(ctx context.Context, body []byte, texts []string) ([][]float32, error) {
 	s, err := l.acquire(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	defer l.release()
-	if !fetchWaitDisabled(ctx) {
-		s.mark(busyFor)
-		defer s.mark(busyGap)
+	if slices.ContainsFunc(texts, func(t string) bool { return len(t) > longText }) {
+		s.long.Store(true)
 	}
-	return l.post(ctx, s.base, s.key, body, n)
+	if fetchWaitDisabled(ctx) {
+		return l.post(ctx, s.base, s.key, body, len(texts))
+	}
+	s.mark(busyFor)
+	defer s.mark(busyGap)
+	began := time.Now()
+	vecs, err := l.post(ctx, s.base, s.key, body, len(texts))
+	if err == nil && len(body) >= batchMin/2 { // a shorter one says more about the call than about the model
+		l.batch.Store(int64(float64(len(body)) * float64(batchTime) / float64(max(time.Since(began), time.Millisecond))))
+	}
+	return vecs, err
 }
 
 // post sends body, a request of n inputs, to /v1/embeddings of a server.

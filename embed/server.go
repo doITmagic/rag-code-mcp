@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,7 @@ type server struct {
 	ready bool          // /health has answered 200
 	rec   string        // path of the record sweep reads
 	began time.Time     // when the process was started
+	long  atomic.Bool   // it has read a text over longText and holds the memory for it
 }
 
 func (s *server) exited() bool {
@@ -196,10 +198,20 @@ func (l *Llama) release() {
 	l.armIdle()
 }
 
+// stopAfter is how long the server may idle: IdleStop, or longIdle once it has
+// grown, so that the memory of an index run is free soon after it. Negative
+// means never. The caller holds the lock.
+func (l *Llama) stopAfter() time.Duration {
+	if idle := l.idle(); idle < 0 || l.srv == nil || !l.srv.long.Load() {
+		return idle
+	}
+	return min(l.idle(), longIdle)
+}
+
 // armIdle (re)starts the idle stop. The caller holds the lock.
 func (l *Llama) armIdle() {
 	l.lastUse = time.Now()
-	idle := l.idle()
+	idle := l.stopAfter()
 	if idle < 0 {
 		if l.timer != nil {
 			l.timer.Stop() // armed while IdleStop was a duration
@@ -215,7 +227,7 @@ func (l *Llama) armIdle() {
 		defer func() { <-l.sem }()
 		// The value now, not the one this timer was made with: later calls only
 		// reset it.
-		if idle := l.idle(); idle > 0 && l.users == 0 && l.srv != nil && time.Since(l.lastUse) >= idle {
+		if idle := l.stopAfter(); idle > 0 && l.users == 0 && l.srv != nil && time.Since(l.lastUse) >= idle {
 			// The searches of other processes count as use.
 			if d := l.srv.usedSince(); d >= 0 && d < idle {
 				l.timer.Reset(idle - d)

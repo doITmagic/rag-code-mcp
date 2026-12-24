@@ -1,31 +1,20 @@
-# Security Policy
+# Security
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 2.x     | :white_check_mark: |
-| 1.x     | critical fixes only, until v2 is released as stable |
+| Version | Security fixes |
+|---|---|
+| 2.x | yes |
+| 1.x | no, please upgrade to 2.x |
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-We take the security of RagCode MCP seriously. If you discover a security vulnerability, please do NOT open a public issue.
+Please do not open a public issue. Write to **razvan@doitmagic.com** with:
 
-### How to Report
+- a description of the problem and what someone could do with it;
+- the steps to reproduce it;
+- logs or screenshots, if they help.
 
-Please report security vulnerabilities by emailing **razvan@doitmagic.com**.
-
-We will acknowledge your report within 48 hours and provide an estimated timeframe for a fix.
-
-### What to Include
-
-- Description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Any relevant logs or screenshots
-
-### Disclosure Policy
-
-We ask that you give us a reasonable amount of time to fix the issue before making it public. We will notify you when the fix is released.
-
-Thank you for helping keep RagCode secure!
+We answer within 48 hours and tell you when to expect a fix. Please give us
+reasonable time to publish it before you make the problem public. We will let you
+know when it is out.

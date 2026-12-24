@@ -2,39 +2,40 @@
 
 # Python Analyzer
 
-The `python` package turns one Python source or stub file into
-`parser.Symbol` values: functions, classes, methods (including those of nested
-classes) and module-level assignments, with call and base-class relations.
+The `python` package turns one Python source or stub file into `parser.Symbol`
+values: functions, classes, methods and module-level assignments, with their
+calls and base classes.
 
-It uses the tree-sitter `python` grammar. Qualified names use the dotted module
-path relative to the workspace root, and call targets are resolved through the
-file's own import table, following package `__init__.py` re-exports. Targets
-are never guessed: an unknown receiver leaves `TargetQualifiedName` empty.
+It reads the syntax tree of the file through tree-sitter and has no type
+information. Call targets are resolved through the file's own imports and
+module-level names. When neither explains a receiver, the relation keeps its short
+name and an empty `TargetQualifiedName`.
 
 ## Where it sits
 
-- **Registered** from `init()`; the binary pulls it in through a blank import
-  in [`internal/app`](../../internal/app/README.md).
-- **Called** by [`index`](../../index/README.md) and
-  [`tools`](../../tools/README.md) through `parser.Analyze`.
-- **Calls** the tree-sitter helpers and `Finalize` from
-  [parser](../README.md). To follow re-exports it reads other packages'
-  `__init__.py` files from disk.
-
-| Property | Value |
-|----------|-------|
-| Language | `python` |
-| Extensions | `.py`, `.pyi` |
+- `init()` registers the analyzer for `.py` and `.pyi` files under the language
+  name `python`. The binary imports the package from
+  [`internal/app`](../../internal/app/README.md).
+- [`index`](../../index/README.md) calls it through `parser.Analyze`, and so does
+  [`tools`](../../tools/README.md) when it parses a file live.
+- Besides the source it is given, it reads the `__init__.py` files of the packages
+  that the file imports from.
 
 ## Module names
+
+Qualified names start with the dotted module path, relative to the workspace root.
 
 | File (root `/ws`) | Module |
 |-------------------|--------|
 | `/ws/pkg/mod.py` | `pkg.mod` |
-| `/ws/pkg/__init__.py` | `pkg` (the file names its package) |
-| `/ws/__init__.py` | `""` |
+| `/ws/src/pkg/mod.py` | `src.pkg.mod` |
+| `/ws/pkg/__init__.py` | `pkg` |
+| `/ws/__init__.py` | empty |
 | `/ws/top.pyi` | `top` |
-| a file outside the root, or no root | the file stem |
+| a file outside the root, or no root | the file name without extension |
+
+In a `src/` layout the module has the `src.` prefix, while the code imports
+`pkg.mod`. The [index](../../index/README.md#6-resolve) matches the two by suffix.
 
 ## How a file is analyzed
 
@@ -43,61 +44,56 @@ graph TD
     A[parser.File] --> B[ParseTree python]
     B --> C[scan: import table +<br/>module-level def/class names]
     C --> D[collect: module body,<br/>then each class body]
-    D --> E[calls per function body]
+    D --> E[calls per symbol]
     E --> F[resolveDotted / resolveMethod]
     F --> G[canonical: follow<br/>__init__.py re-exports]
     G --> H[parser.Finalize]
 ```
 
-1. **scan** reads the top-level statements: `import` / `from ... import`
-   build the import table (`local name -> qualified module or symbol`), and
-   every top-level `def` / `class` name is recorded so forward references
-   resolve. Imports inside a module-level `if` (`if TYPE_CHECKING:`), `try` /
-   `except` or `with` block join the table too; a later one of the same name
-   wins.
-2. **collect** walks the module body and, recursively, every class body.
-3. Each function body is walked for calls, including calls inside nested
-   functions, lambdas and comprehensions; they all count toward the enclosing
-   symbol. Calls in a class body outside its methods and nested classes
-   (field defaults such as `Field(default_factory=lambda: guids.new())`,
-   class-level assignments) count toward the class. An `import` inside a
-   function (or class body) resolves the calls of that scope only, wherever
-   it stands in it.
+`scan` runs first so that a call can name a function defined further down. It
+reads the top-level statements, and also the imports inside a module-level `if`,
+`try` or `with` block, such as `if TYPE_CHECKING:`. When two imports bind the same
+name, the later one wins.
+
+A call belongs to the symbol whose body contains it. Calls in nested functions,
+lambdas and comprehensions count toward the enclosing function. Calls in a class
+body outside its methods, such as `Field(default_factory=lambda: guids.new())`,
+count toward the class.
+
+An `import` inside a function or class body resolves the calls of that body only,
+wherever it stands in it.
 
 ### Import table
 
 | Statement | Local name | Maps to |
 |-----------|-----------|---------|
-| `import os.path` | `os` | `os` (so `os.path.join` resolves to `os.path.join`) |
+| `import os.path` | `os` | `os` |
 | `import a.b as c` | `c` | `a.b` |
 | `from x.y import z` | `z` | `x.y.z` |
 | `from x.y import w as v` | `v` | `x.y.w` |
 | `from . import sib` (in `pkg/sub/mod.py`) | `sib` | `pkg.sub.sib` |
-| `from ..up import far` | `far` | `pkg.up.far` |
+| `from ..up import far` (in `pkg/sub/mod.py`) | `far` | `pkg.up.far` |
 | `from .k import *` | | not recorded |
 
-Relative imports walk up from the file's package; in an `__init__.py` one
-level fewer is dropped, because the module already names the package.
+A relative import climbs one level less from an `__init__.py`, because the module
+name of that file is already the package.
 
 ## Symbols extracted
 
 | Construct | Kind | Owner |
 |-----------|------|-------|
 | `def` / `async def` at module level | `function` | |
-| `def` inside a class body | `method` | dotted class path, e.g. `Outer.Inner` |
-| `class` (module level or nested) | `class` | enclosing class path, `""` at top level |
-| Module-level `NAME = ...` / `a, b = ...` | `constant` for UPPER_SNAKE names, else `variable` | |
+| `def` in a class body | `method` | dotted class path, e.g. `Outer.Inner` |
+| `class` at module level or in a class body | `class` | path of the enclosing class, if any |
+| `NAME = ...` or `a, b = ...` at module level | `constant` for UPPER_SNAKE names, else `variable` | |
 
-- **Signature** is the header up to its own colon with whitespace collapsed
-  and the colon removed (comments before the first statement are body):
-  `async def fetch(url: str, *args, timeout=2, **kw) -> str`.
-  For assignments it is the text before `=`.
-- **Doc** is the dedented docstring (first statement of the body).
-- **Decorators** are stored in `Metadata["decorators"]`, comma separated,
-  without `@`. The symbol's lines and content include the decorators.
-- **Exported** is false for names starting with `_`.
-- Functions nested inside functions and class-level assignments are not
-  symbols (their calls still count toward the enclosing function or class).
+- **Signature** is the header up to its colon, on one line:
+  `async def fetch(url: str, *args, timeout=2, **kw) -> str`. For an assignment it
+  is the text before the first `=`.
+- **Doc** is the dedented docstring. Assignments have none.
+- **Decorators** are in `Metadata["decorators"]`, comma separated and without `@`.
+  The lines and the content of the symbol include them.
+- **Exported** is false for names that start with `_`.
 
 ### Example
 
@@ -116,32 +112,32 @@ def helper():
     z()
 ```
 
-| Qualified name | Kind | Owner | Exported |
-|----------------|------|-------|----------|
-| `pkg.sub.mod.Base` | `class` | | yes |
-| `pkg.sub.mod.Base._m` | `method` | `Base` | no |
-| `pkg.sub.mod.helper` | `function` | | yes |
-
-Relations: `Base` extends `z` -> `x.y.z`; `_m` calls `n` ->
-`pkg.sub.mod.Base.n` and `q` -> `pkg.sub.mod.Base.q`; `helper` calls `z` ->
-`x.y.z`.
+| Qualified name | Kind | Exported | Relations |
+|----------------|------|----------|-----------|
+| `pkg.sub.mod.Base` | `class` | yes | `extends` `x.y.z` |
+| `pkg.sub.mod.Base._m` | `method` | no | `call` `pkg.sub.mod.Base.n`, `call` `pkg.sub.mod.Base.q` |
+| `pkg.sub.mod.helper` | `function` | yes | `call` `x.y.z` |
 
 ## Relations extracted
 
-| Source construct | Relation | Target qualified name |
-|------------------|----------|-----------------------|
-| `f()` | `call` | Through the import table or a module-level name; `""` for builtins and unknown names. |
-| `super()` | | Not reported itself; `super().m()` is reported as a call to `m` with an empty target. |
-| `self.m()` / `cls.m()` | `call` | `<module>.<Owner>.m` (empty outside a class). |
-| `mod.f()`, `a.b.f()` | `call` | First segment through the import table or a module-level name. |
-| `obj.m()` on an unknown name | `call` | `""` |
-| `NAME = f(...)` at module level | `call` | Every call of the right-hand side, resolved like `f()`, on the first target only (`a, b = f()`: on `a`). |
-| `class C(Base, pkg.Other, Generic[T])` | `extends` | Same resolution; `Generic[T]` is reduced to `Generic`; keyword arguments such as `metaclass=` are skipped. |
+| Source construct | Relation | Target |
+|------------------|----------|--------|
+| `f()`, `mod.f()`, `a.b.f()` | `call` | first segment through the import table, then the module-level names; otherwise empty |
+| `self.m()`, `cls.m()` | `call` | `<module>.<Owner>.m`, empty outside a method |
+| `super().m()` | `call` | empty; `super()` itself is not recorded |
+| `obj.m()` on an unknown name, `self.x.m()`, `f().m()` | `call` | empty |
+| `class C(Base, pkg.Other, Generic[T])` | `extends` | same as for a call; `Generic[T]` counts as `Generic`, keyword arguments are skipped |
+
+The calls on the right-hand side of a module-level assignment belong to its first
+target. In `a, b = f()` that is `a`.
+
+A parameter or local hides an import or module-level name. After
+`def clean(remove):` the call `remove()` has an empty target.
 
 ### `__init__.py` re-exports
 
-When a resolved name passes through a package whose `__init__.py` imports it
-from a submodule, the name is rewritten to where the symbol is defined:
+When a name goes through a package whose `__init__.py` imports it from a
+submodule, the target is rewritten to the place where the symbol is defined:
 
 ```
 app/models/__init__.py:  from .user import User
@@ -149,67 +145,80 @@ call site:               from app.models import User; User.find()
 target:                  app.models.user.User.find   (not app.models.User.find)
 ```
 
-The package's `__init__.py` is looked up under the workspace root, then under
-each directory down to the analyzed file's directory (for `src/` layouts and
-monorepo subprojects), and last under `<root>/src`, so `tests/` and `examples/`
-find a `src/` layout package (flask's `import flask`). Only regular files up to 4 MiB are read; an
-`__init__.py` that is a symlink, or whose real path is outside the workspace
-root (reached through a symlinked directory), is treated as absent, so its
-re-exports are not followed. Re-exports are
-followed up to 8 levels deep. The parsed import table is cached process-wide,
-keyed by root + path and invalidated by mtime and size; a file read within
-2 s of its mtime is not cached (`parser.Racy`), so a same-size rewrite in the
-same timestamp tick is seen.
+The analyzer looks for the package under the workspace root, then under each
+directory on the way down to the analyzed file, and last under `<root>/src`. The
+middle step serves monorepo subprojects. The last one serves `tests/` and
+`examples/`, which import a `src/` package from outside `src/`. Up to nine
+re-exports in a row are followed.
+
+Only a regular file of at most 4 MiB whose real path is inside the root is read.
+An `__init__.py` that is a symlink, or that sits behind a symlinked directory
+leading out of the workspace, counts as absent.
+
+The parsed import table of an `__init__.py` is cached for the whole process, keyed
+by root and path, and dropped when its mtime or size changes. A file read within
+2 s of its mtime is not cached (`parser.Racy`), because a same-size write in the
+same timestamp tick would go unseen.
 
 ## Known limitations visible in the code
 
-- A file with syntax errors that yields no symbol while a `class` or function
-  keyword sits inside the broken part (a class whose method has unclosed
-  brackets) is an error (`syntax errors left no declaration`): a failed file,
-  not an empty one. When some symbols survive they are kept, without an
-  error, and the ones after the break may be missing.
-- A class defined inside a function is not a symbol, so its `extends` is not
-  recorded.
-- Return-type and variable annotations (`-> NullSession`) and classes used as
-  values (`cls = NullSession`, `pytest.raises(E)`) are not usages.
-- Decorators (`@setupmethod`) are not usages of the function they name, and
-  calls inside decorator arguments (`@pytest.mark.parametrize(..., f())`) are
-  not recorded.
-- A stdlib call (`json.dumps()`) can get a `by_name` edge to a project
-  function of that name when some project symbol ends in `.json`; such an
-  edge can appear after a full run and not after the incremental run that
-  added the symbol. It is always flagged `by_name`.
-- A call whose callee is a subscript (`ConfigAttribute[bool]("TESTING")`) is
-  not recorded; only `name(...)` and `a.b(...)` callees are.
-- Module-level calls outside an assignment (`main()`, an
-  `if __name__ == "__main__":` block) belong to no symbol.
-- `from m import *` is not recorded, so names it brings in stay unresolved,
-  and a star re-export in an `__init__.py` is not followed, nor is a package
-  behind a symlinked directory that leads out of the workspace root.
-- No type inference: `obj.method()` on a local variable has an empty target.
-- A parameter or assignment / `for` / `with ... as` target name shadows an
-  import or module-level name for the whole function (one set per function,
-  not scoped by position), so `remove()` and `os.remove()` through it have an
-  empty target. `self` and `cls` are exempt.
-- Calls to `super()` methods are not resolved to the parent class.
-- Only direct statements of a module or class body become symbols: a `def`,
-  `class` or module-level assignment nested in an `if`, `try`, `with`, `for`
-  or `while` block (e.g. a fallback definition under `try:` / `except
-  ImportError:`) produces no symbol.
+Symbols:
+
+- Only direct statements of a module or class body become symbols. A `def`,
+  `class` or assignment inside an `if`, `try`, `with`, `for`, `while` or `match`
+  block gives none, for example a fallback under `except ImportError:`.
+- Functions and classes nested in a function, and class-level assignments, are
+  not symbols. The bases of such a class are not recorded either.
+- `a = b = 1` gives a symbol for `a` only. `[a, b] = ...` gives none.
+- A file with syntax errors keeps the symbols that survived, without an error.
+  Those after the break may be missing. If none survived and the broken part holds
+  a `class` or `def`, the file is reported as failed
+  (`syntax errors left no declaration`) instead of being indexed as empty.
+
+Calls that are not recorded:
+
+- module-level calls outside an assignment, such as `main()` in an
+  `if __name__ == "__main__":` block
+- calls in decorators (`@pytest.mark.parametrize(..., f())`), in parameter
+  defaults (`def f(x=make())`) and in the list of base classes
+- calls whose callee is a subscript or another call:
+  `ConfigAttribute[bool]()`, the outer call of `f()()`
+
+Uses that are not recorded: annotations (`-> NullSession`), classes named as values
+(`cls = NullSession`, `pytest.raises(E)`), and decorators as uses of the function
+they name.
+
+Targets:
+
+- A base class that is a call, such as `namedtuple("P", "x y")` or
+  `six.with_metaclass(Meta, Base)`, is recorded with the text of the call as its
+  name. `Base` itself gets no relation.
+- There is no type inference, so `obj.method()` on a local has an empty target.
+  A call through `super()` is not resolved to the parent class.
+- `from m import *` is ignored, both in the file and in an `__init__.py` it goes
+  through. Names it brings in stay unresolved.
+- A local name hides an import in the whole function, not only after its
+  assignment (`shortcut:` in `locals`). `self` and `cls` are exempt.
+- A nested `def` or `class` does not hide a module-level one of the same name. A
+  call to the nested one gets the module-level symbol as its target.
+- A stdlib call can be linked to project code by name. If some project symbol ends
+  in `.json`, `json.dumps()` may bind to the only project function called `dumps`.
+  The link is always marked `by_name`. When the symbol is added later, the link can
+  be missing until the caller is indexed again (see the
+  [index](../../index/README.md#known-limitations)).
 
 ## Files
 
-| File | Contents |
-|------|----------|
-| `python.go` | The analyzer, module-name derivation, import table (`addImport`, `addImportFrom`, relative imports), symbol collection (functions, classes, assignments, docstrings, headers, decorators), call collection and resolution, and the `__init__.py` re-export lookup with its process-wide cache. |
+All the code is in `python.go`.
 
 ### Tests
 
 | File | Covers |
 |------|--------|
-| `python_test.go` | Symbols (kinds, owners, signatures, docstrings, decorators, overloads), call targets for every import form, base classes, module names, relative imports from `__init__.py`, malformed input, registration, concurrency, package re-exports (also under a `src/` root, from `tests/` outside it, and with the cache; a symlinked directory out of the root not followed, one inside it followed), function-local imports and class-body calls, imports under `if TYPE_CHECKING:` and try/except, calls in module-level assignments, the line of a chained call split over lines. |
-| `broken_class_test.go` | A class cut off mid-edit: none of its methods comes out as a module-level function, and the file is an error when no symbol is left. |
-| `zz_verify_test.go` | Verification tests: a fresh fixture exercising every import form, symbols, `from` not importing the module itself, `.pyi` files and the root module, robustness. |
+| `python_test.go` | Symbols, call targets, base classes, module names and re-exports. |
+| `zz_verify_test.go` | A second fixture with every import form, `.pyi` files and malformed input. |
+| `broken_class_test.go` | A class cut off mid-edit: its methods must not come out as functions. |
+| `empty_name_test.go` | Malformed assignments must not give a symbol without a name. |
 
 ## Testing
 
@@ -221,6 +230,6 @@ No build tags or external services.
 
 ## See also
 
-- [parser](../README.md): symbol model, qualified names, registry
-- [index](../../index/README.md): resolves targets workspace-wide, including suffix matches for `src/` layouts
+- [parser](../README.md): the symbol model, qualified names and the registry
+- [index](../../index/README.md): resolves targets across the workspace
 - Other analyzers: [golang](../golang/README.md), [javascript](../javascript/README.md)

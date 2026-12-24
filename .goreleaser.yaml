@@ -129,7 +129,7 @@ release:
     **Or download the archive for your platform below.**
   
   footer: |
-    The installer copies the server to `~/.ragcode/bin`, downloads the embedding runtime (llama.cpp) and model (`-skip-download` leaves that to the server's first use) and registers the server in the IDEs it finds. A RagCode v1 install is removed first and projects are indexed again. From an earlier v2 that used Ollama, the installer also removes the `ragcode-ollama` container, and each project is re-embedded on its next index run because the embedding model changed.
+    The installer copies the server to `~/.ragcode/bin`, downloads the embedding runtime (llama.cpp) and model (`-skip-download` leaves that to the server's first use) and registers the server in the IDEs it finds. A RagCode v1 install is removed, and projects are indexed again. From an earlier v2 that used Ollama, the installer also removes the `ragcode-ollama` container, and each project is re-embedded on its next index run because the embedding model changed.
 
     **Full documentation:** https://github.com/doITmagic/rag-code-mcp
 

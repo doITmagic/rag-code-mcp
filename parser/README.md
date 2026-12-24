@@ -2,24 +2,14 @@
 
 # Parser
 
-The `parser` package defines what a "symbol" is in RagCode and how a source
-file becomes a list of them. It holds:
+This package defines what a symbol is and turns a source file into a list of
+symbols. It holds the types every analyzer returns, the rules for names and
+IDs, the registry that picks an analyzer by file extension, and the shared
+tree-sitter helpers. The analyzers themselves live in sub-packages.
 
-- the **symbol contract** (`Symbol`, `Relation`, `Kind`, `RelationKind`) that
-  every language analyzer produces and every other package consumes;
-- the **identity rules**: the canonical qualified name (`Qualify`), the
-  separator-insensitive comparison (`Normalize`, `MatchQualified`) and the
-  stable symbol ID (`SymbolID`, `Finalize`);
-- the **registry** that maps a file extension to the analyzer for it;
-- the **tree-sitter helpers** (pooled parsers, node walking) the analyzers
-  share.
-
-The language analyzers live in sub-packages. Each one registers itself from
-`init()`, so a binary only supports the languages whose packages it imports.
-
-The key design rule, stated in the package doc: tools never re-derive
-identity. A symbol's `QualifiedName` and a relation's `TargetQualifiedName`
-are computed here, at parse time, through the file's own import table.
+One rule shapes the rest: identity is decided at parse time, by the analyzer,
+because only it sees the file's own imports. The tools compare the qualified
+names stored with symbols and relations. They never work them out again.
 
 ## Where it sits
 
@@ -27,25 +17,27 @@ are computed here, at parse time, through the file's own import table.
 graph LR
     APP[internal/app<br/>blank-imports every analyzer] -.registers.-> REG
     WALK[index: walk.go<br/>ForFile filter] --> REG[parser registry]
+    ENG[engine: watch.go<br/>ForFile filter] --> REG
     IDX[index: index.go<br/>parser.Analyze per file] --> REG
     REG --> A[language analyzer<br/>golang / python / javascript /<br/>php / gdscript / web / docs]
-    A --> TS[ts.go<br/>pooled tree-sitter parsers]
+    A -->|all but docs| TS[ts.go<br/>pooled tree-sitter parsers]
     A --> FIN[Finalize<br/>ID, QualifiedName, lines]
     FIN --> RES[index: resolve<br/>TargetID + Resolution]
     RES --> ST[store<br/>embeddings + metadata]
-    TOOLS[tools<br/>search fallback, read_file_context,<br/>usages] --> REG
+    TOOLS[tools<br/>search fallback,<br/>read_file_context] --> REG
 ```
 
 | Caller | What it uses |
 |--------|--------------|
-| [`internal/app`](../internal/app/README.md) | Blank-imports the seven analyzer packages so they register. |
-| [`index`](../index/README.md) | `ForFile` to decide which files to walk, `Analyze` to parse each one, `Normalize` / `MatchQualified` to resolve relations workspace-wide, `ReleaseParsers` after a full run. |
-| [`store`](../store/README.md) | Stores `parser.Symbol` values; uses `Normalize` / `MatchQualified` for the qualified-name suffix lookup. |
-| [`tools`](../tools/README.md) | `Analyze` for live parsing (search fallback, `read_file_context`), `ForLanguage` / `ForFile` to filter by language, `Languages` for server info, `Normalize` / `MatchQualified` for name queries. |
+| [`internal/app`](../internal/app/README.md) | Blank-imports the analyzer packages. Each registers itself from `init()`, so a binary supports only the languages it imports. |
+| [`index`](../index/README.md) | Selects files with `ForFile`, parses them with `Analyze`, and resolves relations across the workspace. Calls `ReleaseParsers` after a full run. |
+| [`engine`](../engine/README.md) | The watcher ignores a changed file when `ForFile` returns nil. |
+| [`store`](../store/README.md) | Stores `Symbol` values and looks them up by qualified-name suffix. |
+| [`tools`](../tools/README.md) | Parses files live for `rag_read_file_context` and for a search made before the index is ready. Compares the names in queries. |
 
-The package itself depends only on the standard library and
-[`github.com/odvcencio/gotreesitter`](https://github.com/odvcencio/gotreesitter)
-(a pure-Go tree-sitter runtime with bundled grammars, so no CGO).
+The package depends on
+[`gotreesitter`](https://github.com/odvcencio/gotreesitter), a tree-sitter
+runtime in pure Go with bundled grammars, so the build needs no CGO.
 
 ## The Analyzer interface
 
@@ -64,23 +56,31 @@ type File struct {
 }
 ```
 
-Implementations must be stateless and safe for concurrent use; any cache must
-be keyed and concurrency-safe. All analyzers in this tree keep their
-per-file state in a struct created inside `Analyze`; the only process-wide
-state is three `sync.Map` caches (Go `go.mod` module lines, Python
-`__init__.py` import tables, JavaScript re-export reads).
+An analyzer must be stateless and safe for concurrent use, because the
+indexer parses files in parallel. Per-file state belongs in a value created
+inside `Analyze`. A cache shared between files must have a key and be safe
+for concurrent use. Three exist: Go module lines, Python `__init__.py` import
+tables and JavaScript re-exports.
+
+Two helpers matter when an analyzer reads a project file other than the one
+it was given:
+
+- Call `InRoot(root, path)` before the read. It resolves symlinks and accepts
+  only a regular file inside the root, so a `..` or a link cannot pull an
+  outside file into the index.
+- Call `Racy(mtime, readAt)` before caching by modification time. It is true
+  when the file changed less than 2 seconds before the read. Some file systems
+  keep timestamps that coarse, so a second change could go unseen.
 
 ## Registry
 
-| Function | Behaviour |
-|----------|-----------|
-| `Register(a)` | Stores the analyzer by `Language()` and by each extension (lower-cased). A later registration for the same extension wins, so a framework-aware analyzer can replace a plain one. |
-| `ForFile(path)` | Returns the analyzer for the **longest** matching extension of the file's base name: `view.blade.php` tries `.blade.php` before `.php`. Returns `nil` when nothing matches. |
-| `ForLanguage(lang)` | Analyzer by language name, or `nil`. |
-| `Languages()` | Sorted list of registered language names. |
-| `Analyze(f)` | Picks the analyzer for `f.Path`, sets `f.Language` and runs it. A file with no analyzer returns `(nil, nil)`. |
-
-Registered languages and extensions (from the sub-packages):
+| Function | Contract |
+|----------|----------|
+| `Register(a)` | The last registration for a language or an extension wins. |
+| `ForFile(path)` | Tries the longest extension first, so `view.blade.php` matches `.blade.php` before `.php`. Ignores case. Returns `nil` when nothing matches. |
+| `ForLanguage(lang)` | Returns `nil` for an unknown language. |
+| `Languages()` | Sorted names. |
+| `Analyze(f)` | Sets `f.Language` and runs the analyzer. A file without one gives `nil, nil`, not an error. |
 
 | Sub-package | `Language()` | Extensions |
 |-------------|--------------|------------|
@@ -92,8 +92,8 @@ Registered languages and extensions (from the sub-packages):
 | [`web`](web/README.md) | `html` | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` |
 | [`docs`](docs/README.md) | `docs` | `.md`, `.mdx`, `.markdown`, `.json`, `.yaml`, `.yml`, `.toml`, `.txt`, `.rst` |
 
-TypeScript and Vue files report the language `javascript`; Blade views report
-`php`. Stylesheets (`.css`, `.scss`, ...) have no analyzer and are not indexed.
+TypeScript and Vue files report `javascript`, and Blade views report `php`.
+Stylesheets have no analyzer and are not indexed.
 
 ## Symbol model
 
@@ -120,35 +120,35 @@ type Symbol struct {
 
 ### Kinds
 
-| `Kind` | Value | Used for |
-|--------|-------|----------|
-| `KindFunction` | `function` | Free functions, module-level functions |
-| `KindMethod` | `method` | Functions with an owner |
-| `KindClass` | `class` | Class, struct, trait, enum |
-| `KindInterface` | `interface` | Interfaces |
-| `KindType` | `type` | Type aliases, typedefs, other named types |
-| `KindVariable` | `variable` | Variables, properties, GDScript signals |
-| `KindConstant` | `constant` | Constants, enum cases |
-| `KindRoute` | `route` | Laravel and Go (Echo, Gin, Chi, `net/http`) route registrations |
-| `KindHook` | `hook` | WordPress `add_action` / `add_filter` |
-| `KindTemplate` | `template` | Blade views and sections, Vue `<template>`, HTML documents/elements, Go template `define`/`block` |
-| `KindScene` | `scene` | Godot scene nodes |
-| `KindChunk` | `chunk` | Documentation chunks (Markdown section, JSON/YAML/TOML key, text window) |
+| Value | Used for |
+|-------|----------|
+| `function` | Functions without an owner, and the functions of a GDScript script |
+| `method` | Functions of a class, struct, interface or JavaScript object |
+| `class` | Class, struct, trait, enum |
+| `interface` | Interfaces |
+| `type` | Type aliases and other named types |
+| `variable` | Variables, properties, GDScript signals |
+| `constant` | Constants, enum cases, GDScript enums |
+| `route` | Route registrations in Laravel and in Go (Echo, Gin, Chi, `net/http`) |
+| `hook` | WordPress `add_action` and `add_filter` |
+| `template` | Blade views and sections, Vue `<template>`, HTML documents and elements, Go template `define` and `block` |
+| `scene` | Godot scene nodes |
+| `chunk` | Pieces of documentation and data files |
 
 ### What `Module` means per language
 
 | Language | `Module` |
 |----------|----------|
-| Go | Import path: nearest `go.mod` module line plus the relative directory |
-| Python | Dotted module path relative to the root (`pkg.sub.mod`) |
-| PHP | Namespace, backslash separated (`App\Http\Controllers`) |
-| JS / TS / Vue | Path relative to the root without extension (`src/app/main`) |
-| GDScript | Godot resource path without extension (`res://actors/player`) |
-| HTML, docs | Path relative to the root without extension |
+| Go | Import path: the module line of the nearest `go.mod` plus the relative directory |
+| Python | Dotted path relative to the root (`pkg.sub.mod`) |
+| PHP | Namespace (`App\Http\Controllers`) |
+| Blade | Dotted directory below the nearest `views` folder (`admin` for `views/admin/users.blade.php`) |
+| JS / TS / Vue | Path relative to the root, without extension (`src/app/main`) |
+| GDScript | Godot resource path, without extension (`res://actors/player`) |
+| HTML, docs | Path relative to the root, without extension |
 
-`RelModule(root, p)` is the shared helper: slash-separated path of `p`
-relative to `root` without extension, and `true`; for an empty root or a path
-outside it, the file stem and `false`.
+`RelModule(root, p)` computes the relative path. For an empty root, or a file
+outside the root, it returns the file stem and `false`.
 
 ## Relations
 
@@ -159,68 +159,53 @@ type Relation struct {
 	TargetQualifiedName string // set by the analyzer, "" when it cannot tell
 	TargetID            string // set by the indexer
 	Resolution          string // set by the indexer
-	Line                int    // 1-based; for a method call, the line of the method name (a chain split over lines)
-	Value               bool   // a candidate usage, not a call (Go: a function or method named as a value)
+	Line                int    // 1-based; for a method call, the line of the method name
+	Value               bool   // a candidate usage, not a call
 }
 ```
 
-| `RelationKind` | Value | Typical source |
-|----------------|-------|----------------|
-| `RelCall` | `call` | A call expression, a Go template `{{template}}`, a Godot signal connection, a Go function or method value (`Value`) |
-| `RelImplements` | `implements` | `implements` clauses (PHP, TS) |
-| `RelExtends` | `extends` | Base classes, Go embedded types and embedded interfaces |
-| `RelUsesType` | `uses_type` | `new X`, composite literals, PHP trait `use`, JSX components, scene scripts |
-| `RelImports` | `imports` | Blade `@extends`/`@include`, PHP `view('x.y')` and Laravel route handlers naming a view, HTML script/stylesheet links, Markdown links |
+| `RelationKind` | Typical source |
+|----------------|----------------|
+| `call` | Calls, Go template `{{template}}`, Godot signal connections |
+| `implements` | `implements` clauses in PHP and TypeScript |
+| `extends` | Base classes, Go embedded types |
+| `uses_type` | `new X`, Go composite literals, PHP trait `use`, JSX components, scripts attached to scene nodes |
+| `imports` | Blade `@extends` and `@include`, Laravel `view()` and `route()`, HTML scripts and stylesheets, Markdown links |
 
-Analyzers resolve `TargetQualifiedName` only from evidence in the file (its
-imports, its own declarations, `self`/`this`, a type the file declares for a
-variable). A declared type is not a guess; an undeclared one is never guessed:
-an unknown receiver leaves the field empty. In Go a local or parameter
-declared with a single type (`s *T`, `var s T`, `s := &T{...}`,
-`c echo.Context`) gives both the call `s.m()` and the value use `s.m` the
-target `<module of T>.T.m`; a local set from a function call (`x := f()`) or
-reassigned to another value (`s = f()`) has none. PHP reads declared
-types the same way: a parameter typed with one class (`Request $r`) and a
-property typed with one class, promoted from or assigned from such a
-constructor parameter (`$this->repo = $repo`), give `$r->m()` and
-`$this->repo->m()` the target `<class>.m`; so do a class written in the
-code, a local whose every assignment in the function is `new Foo(...)`
-(`$x = new Foo(); $x->m()`) and `app(Foo::class)->m()`. A local set from a
-call (`$x = Foo::find()`) or also assigned anything else has none.
+An analyzer sets `TargetQualifiedName` only from evidence in the file: its
+imports, its own declarations, `self` or `this`, or a type the code declares
+for a variable. When the receiver is unknown the field stays empty. A wrong
+target is worse than none, because the tools would report it as certain. Each
+language README lists what counts as evidence there.
 
-`Value` marks a `RelCall` that is only a candidate: the Go analyzer cannot
-tell a function or method named as a value (`mux.HandleFunc(p, s.handler)`)
-from a variable, constant or field read declared in another file, so it
-emits the name with the target a call on it would get. The indexer's resolve
-step keeps such a relation only when it links `exact` to a function or
-method, and drops every other one before storing (unresolved, ambiguous,
-`unique`, or linked to a variable, constant, type or field), so it never
-shows as a usage or as an unresolved name. A kept one is stored with
-`value: true`.
+`Value` marks a name that may be a function passed as a value, such as
+`s.handler` in `mux.HandleFunc(p, s.handler)`. Only the Go analyzer sets it.
+The analyzer cannot see whether another file declares that name as a function
+or as a field, so it emits a candidate. The indexer keeps the candidate only
+when it links exactly to a function or method, and drops the rest.
 
-The indexer then fills `TargetID` and `Resolution` in a workspace-wide pass
-(see [index](../index/README.md)):
+The indexer fills `TargetID` and `Resolution`. It looks for the target among the
+symbols of the whole workspace. [index](../index/README.md) describes the order
+in which it tries the matches.
 
 | `Resolution` | Meaning |
 |--------------|---------|
-| `exact` | `TargetQualifiedName` matched one symbol, exactly or, in Python and GDScript, as a qualified suffix (`src/` layouts, bare `class_name`); elsewhere a suffix match is `unique` |
-| `unique` | Matched by name only (`TargetName`), and exactly one symbol has it; tools mark it `by_name` |
-| `ambiguous` | Several symbols share the name, none matched by qualified name |
+| `exact` | The qualified name led to one symbol. In Python and GDScript a qualified suffix is enough, for `src/` layouts and short `class_name` references. |
+| `unique` | A guess with one candidate: only the short name matched, or, in the other languages, a qualified suffix. The tools mark such usages `by_name`. |
+| `ambiguous` | Several candidates. `TargetID` stays empty. |
+
+An empty `Resolution` means no match, usually a library outside the workspace.
 
 ## Identity
 
 ### Qualified names
 
-```go
-parser.Qualify("github.com/acme/app/svc", "Server", "Start")
-// "github.com/acme/app/svc.Server.Start"
-parser.Qualify("pkg.mod", "", "helper")   // "pkg.mod.helper"
-parser.Qualify("", "", "G")               // "G" (empty parts are skipped)
-```
+`Qualify(module, owner, name)` joins the parts that are not empty with dots:
+`github.com/acme/app/svc.Server.Start`.
 
-Because each language keeps its own separators inside `Module`, queries are
-compared through `Normalize`, which maps `::`, `\`, `/` and `->` to `.` and
-trims leading/trailing dots:
+`Module` keeps the separators of its language, so never compare qualified
+names as plain strings. `Normalize` maps `::`, `\`, `/` and `->` to `.`,
+trims dots at both ends and turns a Go method expression `(*T).M` into `T.M`:
 
 ```go
 parser.Normalize(`App\Models\User::find`) // "App.Models.User.find"
@@ -228,14 +213,13 @@ parser.Normalize("pkg/foo.Bar")           // "pkg.foo.Bar"
 parser.Normalize("pkg/app.Load./users")   // "pkg.app.Load./users"
 ```
 
-A segment that starts with `/` (at the start, or right after a `.` that ends
-a segment; `./x` and `../x` are relative paths) is a route path: it is kept as
-written to the end, so the route `/` of `func Load` (`pkg.Load./`) never
-normalizes to the function `pkg.Load`, nor `/users` to a name `users`. After
-`Normalize`, a `/` can only start such a path.
+The last line is a route. A segment that starts with `/` is a route path, and
+everything from there on stays as written. Otherwise the route `/` in
+`func Load` would normalize to the function itself, and `/users` to any symbol
+named `users`. The relative paths `./x` and `../x` are not routes.
 
 `MatchQualified(qualifiedName, query)` is true when both normalize to the same
-string, or the query is a suffix of the name on a segment boundary:
+string, or when the query is a suffix that starts at a segment:
 
 | Qualified name | Query | Match |
 |----------------|-------|-------|
@@ -243,78 +227,99 @@ string, or the query is a suffix of the name on a segment boundary:
 | `App\Models.User.find` | `find` | yes |
 | `App\Models.User.find` | `ser.find` | no |
 | `pkg.Load./users` | `/users` | yes |
-| `pkg.Load./users` | `users` | no (the cut falls inside the route path) |
+| `pkg.Load./users` | `users` | no, the cut falls inside the route path |
 
 ### Symbol IDs
 
-`SymbolID(filePath, qualifiedName, startLine)` is the first 16 bytes of a
-SHA-256 over the slash-normalized path, the qualified name and the start line,
-hex encoded (32 characters). Two symbols with the same qualified name in the
-same file (overloads, redefinitions) stay distinct through the line. When they also
-share the line (minified code, CR-only line endings, a PHP property and method
-of one name), `Finalize` hashes the n-th one as `name#n` (n from 2, in the
-order the analyzer emits them).
+`SymbolID` hashes the file path, the qualified name and the start line with
+SHA-256 and keeps the first 16 bytes, as 32 hex characters. The line keeps
+overloads in one file apart. It also means that a symbol gets a new ID when
+it moves to another line.
+
+Several symbols can share both name and line, for example in minified code.
+`Finalize` then hashes the second as `name#2`, the third as `name#3`, in the
+order the analyzer emitted them.
 
 ### Finalize
 
-Every analyzer passes its output through `Finalize(f, syms)`, which:
-
-1. sets `FilePath` and `Language` from the `File` when empty;
-2. sets `QualifiedName = Qualify(Module, Owner, Name)` when empty;
-3. clamps `StartLine` to at least 1 and `EndLine` to at least `StartLine`;
-4. computes `ID`, distinct for every symbol of the file.
+Every analyzer returns its symbols through `Finalize(f, syms)`. It fills
+`FilePath`, `Language` and `QualifiedName` when they are empty, corrects line
+numbers below 1 and ends before the start, and computes the IDs.
 
 ## Tree-sitter helpers (`ts.go`)
 
-| Function | Purpose |
-|----------|---------|
-| `ParseTree(grammar, src)` | Parses with a named grammar (`go`, `python`, `php`, `javascript`, `typescript`, `tsx`, `gdscript`, `html`, ...). Returns the tree and the `*gotreesitter.Language` needed for `Node.Type`. A raw NUL byte in `src` (valid in a JavaScript regex or template literal; the lexer would end the file there) is parsed as a space, offsets unchanged. A parse stopped by the 3 s timeout is an error (`parse stopped: timeout`), so the file counts as failed instead of being indexed without symbols; one stopped by the 128 MiB memory budget keeps the tree built so far; a file of a code grammar (`go`, `php`, `python`, `javascript`, `typescript`, `tsx`, `gdscript`) whose parse has syntax errors and whose brackets nest more than 1000 deep is an error too (`not parsed: syntax errors and brackets nested N deep`): error recovery on such a cascade of unclosed brackets returns a tree without the file's declarations. The count includes brackets in strings and comments, so a file that parses clean is never refused, however deep. `html` has no such limit, since brackets mean nothing to it (5000 unclosed ones parse in milliseconds). |
-| `Walk(n, fn)` | Depth-first visit of named nodes; returning `false` skips the children. |
-| `Swallowed(grammar, root, lang, keywords...)` | The error `not parsed: syntax errors left no declaration` when one of the keyword tokens (`class`, `def`, `function`, ...) lies inside an `ERROR` node, else nil. The Python and PHP analyzers call it when they found no symbol (JavaScript has its own form of the check), so a file whose break shredded its class counts as failed instead of being indexed as empty. A broken file that still yields some symbols keeps them without an error. |
-| `NamedChildren(n)` | Named children in order. For a root whose only child is an `ERROR` node (error recovery wrapped a whole broken file), the children of that node that start at column 0 (an indented one may be a method of a class the error swallowed), so the top-level declarations parsed before the broken part are still read and none comes out with a wrong owner. A class whose method is broken may leave no declaration node at all; the JavaScript analyzer turns such a file without symbols into an error (see [javascript](javascript/README.md)). Use it instead of `NamedChildCount`/`NamedChild` loops, which are quadratic in gotreesitter. |
-| `Field`, `Text`, `Lines` | Child by field name, source text of a node, 1-based start/end lines. |
-| `ReleaseParsers()` | Drops the pooled parsers and arenas to hand memory back after a full index run. |
+`ParseTree(grammar, src)` returns the tree and the `*gotreesitter.Language`
+that `Node.Type` needs. Parsers are pooled per grammar, so concurrent calls
+never share one. `ReleaseParsers()` drops the pools to give memory back.
 
-Parsers are pooled per grammar, so concurrent calls never share a parser. Each
-parse has a 3-second timeout (`parseTimeoutMicros`), because gotreesitter's
-error recovery can be quadratic on garbage input.
+The parse has limits, because error recovery on broken input can be quadratic:
+
+- After 3 seconds it fails with `parse stopped: timeout`. The file counts as
+  failed instead of being indexed as empty. The limit is not exact: 100 KB of `(`
+  in a `.js` file stopped only after 10.5 s (2026-12-24, Linux, i9-14900K).
+- At 128 MiB it stops and keeps the tree built so far, without an error.
+- A code file with syntax errors and brackets nested more than 1000 deep fails
+  with `not parsed: syntax errors and brackets nested N deep`. Recovery would
+  return a tree without the file's declarations. The count includes brackets
+  in strings and comments, so the check applies only to a file that already
+  has errors. HTML is exempt.
+
+A raw NUL byte is parsed as a space, with offsets unchanged. The lexer would
+otherwise end the file there, although NUL is valid in a JavaScript regex or
+template literal.
+
+Use `NamedChildren(n)`, not a loop over `NamedChildCount` and `NamedChild`,
+which is quadratic in gotreesitter. It also handles a broken file that error
+recovery wrapped in a single `ERROR` node. In that case it returns only the
+children that start at column 0. An indented one may be a method of a class
+the error swallowed, and it would come out with the wrong owner.
+
+`Swallowed` detects a file whose declarations disappeared into an `ERROR`
+node. The Python and PHP analyzers call it when they found no symbol, and
+JavaScript has its own version. The file then fails with `syntax errors left
+no declaration`. The Go and GDScript analyzers have no such check, so a badly
+broken file of theirs can be indexed as empty. A broken file that passes these
+checks and still yields some symbols keeps them, without an error.
+
+`Walk`, `Field`, `Text` and `Lines` are small wrappers. `Walk` visits named
+nodes only, and `Lines` is 1-based.
 
 ## Files
 
 | File | Contents |
 |------|----------|
-| `parser.go` | `Kind`, `RelationKind`, resolution constants, `Symbol`, `Relation`, `File`, `Analyzer`; `Qualify`, `Normalize` (also turns a Go method expression `(*T).M` into `T.M`), `MatchQualified`, `SymbolID`, `Finalize`; the registry (`Register`, `ForFile`, `ForLanguage`, `Languages`, `Analyze`); `RelModule`; `InRoot`, the check every analyzer makes before reading a project file other than the one it parses (regular file, real path inside the root); `Racy`, whether a file's mtime was within 2 s of its read, so that what is cached by mtime (and size) from it must not be trusted (the `index` state, the Go `go.mod`, Python `__init__.py` and JavaScript re-export caches). |
-| `normalize_test.go` | `TestNormalizeMethodExpression`: `Normalize` on Go method expressions and PHP separators; `TestNormalizeKeepsRoutePath`: a route path stays one segment in `Normalize` and `MatchQualified`, relative paths do not. |
-| `nesting_test.go` | The nesting guard leaves `html` alone: a page with 1001 `(` in a script string still parses. |
-| `literal_brackets_test.go` | A valid Go, JavaScript, PHP, Python, HTML, JSON or Markdown file with 1001 `[` in a string, comment or text keeps its symbols. |
-| `finalize_collision_test.go` | 20,000 symbols of one name on one line get their IDs within 5 s. |
-| `ts.go` | Pooled tree-sitter parsers with a parse timeout, `ParseTree`, `Walk`, `NamedChildren`, `Field`, `Text`, `Lines`, `ReleaseParsers`. |
+| `parser.go` | The symbol model, names and IDs, the registry, `RelModule`, `InRoot`, `Racy`. |
+| `ts.go` | The tree-sitter helpers and their limits. |
 
-The test files here are `normalize_test.go`, `nesting_test.go`, `literal_brackets_test.go`, `finalize_test.go`,
-`finalize_collision_test.go` and `broken_test.go`. The rest of the contract is
-exercised by every analyzer's tests (which check IDs, qualified names and line clamping on their
-output) and by the [index](../index/README.md) tests for relation resolution.
+`broken_test.go`, `literal_brackets_test.go` and `nesting_test.go` cover the
+nesting limit and broken files, through the real analyzers. `normalize_test.go`,
+`finalize_test.go` and `finalize_collision_test.go` cover names and IDs.
 
 ## Sub-packages
 
-| Package | Languages | Approach |
-|---------|-----------|----------|
-| [golang](golang/README.md) | Go | tree-sitter `go`; module from `go.mod`; Echo, Gin, Chi and `net/http` routes |
-| [python](python/README.md) | Python, stubs | tree-sitter `python`; import table, `__init__.py` re-exports |
-| [javascript](javascript/README.md) | JS, TS, JSX, TSX, Vue SFC | tree-sitter `javascript` / `typescript` / `tsx`; ESM + CommonJS imports |
-| [php](php/README.md) | PHP, Blade | tree-sitter `php`; Laravel routes, WordPress hooks; Blade line scanner |
-| [gdscript](gdscript/README.md) | GDScript, Godot text scenes | tree-sitter `gdscript`; `.tscn` line scanner |
-| [web](web/README.md) | HTML, Go templates | tree-sitter `html`; regex for `{{define}}` / `{{template}}` |
+| Package | Covers | Approach |
+|---------|--------|----------|
+| [golang](golang/README.md) | Go, with HTTP routes | tree-sitter |
+| [python](python/README.md) | Python and stubs | tree-sitter |
+| [javascript](javascript/README.md) | JS, TS, JSX, TSX, Vue components | tree-sitter |
+| [php](php/README.md) | PHP with Laravel routes and WordPress hooks, Blade | tree-sitter, line scanner for Blade |
+| [gdscript](gdscript/README.md) | GDScript, Godot text scenes | tree-sitter, line scanner for `.tscn` |
+| [web](web/README.md) | HTML, Go templates | tree-sitter, regular expressions for template actions |
 | [docs](docs/README.md) | Markdown, reST, JSON, YAML, TOML, text | line scanners, `encoding/json`, `yaml.v3` |
 
 ## Adding a language
 
-1. Create `parser/<lang>/` with a type implementing `Analyzer`.
-2. Call `parser.Register(analyzer{})` from `init()`.
-3. Fill `Name`, `Kind`, `Module`, `Owner`, lines, `Content`; resolve
+1. Create `parser/<lang>/` with a type that implements `Analyzer`, and call
+   `parser.Register` from `init()`.
+2. Fill `Name`, `Kind`, `Module`, `Owner`, the lines and `Content`. Set
    `TargetQualifiedName` only from evidence in the file.
-4. Return `parser.Finalize(f, syms)`.
-5. Blank-import the package in [`internal/app`](../internal/app/README.md).
+3. Return `parser.Finalize(f, syms)`.
+4. Blank-import the package in [`internal/app`](../internal/app/README.md).
+
+Changing what an existing analyzer emits is different. Indexes on disk keep
+the old symbols of every file that did not change, until `index.Format` is
+bumped. A bump makes every user re-index from scratch. See
+[index](../index/README.md) before you decide.
 
 ## Testing
 
@@ -326,7 +331,6 @@ No build tags or external services are needed.
 
 ## See also
 
-- [index](../index/README.md): walks the workspace, calls `parser.Analyze`, resolves relations
+- [index](../index/README.md): walks the workspace and resolves relations
 - [store](../store/README.md): persists symbols
-- [tools](../tools/README.md): MCP tools that query symbols
-- [RagCode overview](../README.md)
+- [tools](../tools/README.md): the MCP tools that query them

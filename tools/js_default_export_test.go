@@ -3,6 +3,7 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
@@ -75,6 +76,10 @@ func TestDefaultExportedClassMembers(t *testing.T) {
 	data(t, r, &u)
 	assert.Equal(t, "ok", r.Status)
 	assert.Equal(t, "lib/Mail.Mail.send", u.Symbol.QualifiedName)
+	assert.Contains(t, r.Message, "Mail.send in "+filepath.Join(v.root, "mail/Queue.ts"), "the other one is mentioned")
+	both := search("Mail.send")
+	assert.Equal(t, "lib/Mail.Mail.send", both[0].QualifiedName)
+	assert.Equal(t, "mail/Queue.default.send", both[1].QualifiedName)
 	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Mail.send", "file_path": "mail/Queue.ts"})
 	data(t, r, &u)
 	assert.Equal(t, "mail/Queue.default.send", u.Symbol.QualifiedName, r.Message)
@@ -88,6 +93,28 @@ func TestDefaultExportedClassMembers(t *testing.T) {
 	data(t, r, &c)
 	require.Len(t, c.Symbols, 1)
 	assert.Equal(t, "Store.delete", c.Symbols[0].Name)
+}
+
+// A doc heading named like the member of a default-exported class does not
+// hide it, as it does not hide the member of any other class.
+func TestDefaultExportedClassBesideDocHeading(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, defaultClassFiles)
+	v.addFiles(t, map[string]string{"doc/api.fk": "chunk Store.delete\nchunk Mail.send\n"})
+	for q, want := range map[string]string{"Store.delete": "app/base.default.delete", "Mail.send": "lib/Mail.Mail.send"} {
+		for _, tool := range []string{"rag_find_usages", "rag_call_hierarchy"} {
+			var d struct{ Symbol Candidate }
+			r, _ := v.call(t, tool, map[string]any{"workspace_root": v.root, "symbol": q})
+			data(t, r, &d)
+			assert.Equal(t, want, d.Symbol.QualifiedName, "%s: %s", tool, r.Message)
+		}
+	}
+	var s struct{ Results []SearchHit }
+	r, _ := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Store.delete"})
+	data(t, r, &s)
+	assert.True(t, slices.ContainsFunc(s.Results, func(h SearchHit) bool {
+		return h.QualifiedName == "app/base.default.delete" && h.Match == "exact"
+	}), "%+v", s.Results)
 }
 
 // The search fallback of a workspace without an index knows the name too.

@@ -145,15 +145,9 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["language"] = syms[0].Language
 	}
 	if in.Symbol != "" {
-		named := func(s parser.Symbol) bool {
-			return s.Name == in.Symbol || parser.MatchQualified(s.QualifiedName, in.Symbol)
-		}
-		if !slices.ContainsFunc(syms, named) { // Store.delete of a default-exported class, as byName finds it
-			named = func(s parser.Symbol) bool { return parser.MatchQualified(declaredName(s), in.Symbol) }
-		}
 		var found []SymbolContext
 		for _, s := range syms {
-			if !named(s) {
+			if s.Name != in.Symbol && !parser.MatchQualified(s.QualifiedName, in.Symbol) && !parser.MatchQualified(declaredName(s), in.Symbol) {
 				continue
 			}
 			lines := strings.Split(s.Content, "\n")

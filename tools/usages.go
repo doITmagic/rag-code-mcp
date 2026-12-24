@@ -41,14 +41,15 @@ func toCandidate(s parser.Symbol) Candidate {
 }
 
 // resolveSymbol finds the one symbol named by query. The result is nil with
-// a non-nil answer when there is none or several (ambiguous).
-func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath string, g *grepRun) (*parser.Symbol, *mcp.CallToolResult) {
+// a non-nil answer when there is none or several (ambiguous). The string is a
+// note for the message: which default-exported class has a member of this name too.
+func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath string, g *grepRun) (*parser.Symbol, string, *mcp.CallToolResult) {
 	var in store.Filter // the file narrows the lookup itself: a common name has more symbols than candidateLimit
 	if filePath != "" {
 		p, err := insideRoot(w.Root, filePath)
 		if err != nil {
 			res, _, _ := fail(err.Error())
-			return nil, res
+			return nil, "", res
 		}
 		in.FilePath = p
 	}
@@ -69,17 +70,17 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 	}
 	if err != nil {
 		res, _, _ := lookupErr(ctx, w, err)
-		return nil, res
+		return nil, "", res
 	}
 	if hits = live(w, hits); len(hits) == 0 {
 		data := map[string]any{}
 		msg := g.add(fmt.Sprintf("no indexed symbol named %q; try rag_search", query), data)
 		if len(data) == 0 {
 			res, _, _ := reply("ok", msg, nil, w)
-			return nil, res
+			return nil, "", res
 		}
 		res, _, _ := reply("ok", msg, data, w)
-		return nil, res
+		return nil, "", res
 	}
 	if p := in.FilePath; p != "" {
 		var same []store.Hit
@@ -90,7 +91,7 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 		}
 		if len(same) == 0 {
 			res, _, _ := reply("ok", fmt.Sprintf("no indexed symbol named %q in %s (%d elsewhere); fix file_path or drop it", query, p, len(hits)), nil, w)
-			return nil, res
+			return nil, "", res
 		}
 		hits = same
 	}
@@ -142,6 +143,24 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 			hits = equal
 		}
 	}
+	note := ""
+	if strings.Contains(parser.Normalize(query), ".") && len(hits) > 1 { // a symbol really named so beats the member of a default-exported class, which the answer mentions
+		var real, other []store.Hit
+		for _, h := range hits {
+			if parser.MatchQualified(h.Symbol.QualifiedName, query) {
+				real = append(real, h)
+			} else {
+				other = append(other, h)
+			}
+		}
+		if len(real) == 1 {
+			hits = real
+			note = fmt.Sprintf("%s in %s (a default export) has this name too: pass its file_path to select it", shownName(other[0].Symbol), other[0].Symbol.FilePath)
+			if n := len(other) - 1; n > 0 {
+				note = fmt.Sprintf("%s, and %d more", note, n)
+			}
+		}
+	}
 	if len(hits) > 1 {
 		cands := make([]Candidate, len(hits))
 		for i, h := range hits {
@@ -154,10 +173,10 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 			msg = fmt.Sprintf("%d symbols in %s share the qualified name %q: data.candidates lists each with its line; pass a candidate's id as symbol", len(hits), c.FilePath, c.QualifiedName)
 		}
 		res, _, _ := reply("ambiguous", msg, map[string]any{"candidates": cands}, w)
-		return nil, res
+		return nil, "", res
 	}
 	s := hits[0].Symbol
-	return &s, nil
+	return &s, note, nil
 }
 
 // twinKey groups twins: overload signatures, a get/set pair or a merged
@@ -228,8 +247,8 @@ func shownName(s parser.Symbol) string {
 
 // byName lists the symbols whose qualified name ends with query and, for a
 // plain name, those named query: a JS default export is named after its
-// declaration but qualified as "<module>.default". A qualified query nothing
-// is named by finds those by declaredName (Store.delete).
+// declaration but qualified as "<module>.default". For a qualified query those
+// whose declaredName ends with it follow (Store.delete).
 func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query string, limit int) ([]store.Hit, error) {
 	q := parser.Normalize(query)
 	f.QualifiedSuffix = q
@@ -238,13 +257,10 @@ func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query stri
 		return nil, err
 	}
 	if i := strings.LastIndex(q, "."); i >= 0 {
-		if len(live(w, hits)) > 0 {
-			return hits, nil
-		}
 		member, class := f, f
 		member.QualifiedSuffix = "default." + q[i+1:]
 		class.QualifiedSuffix, class.Name = "default", q[i+1:]
-		hits = nil
+		limit += len(hits)
 		for _, f := range []store.Filter{member, class} {
 			for { // a member name (render) may be common: every page is looked at
 				page, err := w.Scroll(ctx, f, store.MaxScroll)
@@ -252,7 +268,7 @@ func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query stri
 					return nil, err
 				}
 				for _, h := range page {
-					if len(hits) < limit && parser.MatchQualified(declaredName(h.Symbol), q) {
+					if len(hits) < limit && declaredName(h.Symbol) != h.Symbol.QualifiedName && parser.MatchQualified(declaredName(h.Symbol), q) {
 						hits = append(hits, h)
 					}
 				}
@@ -322,7 +338,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	g := t.startGrep(ctx, w.Root, "", in.Symbol)
 	defer g.stop()
-	sym, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
+	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
 		return res, nil, nil
 	}
@@ -398,6 +414,9 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	ambiguous := ambiguousByName(ctx, w, sym)
 	data := map[string]any{"symbol": toCandidate(*sym), "files": files, "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
+	if note != "" {
+		msg += "; " + note
+	}
 	switch {
 	case cut && n == in.Limit && in.Limit < store.MaxScroll-1:
 		msg += fmt.Sprintf("; only the first %d referencing symbols: raise limit for the rest", in.Limit)
@@ -1094,12 +1113,15 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 	g := t.startGrep(ctx, w.Root, "", in.Symbol)
 	defer g.stop()
-	sym, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
+	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
 		return res, nil, nil
 	}
 	data := map[string]any{"symbol": toCandidate(*sym), "direction": in.Direction, "depth": in.Depth}
 	var msg []string
+	if note != "" {
+		msg = append(msg, note)
+	}
 	for _, dir := range []string{"incoming", "outgoing"} {
 		if in.Direction != "both" && in.Direction != dir {
 			continue

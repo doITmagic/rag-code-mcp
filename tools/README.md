@@ -253,10 +253,8 @@ exports, which are qualified `<module>.default`. These hits get score 1 and
 `match: "exact"`.
 
 The members of a default-exported class are qualified `<module>.default.<member>`.
-When no qualified name matches the query, they and the class are looked up under
-the class's own name: `Store.delete` finds `app/base.default.delete`. A symbol
-really named that way comes first, and the others are then not listed. All tools
-that take a symbol do this.
+They and the class are also looked up under the class's own name: `Store.delete`
+finds `app/base.default.delete`. All tools that take a symbol do this.
 
 If a qualified name matches nothing, the caller probably guessed the owner
 wrong. The last segment is then looked up alone, and its hits get
@@ -353,6 +351,9 @@ narrows them down in this order:
    because reads of a property are not tracked.
 6. A symbol whose qualified name equals the query wins over those that only end
    with it, if there is exactly one.
+7. A symbol whose qualified name ends with the query wins over the members of
+   default-exported classes, if there is exactly one. The message then names the
+   default-exported one, which `file_path` selects.
 
 If several remain, the status is `ambiguous`. Each entry of `data.candidates` has
 `id`, `qualified_name`, `name?`, `kind`, `file_path` and `start_line`. The caller can pass

@@ -39,6 +39,16 @@ jobs:
           CGO_ENABLED: "0"
         run: go build ./cmd/...
 
+  # The branch rule of main asks for a check named exactly "Test". always(): a
+  # skipped job counts as passed there, so a failed matrix must fail this one.
+  all:
+    name: Test
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

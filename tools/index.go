@@ -19,7 +19,7 @@ import (
 
 // IndexInput is the input of rag_index_workspace.
 type IndexInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	Mode          string `json:"mode,omitempty" jsonschema:"incremental (default: changed files only) or recreate (drop the collection and re-embed everything)."`
 	Confirm       bool   `json:"confirm,omitempty" jsonschema:"Set true only when a tool answered that workspace_root is doubtful and the user then confirmed, in this conversation, that they want exactly this directory. Never set it on your own."`
 }

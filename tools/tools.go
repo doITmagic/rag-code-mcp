@@ -40,9 +40,9 @@ type Response struct {
 
 // IndexInfo summarizes the workspace index state inside a response.
 type IndexInfo struct {
-	State   string `json:"state"` // not_indexed|queued|indexing|done|failed
-	Done    int    `json:"done"`
-	Total   int    `json:"total"`
+	State   string `json:"state"`          // not_indexed|queued|indexing|done|failed
+	Done    int    `json:"done,omitempty"` // files of the run; only while it is not done
+	Total   int    `json:"total,omitempty"`
 	Branch  string `json:"branch,omitempty"`
 	Age     string `json:"age,omitempty"` // time since the last finished run
 	Error   string `json:"error,omitempty"`
@@ -137,6 +137,9 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 		info.State = "not_indexed"
 	default:
 		info.State = s.Phase
+		if s.Phase == "done" {
+			info.Done, info.Total = 0, 0
+		}
 	}
 	if s.Unwatched != "" {
 		info.Watch = "off (" + s.Unwatched + "): run rag_index_workspace after editing files"

@@ -274,7 +274,7 @@ func TestVerifySearchCompactFullAndBoost(t *testing.T) {
 	data(t, r, &out)
 	var near []SearchHit
 	for _, h := range out.Results {
-		if h.Name == "Near" {
+		if strings.HasSuffix(h.QualifiedName, ".Near") {
 			near = append(near, h)
 		}
 	}
@@ -430,10 +430,10 @@ func TestSearchHugeLimitStillFinds(t *testing.T) {
 	r, res := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "what calls the bar function", "limit": 1 << 62})
 	require.False(t, res.IsError, r.Message)
 	var out struct {
-		Count int `json:"count"`
+		Results []SearchHit `json:"results"`
 	}
 	data(t, r, &out)
-	assert.Positive(t, out.Count)
+	assert.NotEmpty(t, out.Results)
 }
 
 // A file the index refuses as a secret is not returned either, whole or by

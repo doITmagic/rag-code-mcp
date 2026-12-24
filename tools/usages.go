@@ -228,7 +228,7 @@ func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query stri
 
 // UsagesInput is the input of rag_find_usages.
 type UsagesInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	Symbol        string `json:"symbol" jsonschema:"Name or qualified name of the symbol, e.g. User.find or App\\Models\\User::find, or a candidate id from an ambiguous answer."`
 	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, to pick it when several share the name."`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum referencing symbols, default 100."`
@@ -240,7 +240,6 @@ type Usage struct {
 	Kind      string `json:"kind"`   // relation kind: call, extends, implements, uses_type, imports
 	Line      int    `json:"line"`
 	Text      string `json:"text,omitempty"`
-	CallerID  string `json:"caller_id"`
 	CallerDef int    `json:"caller_start_line"`
 	ByName    bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
 	Via       string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
@@ -293,7 +292,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 				}
 				guess := !exactRel(r, sym.QualifiedName)
 				g.Usages = append(g.Usages, Usage{Caller: c.QualifiedName, Kind: string(r.Kind), Line: r.Line,
-					Text: lineText(lines[c.FilePath], r.Line), CallerID: c.ID, CallerDef: c.StartLine, ByName: guess, Via: via})
+					Text: lineText(lines[c.FilePath], r.Line), CallerDef: c.StartLine, ByName: guess, Via: via})
 				total++
 				if guess {
 					guessed++
@@ -782,7 +781,7 @@ func lineText(lines []string, n int) string {
 
 // HierarchyInput is the input of rag_call_hierarchy.
 type HierarchyInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	Symbol        string `json:"symbol" jsonschema:"Name or qualified name of the function or method, or a candidate id from an ambiguous answer."`
 	Direction     string `json:"direction,omitempty" jsonschema:"incoming (callers), outgoing (callees) or both; default incoming."`
 	Depth         int    `json:"depth,omitempty" jsonschema:"Levels to expand, default 2, max 4."`
@@ -831,7 +830,7 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		return res, nil, nil
 	}
 	data := map[string]any{"symbol": toCandidate(*sym), "direction": in.Direction, "depth": in.Depth}
-	var text strings.Builder
+	var msg []string
 	for _, dir := range []string{"incoming", "outgoing"} {
 		if in.Direction != "both" && in.Direction != dir {
 			continue
@@ -843,19 +842,16 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 			return lookupErr(ctx, w, wk.err)
 		}
 		data[dir] = root
-		fmt.Fprintf(&text, "%s:\n", dir)
-		writeTree(&text, root, 1)
 		if wk.nodes >= maxNodes {
-			fmt.Fprintf(&text, "  … capped at %d nodes\n", maxNodes)
+			msg = append(msg, fmt.Sprintf("%s capped at %d nodes", dir, maxNodes))
 			data[dir+"_truncated"] = true
 		}
 		if wk.cut {
-			fmt.Fprintf(&text, "  … some nodes list only their first %d callers\n", candidateLimit)
+			msg = append(msg, fmt.Sprintf("some %s nodes list only their first %d callers", dir, candidateLimit))
 			data[dir+"_truncated"] = true
 		}
 	}
-	data["text"] = strings.TrimRight(text.String(), "\n")
-	return reply("ok", "", data, w)
+	return reply("ok", strings.Join(msg, "; "), data, w)
 }
 
 // walk fills the tree level by level, so the node cap drops the deepest
@@ -979,18 +975,4 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 	next = mergeTwins(next, func(s *parser.Symbol) *parser.Symbol { return s })
 	sort.Slice(next, func(i, j int) bool { return next[i].QualifiedName < next[j].QualifiedName })
 	return next, exact, via
-}
-
-func writeTree(b *strings.Builder, n *Node, indent int) {
-	mark := ""
-	if n.ByName {
-		mark = " [by name only]"
-	}
-	if n.Via != "" {
-		mark += " [via " + n.Via + "]"
-	}
-	fmt.Fprintf(b, "%s%s (%s:%d)%s\n", strings.Repeat("  ", indent), n.QualifiedName, n.FilePath, n.StartLine, mark)
-	for _, c := range n.Children {
-		writeTree(b, c, indent+1)
-	}
 }

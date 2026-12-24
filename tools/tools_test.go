@@ -251,7 +251,6 @@ func TestSearch(t *testing.T) {
 	v := newEnv(t, true, nil)
 	var out struct {
 		Results []SearchHit `json:"results"`
-		Count   int         `json:"count"`
 	}
 	r, _ := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Foo", "limit": 5})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -438,9 +437,8 @@ func TestFindUsages(t *testing.T) {
 func TestCallHierarchy(t *testing.T) {
 	v := newEnv(t, true, nil)
 	var out struct {
-		Incoming *Node  `json:"incoming"`
-		Outgoing *Node  `json:"outgoing"`
-		Text     string `json:"text"`
+		Incoming *Node `json:"incoming"`
+		Outgoing *Node `json:"outgoing"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Foo", "direction": "both", "depth": 9})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -451,8 +449,6 @@ func TestCallHierarchy(t *testing.T) {
 	require.Len(t, out.Incoming.Children[0].Children, 1, "depth 2+: Baz calls Bar")
 	assert.Equal(t, "m/other.Baz", out.Incoming.Children[0].Children[0].QualifiedName)
 	assert.Empty(t, out.Outgoing.Children)
-	assert.Contains(t, out.Text, "incoming:\n  m/pkg.Foo")
-	assert.Contains(t, out.Text, "    m/pkg.Bar")
 
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Baz", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -504,7 +500,7 @@ func TestReadFileContext(t *testing.T) {
 	var out struct {
 		Outline    []Outline       `json:"outline"`
 		Lines      string          `json:"lines"`
-		Symbols    []parser.Symbol `json:"symbols"`
+		Symbols    []SymbolContext `json:"symbols"`
 		TotalLines int             `json:"total_lines"`
 		Language   string          `json:"language"`
 	}
@@ -521,7 +517,7 @@ func TestReadFileContext(t *testing.T) {
 	data(t, r, &out)
 	require.Len(t, out.Symbols, 1)
 	assert.Equal(t, "func Bar\n  call m/pkg.Foo", out.Symbols[0].Content)
-	assert.Len(t, out.Symbols[0].Relations, 1)
+	assert.Equal(t, []string{"call m/pkg.Foo"}, out.Symbols[0].Relations)
 
 	r, _ = v.call(t, "rag_read_file_context", map[string]any{"workspace_root": v.root, "file_path": "pkg/a.fk", "start_line": 3, "end_line": 4})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -998,7 +994,6 @@ func TestResolveByNameAndFile(t *testing.T) {
 
 	var h struct {
 		Outgoing *Node
-		Text     string
 	}
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "tick", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -1007,7 +1002,6 @@ func TestResolveByNameAndFile(t *testing.T) {
 	for _, c := range h.Outgoing.Children {
 		assert.Equal(t, c.QualifiedName == "m/gem.Close", c.ByName, c.QualifiedName)
 	}
-	assert.Contains(t, h.Text, "client.fk:1) [by name only]")
 	var in struct{ Incoming *Node }
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Close"})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -1352,14 +1346,13 @@ func TestUsagesLimitAndTruncated(t *testing.T) {
 	var h struct {
 		Incoming          *Node
 		IncomingTruncated bool `json:"incoming_truncated"`
-		Text              string
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/lim.T", "depth": 1})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
 	assert.Len(t, h.Incoming.Children, 50)
 	assert.True(t, h.IncomingTruncated)
-	assert.Contains(t, h.Text, "first 50 callers")
+	assert.Contains(t, r.Message, "first 50 callers")
 }
 
 // A binary file with an extension no parser handles is not dumped.
@@ -1456,7 +1449,7 @@ func TestTwinsAreOneEntry(t *testing.T) {
 	data(t, r, &s)
 	var exact []string
 	for _, hit := range s.Results {
-		if hit.Name == "IsPlain" {
+		if strings.HasSuffix(hit.QualifiedName, ".IsPlain") {
 			exact = append(exact, hit.QualifiedName)
 		}
 	}

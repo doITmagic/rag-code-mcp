@@ -67,6 +67,7 @@ Tests:
 | [`laravel_test.go`](laravel_test.go) | with the real PHP analyzer, `rag_find_usages` of a controller action lists the route naming it by `'uses' => 'C@m'` inside a namespaced, prefixed group, and not the same action of another controller; `rag_find_usages users.show` lists the controller method returning `view('users.show')` as an exact `imports`; `rag_find_usages` of a model lists the relation method naming it as `belongsTo('App\Lawyer')` and of a listener the event provider's `$listen` property; `$this->mailer->send()` on a property assigned from a typed constructor parameter is an exact usage of that service's `send` only; a route registered inside a method (`App\Providers.map./`) does not make the method `map` ambiguous, and `/about` registered there is found by its path; a property `$items` and a method `items()` of one class: `rag_find_usages` by qualified name or by name picks the method and lists `$cart->items()` as its exact usage; a named route lists `redirect()->route('users.index')` in a controller and `route('users.index')` in a Blade view (`TestUsagesOfNamedLaravelRoute`). |
 | [`lookup_test.go`](lookup_test.go) | usages, hierarchy and exports answer at once from the index with the embedder down, short of memory or still loading (also during a model change) while `rag_search` reports it; without an index they say `not_indexed`; a failing store is named as the store; `rag_search` answers at once, with a retry message, while the model downloads (the index run keeps waiting), also when only the query embed meets the download. |
 | [`roots_test.go`](roots_test.go) | an empty `workspace_root` from a client without the `roots` capability is answered at once, `roots/list` is not sent; a client root `file://<host>/path` is refused outside Windows (naming the URI), `file://localhost/` is local. |
+| [`agent_surface_test.go`](agent_surface_test.go) | what an agent reads: no repeated fields in a search answer, name hits before better scored neighbours, few neighbours next to text lines, the messages for a `path_prefix` without indexed files, for more symbols than `limit` and for a name outside the parsed files, `symbol` winning over a line range, relations listed once |
 | [`tools_test.go`](tools_test.go) | an MCP client and server over in-memory transports with a real engine on `store.NewMemory()`, `embed.Fake` and a fake `.fk` analyzer. Missing and bad roots, the root taken from client roots, every tool, the not-indexed and during-recreate fallbacks, dependency down, tool schemas, helpers, fallback skip rules, edits and deletes keeping results right, no Qdrant left in `rag_server_info`, same-name variants, lookup by declared name with `file_path` as a hard filter, `by_name` usages and hierarchy nodes, the live state of a root being indexed in `rag_server_info`, the last run's error kept after a restart, a deleted root reported as `missing`, overloads and get/set pairs resolved as one symbol, twins as one hierarchy node (both directions, every depth), one export (and count) and one search hit, `ambiguous_by_name` not counting calls that name another symbol's qualified name, the module spelling of a barrel file in `rag_list_package_exports`, an equal qualified name winning over suffix matches, a code symbol winning over a doc chunk of the same name, the no-exact-match message of an identifier query (and its not-indexed-yet variant during a run), a filtered miss during a run named by its filters when the index has the name outside them, the message of a filtered search with no hit, a qualified call bound by name only marked `by_name`, short directory names and file paths in `rag_list_package_exports` with one module per file (`.fkm` analyzer), the export-less file message, an unreadable directory reported as such, an excluded directory and file reported as not indexed, the zero-usage note not claiming imports, an unused object constant naming its called members, the text search beside the index (whole word, hidden directories skipped, none when the index knows the name, the 20-line cut), `indexing` (not `ok`, not the fallback) while a run goes over an existing index, `kinds` validation and the no-such-kinds message, `limit` respected exactly with `truncated` in usages and the hierarchy, a binary file with an unknown extension not dumped, also for a line range, a saved run warning shown as `index.warning` and in the `rag_server_info` root entry |
 | [`vue_auto_import_test.go`](vue_auto_import_test.go) | with the real JavaScript analyzer, a Vue component used by tag with no import (Nuxt auto-import) and by an importer: `rag_find_usages` and incoming `rag_call_hierarchy` (by the component's name and by its `default` symbol) list both parents, the tag with no import marked `by_name`; a recursive component uses itself once |
 | [`vue_limit_test.go`](vue_limit_test.go) | when the importers of a Vue component exactly fill `limit`, a parent using it by tag with no import is not dropped silently: `rag_find_usages` and incoming `rag_call_hierarchy` mark the answer truncated |
@@ -133,6 +134,9 @@ Every answer tied to a workspace carries `index`:
 | `not_indexed` | no run has ever recorded a phase |
 | otherwise | the last recorded phase from the engine status, e.g. `done`, `failed` or `interrupted` |
 
+`done` and `total` count the files of a run that is not finished; a `done`
+state carries neither.
+
 When the state is `failed` or `interrupted` and the tool set no message, the
 message becomes `last index run <state> (<error>); run rag_index_workspace
 to retry`. After a restart the error comes from the saved
@@ -157,7 +161,7 @@ antivirus scan or a sync client during the run, retried by the engine).
 `rag_search` (for an identifier query), `rag_find_usages` and
 `rag_call_hierarchy` start a text search of the source files beside the index
 lookup (`grep.go`, `startGrep`). It looks for the last segment of the name
-(`pkg.Foo` -> `Foo`) as a whole word, case-sensitive and without regard to diacritics on
+(`pkg.Foo` -> `Foo`; the whole name when that segment does not start with a letter or `_`: `model-v3.1`) as a whole word, case-sensitive and without regard to diacritics on
 either side (`Salveaza` finds `Salvează` and the reverse; Latin letters only, `unaccent`),
 in the files an analyzer handles (not one with a NUL byte in its first 8 KiB, binary to the index too), by the
 index skip rules (`sourceFiles`, shared with the not-indexed fallback: no hidden,
@@ -175,7 +179,8 @@ of that name, or a symbol with zero usages) `data` gains
 (true when it stopped early), and the message says how many lines were found
 and that they do not come from the index. When it stopped early with
 no line yet (a cancelled request, a tree over the file cap), `grep` is empty, `grep_truncated` is
-true and the message says the search was cut short, not that the name is absent. This covers what the index has no
+true and the message says the search was cut short, not that the name is absent. When it read all of them and found nothing, the message
+says the name is not in the parsed file types either and lists the languages, so the agent greps the other files. This covers what the index has no
 symbol for: struct fields, locals, object members used by name, files not
 indexed yet.
 
@@ -279,20 +284,23 @@ looks like an identifier, semantic search otherwise.
 How it works:
 
 1. **Exact.** When the query has no whitespace, only letters, digits and
-   `_ . : / \ $ -`, and at least one letter, it scrolls up to 20 symbols whose
+   `_ . : / \ $ -`, and at least one letter, it scrolls up to 20 symbols (one
+   more than `limit` when that is larger) whose
    normalized qualified name equals the query or ends with `.query`, plus,
    for a plain name, up to 20 named the query (a JS default export is named
    after its declaration but qualified `<module>.default`). They get score 1
    and `match: "exact"`. Twins (same qualified name and file, as in
    `rag_find_usages`) are one hit, here and in the semantic step. With no
-   exact hit the message says `no symbol named "<query>"` (struct fields,
+   exact hit the message says `no symbol named "<query>"` (struct fields
    and locals are not symbols), so semantic neighbours
    are not taken for that name; with `language`, `path_prefix` or `kinds` set
    it says instead that no symbol of that name matches them (the name may
    exist outside the filters). While a run is indexing or queued it says
    instead that the name may be in a file not indexed yet (grep finds it now), unless the index
    already has the name outside the filters given: then the filters stay the reason. A search with `language`, `path_prefix` or
-   `kinds` that finds nothing says the filters left nothing.
+   `kinds` that finds nothing says the filters left nothing; under a
+   `path_prefix` with no indexed file it says that, and to use grep there. More
+   symbols of the name than `limit` are announced in the message.
    A qualified query with no exact match is then looked up by its last
    segment alone (`Base.Data` -> `Data`): the caller guessed the owner. The
    symbols of that name come first with `match: "name"`, score 1, and the
@@ -300,11 +308,14 @@ How it works:
    under another owner`; no text search is added then.
 2. **Semantic.** The query is embedded and the `2 × limit` nearest symbols
    are fetched; those scoring at least 0.55 and not already found are added
-   with `match: "semantic"`.
+   with `match: "semantic"`. For a name that is no symbol but that the text
+   search finds (see "The `grep` lines"), at most 3 are listed (`nearLimit`):
+   the lines are the answer.
 3. **Rank.** With `file_path`, a hit in the same directory is scored ×1.15,
    one in the same top-level directory ×1.05, and a test file ×0.9 when the
-   current file is not a test. Hits are sorted by score, then qualified name,
-   and cut to `limit`.
+   current file is not a test. Hits of the name asked for (`exact`, `name`)
+   come first, then the others; each group is sorted by score, then qualified
+   name, and the list is cut to `limit`.
 4. **Trim.** With more than 4 results, `content` is dropped unless
    `full=true`; otherwise it is capped at 200 lines of 2,000 bytes each and
    40,000 bytes for the whole answer (`contentBudget`): clients refuse a larger
@@ -318,12 +329,14 @@ still empty (a first run, a recreate or a model change refilling it), the tool
 parses up to 200 files under the root (or
 `path_prefix`; the file cap bounds it, not a clock), applying the index skip rules, and scores
 symbols by name: exact name 1.0, qualified suffix 0.9, substring 0.7,
-otherwise 0.6 × the share of query words found in the name. These hits have
+otherwise 0.6 × the share of query words of 3 letters or more found in the name. These hits have
 `match: "fallback"` and the status is `not_indexed` or `indexing`.
 
-Output `data`: `{query, results: [SearchHit], count}`; each `SearchHit` has
-`id, qualified_name, name, kind, language, file_path, start_line, end_line,
-signature, score, match, content`.
+Output `data`: `{results: [SearchHit]}`; each `SearchHit` has
+`qualified_name, name?, kind, file_path, start_line, end_line, signature?,
+score, match, content?`. What the agent already has is not repeated: `name` is
+there only when `qualified_name` does not end with it, `signature` only when
+`content` does not hold it.
 
 ```json
 {"name": "rag_search", "arguments": {
@@ -391,7 +404,7 @@ and mark the answer `truncated`. The
 source line of each reference is read from disk and cut at 200 bytes.
 
 Output `data`: `{symbol, files: [{file_path, usages: [{caller, kind, line,
-text, caller_id, caller_start_line, by_name?, via?}]}], total, ambiguous_by_name,
+text, caller_start_line, by_name?, via?}]}], total, ambiguous_by_name,
 by_name, truncated}`. A usage with `by_name: true` was matched by name only: the index
 did not resolve it by qualified name (its `resolution` is not `exact`) and it
 does not name the symbol's qualified name itself. Either the call has no
@@ -499,15 +512,14 @@ index but not the embedder.
   elsewhere is listed again but not re-walked, so cycles end.
 - Resolution errors are the same `ok` / `ambiguous` answers as above.
 
-Output `data`: `{symbol, direction, depth, incoming?, outgoing?, text}`. Each
+Output `data`: `{symbol, direction, depth, incoming?, outgoing?}`. Each
 tree node has `id, qualified_name, kind, file_path, start_line, by_name?,
 via?, children`; `via` marks an incoming node that calls an interface's
 method its parent implements, as in `rag_find_usages`; `by_name` marks a node linked to its parent only by name, as in
 `rag_find_usages` (outgoing: a call the index resolved by name only; a
-call naming a qualified name shared by several symbols is exact). `text` is the same tree as lines: a
-`<direction>:` header, then one `qualified_name (file_path:start_line)` line
-per node indented two spaces per level, with ` [by name only]` and
-` [via <interface>]` on those nodes, and `… capped at 100 nodes` when the cap was hit.
+call naming a qualified name shared by several symbols is exact). The message
+says when a direction was capped at 100 nodes or a node lists only its first 50
+callers.
 
 ```json
 {"name": "rag_call_hierarchy", "arguments": {
@@ -603,15 +615,15 @@ Modes:
 
 | Arguments | Returns |
 |---|---|
-| `start_line` and/or `end_line` | the numbered line range (end clamped to the file; start past the end, end before start, or a negative number is an error) |
-| `symbol` | every symbol in the file whose name equals it or whose qualified name matches it, with content and relations (`data.symbols`); function overload signatures and get/set pairs are all returned (class method overload signatures are not symbols, see the JavaScript parser README) |
+| `start_line` and/or `end_line`, no `symbol` | the numbered line range (end clamped to the file; start past the end, end before start, or a negative number is an error) |
+| `symbol` (the line arguments are then ignored) | every symbol in the file whose name equals it or whose qualified name matches it (`data.symbols`: `qualified_name, kind, start_line, end_line, signature, doc, content, relations, metadata`; a relation is `<kind> <target>`, e.g. `call store.Open`, each one once); function overload signatures and get/set pairs are all returned (class method overload signatures are not symbols, see the JavaScript parser README) |
 | neither | the outline (`name, qualified_name, kind, start_line, end_line, signature, exported`) plus the first 120 numbered lines |
 
 Refused with a tool error: paths outside the root, non-regular files, files
 over 8 MiB without a line range (with one, the file is streamed and only the
 range is kept), and files the index treats as secrets (keys, tokens,
 credentials). A file the index would skip (minified, binary, over the index
-size cap) is not parsed: without `symbol` it returns the first 120 lines and
+size cap) or of a type RagCode does not parse is not parsed: without `symbol` it returns the first 120 lines and
 the message `no outline: the file is not parsed (<reason>)`; with `symbol` it
 is a tool error that asks for `start_line` and `end_line`. A binary file (a NUL
 byte in the first 8 KiB), whatever its extension, returns no lines: the

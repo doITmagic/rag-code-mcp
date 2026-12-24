@@ -470,8 +470,8 @@ index the workspace). The tools that only read the index do not call it.
 `WriteIDERules(root)` is called by the `rag_index_workspace` tool when
 `auto_create_ide_rules` is on, not by the engine itself. It writes:
 
-- `<root>/.ragcode/RAGCODE.md`: a short guide listing the `rag_*` tools and
-  asking agents to always pass `workspace_root`.
+- `<root>/.ragcode/RAGCODE.md`: a short guide saying what each `rag_*` tool is
+  for, when grep is the better tool, and to always pass `workspace_root`.
 - `<root>/.ragcode/.gitignore` containing `*`, which keeps `.ragcode` out of
   git without touching the repository's own ignores.
 - The one-line `IDEPointer`
@@ -481,7 +481,7 @@ index the workspace). The tools that only read the index do not call it.
     matter, only when `.cursor/rules` exists;
   - each of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
     `.github/copilot-instructions.md`, `.windsurfrules`, `.clinerules` that
-    **already exists**.
+    **already exists** as a file (a `.clinerules/` directory is left alone).
 
 The pointer is only added to files **git does not track**
 (`git ls-files --error-unmatch`): a pointer in a tracked file would leave the

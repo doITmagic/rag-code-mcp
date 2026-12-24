@@ -159,13 +159,41 @@ Inputs, answers and limits are in [tools](tools/README.md).
 
 ### When it helps
 
-It pays off most in large projects, for questions about relations (callers,
-implementations) and for questions where you do not know the name of what you are
-looking for.
+It pays off most in large projects, for questions about relations: who calls a
+method whose name many other types also use, which types implement an interface.
+You can also ask for code whose name you do not know.
 
 It does not help with a search for a fixed piece of text, where `grep` is just
 as good, or with simple questions in a small project. The tool descriptions
 also take a little of the assistant's context in every conversation.
+
+### How much it saves
+
+Less than it used to. The README of version 1 promised 98% fewer tokens and
+answers 5 to 10 times faster. That compared one RagCode answer with an assistant
+that opens five to ten whole files to find a function, which is how assistants
+worked then. Today's models search with `grep`, open only the lines they need and
+do several such steps at once, so most of that saving is gone.
+
+We measured it in December 2026, with v2.0.1 and Claude Haiku 5.5, Sonnet 5.6
+and Opus 5.6 in Claude Code. The same questions about 13 projects in Go, PHP,
+Python and TypeScript were asked with and without RagCode, 996 runs in all, and
+the answers compared with a list checked by hand:
+
+| | Right without | Right with | Time | Cost at API prices |
+|---|---|---|---|---|
+| 65 short questions | 98% | 98% | 7% more | 7% less |
+| 36 hard questions, medium and large projects | 95% | 97% | 2% less | 3% less |
+
+Most of these differences are small enough to be chance. The clearest ones, all
+on the hard questions: Sonnet cost 15% less, finding the callers of a method with
+a common name cost 16% less, and working out what a change of an interface
+touches cost 18% more. Among the short questions, those that describe code
+without naming it were answered just as well without RagCode, and 3 seconds
+sooner. On small projects RagCode saved nothing.
+
+So do not install it for the token bill. It is worth having on a large code base,
+for questions about who calls what. We did not measure models that run locally.
 
 ## Supported languages
 

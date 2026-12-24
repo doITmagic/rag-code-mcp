@@ -1154,6 +1154,118 @@ func TestBrokenDeclarationExtent(t *testing.T) {
 	assert.Contains(t, syms, "_test.Z", "the package name of a broken file is read")
 }
 
+// A line being typed costs only itself: the function around it keeps its calls and
+// its end, and what it declares inside stays inside.
+func TestBreakStaysInItsStatement(t *testing.T) {
+	const tpl = "package p\n\n// Run doc.\nfunc Run(v any%s error {\n\ts := before(v)\n%s\n\tif !ok(s) {\n\t\treturn nil\n\t}\n" +
+		"\tvar builder int\n\tconst n = 1\nagain:\n\tswitch s {\n\tcase 1:\n\t\tgoto again\n\t}\n\treturn send(builder)\n}\n\nfunc Z() {}\n"
+	for name, c := range map[string][2]string{
+		"selector":       {")", "\tx."},
+		"deep selector":  {")", "\t\t\tx."},
+		"outer selector": {")", "x."},
+		"assignment":     {")", "\ty :="},
+		"open call":      {")", "\tfmt.(x,"},
+		"open block":     {")", "\tif x {"},
+		"extra brace":    {")", "\t}"},
+		"conflict":       {")", "<<<<<<< HEAD\n\tx = 1\n=======\n\tx = 2\n>>>>>>> other"},
+		"signature":      {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			whole := analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, ")", strings.Repeat("\n", strings.Count(c[1], "\n"))))
+			got := analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, c[0], c[1]))
+			assert.Len(t, got, 2, "a local is no symbol")
+			want, run := whole["Run"], got["Run"]
+			assert.Equal(t, want.EndLine, run.EndLine)
+			assert.True(t, strings.HasSuffix(run.Content, "return send(builder)\n}"), run.Content)
+			assert.Equal(t, want.Doc, run.Doc)
+			require.Len(t, want.Relations, 3)
+			for _, r := range want.Relations {
+				assert.Contains(t, run.Relations, r)
+			}
+		})
+	}
+}
+
+// The same for the entries of a group, the methods of an interface and the fields
+// of a struct: each of the others stays as it is in the whole file.
+func TestBreakStaysInItsEntry(t *testing.T) {
+	const tpl = `package p
+
+const (
+	A = iota // zero
+%[1]s
+	B
+	C = "c"
+)
+
+type (
+	// S doc.
+	S struct {
+		y int
+%[2]s
+		z Z
+	}
+	I interface {
+		Base
+		F(x int) error
+%[2]s
+		G(
+			s *S,
+		)
+	}
+	D int
+)
+
+type J interface {
+	K()
+%[1]s
+	L() S
+}
+
+func (s *S) M() { s.z.Do() }
+`
+	for name, broken := range map[string]string{
+		"selector": "x.",
+		"conflict": "<<<<<<< HEAD\n=======\n>>>>>>> other",
+		"keyword":  "func",
+		"quote":    `X = abc"`,
+		"byte":     "\xff",
+		"bracket":  "X = f(",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, "\t"+broken, "\t\t"+broken))
+			blank := strings.Repeat("\n", strings.Count(broken, "\n"))
+			whole := analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, blank, blank))
+			require.Len(t, whole, 12)
+			for n, w := range whole {
+				g := got[n]
+				assert.Equal(t, []any{w.ID, w.Kind, w.Doc, w.Signature}, []any{g.ID, g.Kind, g.Doc, g.Signature}, n)
+				if n == "S" || n == "I" || n == "J" {
+					assert.Equal(t, w.EndLine, g.EndLine, n)
+					assert.Equal(t, w.Metadata, g.Metadata, n)
+				} else if n != "A" && n != "K" && n != "I.F" && n != "J.K" { // the one above may take the break along
+					assert.Equal(t, w.Content, g.Content, n)
+				}
+			}
+			assert.Equal(t, "Z.Do", got["S.M"].Relations[0].TargetQualifiedName, "the field after the break")
+		})
+	}
+	got := analyze(t, "/x", "/x/p.go", "package p\n\nvar \n\tA = 1\n\tB = f(2)\n)\n")
+	assert.Equal(t, "B = f(2)", got["B"].Content, "a group that lost its bracket")
+}
+
+// A backquote too few turns code into raw strings and raw strings into code up to
+// the end of the file: only the struct with the tag being typed loses by it.
+func TestLostBackquoteKeepsTheOtherDeclarations(t *testing.T) {
+	const tpl = "package p\n\nfunc A() {}\n\ntype T struct {\n\ta int `json:\"a\"%s\n\tb int `json:\"b\"`\n}\n\n" +
+		"// F doc.\nfunc F() { g(`x\ny`) }\n\ntype U struct {\n\tc int `json:\"c\"`\n}\n"
+	whole, got := analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, "`")), analyze(t, "/x", "/x/p.go", fmt.Sprintf(tpl, ""))
+	assert.Contains(t, got, "T")
+	for _, n := range []string{"A", "F", "U"} {
+		assert.Equal(t, whole[n], got[n])
+	}
+}
+
 // Lines and text are those of the file, whatever its bytes and directives.
 func TestPositionsIgnoreEncodingAndDirectives(t *testing.T) {
 	const src = "package p\n\n\n/* A doc\n * two\n */\nfunc A() string {\n\treturn `x\ny`\n}\n\n// B doc.\nvar B = f(`\n`)\n"

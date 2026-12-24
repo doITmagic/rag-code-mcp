@@ -12,8 +12,10 @@ import (
 	goparser "go/parser"
 	"go/scanner"
 	"go/token"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -195,19 +197,54 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	return parser.Finalize(f, syms), nil
 }
 
-// chunkPkg makes a piece of a file a file of its own.
-const chunkPkg = "package p;"
+// What is put before a piece of a file to make it a file of its own.
+const (
+	chunkPkg   = "package p;"
+	chunkFunc  = chunkPkg + "func _(){"
+	chunkType  = chunkPkg + "type _ struct{"
+	chunkIface = chunkPkg + "type _ interface{"
+)
 
-// srcBase is the token.Pos of the first byte of the file. A chunk at offset o is
-// parsed at srcBase+o less the length of chunkPkg, and 2 is the lowest base a
-// token.FileSet gives after another file.
-const srcBase = len(chunkPkg) + 2
+// srcBase is the token.Pos of the first byte of the file. A piece at offset o is
+// parsed at srcBase+o less the length of what is put before it, and 2 is the
+// lowest base a token.FileSet gives after another file.
+const srcBase = len(chunkIface) + 2
 
 // parseAt parses src so that the positions of its nodes are srcBase + at.
 func parseAt(src []byte, at int, mode goparser.Mode) (*ast.File, error) {
 	fset := token.NewFileSet()
 	fset.AddFile("", 1, srcBase+at-2) // the next file starts one past the end of this one
 	return goparser.ParseFile(fset, "", src, mode|goparser.SkipObjectResolution)
+}
+
+// conflict is a line git leaves in a file with a merge conflict.
+var conflict = regexp.MustCompile(`(?m)^(<{7}|\|{7}|={7}|>{7})([ \r].*)?$`)
+
+// rawDecl is a declaration at the start of a line of a raw string.
+var rawDecl = regexp.MustCompile("\n(import|const|type|var|func)[ (]")
+
+// closeRaw takes out a backquote when the file has an odd one, as while a struct
+// tag is being typed: from there on it reads as code what stands in raw strings and
+// the other way round, and the declarations are gone.
+// shortcut: it takes the start of the first raw string with a declaration in it, so
+// one with Go code above the odd backquote is mistaken for it.
+func closeRaw(src []byte) {
+	var s scanner.Scanner
+	odd, at := false, -1
+	pos := token.NewFileSet().AddFile("", -1, len(src))
+	s.Init(pos, src, func(_ token.Position, msg string) { odd = odd || strings.HasPrefix(msg, "raw string") }, 0)
+	for {
+		p, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if at < 0 && tok == token.STRING && lit[0] == '`' && rawDecl.MatchString(lit) {
+			at = pos.Offset(p)
+		}
+	}
+	if odd && at >= 0 {
+		src[at] = ' '
+	}
 }
 
 // parse returns the package name and the top-level declarations of the file and
@@ -218,7 +255,8 @@ func parseAt(src []byte, at int, mode goparser.Mode) (*ast.File, error) {
 // bracket takes the declarations after it along. A file with errors is
 // therefore cut before each declaration keyword at the start of a line, where
 // gofmt puts all top-level ones and nothing else, and each piece is parsed alone:
-// what is complete comes out as in a file without errors.
+// what is complete comes out as in a file without errors. mend does the same
+// inside the piece with the error.
 // shortcut: in a broken file that is not formatted, declarations that do not
 // start a line depend on what go/parser recovers; fine while it is mid-edit.
 func (fc *file) parse() (pkg string, decls []ast.Decl, broken bool, err error) {
@@ -239,27 +277,33 @@ func (fc *file) parse() (pkg string, decls []ast.Decl, broken bool, err error) {
 	if err := parser.CheckNesting("go", src); err != nil {
 		return "", nil, true, err
 	}
+	src = bytes.Clone(src) // both sides of a conflict are read
+	for _, m := range conflict.FindAllIndex(src, -1) {
+		copy(src[m[0]:m[1]], bytes.Repeat([]byte{' '}, m[1]-m[0]))
+	}
+	closeRaw(src)
 	var s scanner.Scanner // tells a keyword from the same word in a raw string or a comment
 	s.Init(token.NewFileSet().AddFile("", srcBase, len(src)), src, nil, scanner.ScanComments)
 	start, end, hasPkg := 0, 0, false // start of the open piece, end of its last token
+	var leads []lead                  // of the open piece
 	cut := func() {
 		if start == end {
 			return
 		}
-		piece, at := src[start:end], start
-		if !bytes.HasPrefix(piece, []byte("package")) {
-			piece, at = append([]byte(chunkPkg), piece...), start-len(chunkPkg)
+		if bytes.HasPrefix(src[start:end], []byte("package")) {
+			f, _ := parseAt(src[start:end], start, goparser.AllErrors)
+			decls = append(decls, f.Decls...)
+			return
 		}
-		f, _ := parseAt(piece, at, goparser.AllErrors)
-		// A function whose closing brace is missing lasts to the end of its piece.
-		if n := len(f.Decls); n > 0 {
-			if d, ok := f.Decls[n-1].(*ast.FuncDecl); ok && d.Body != nil && !d.Body.Rbrace.IsValid() {
-				d.Body.Rbrace = fc.pos.Pos(end - 1)
-			}
+		ds, err := parsePiece(src, chunkPkg, start, end)
+		if err != nil && len(ds) > 0 { // what follows the first one is the rest of it, read as something else
+			ds = ds[:1]
+			fc.mend(src, ds[0], leads, end)
 		}
-		decls = append(decls, f.Decls...)
+		decls = append(decls, ds...)
 	}
 	open := true // no comment since the last token
+	prev, prevAt := token.ILLEGAL, 0
 	for {
 		pos, tok, lit := s.Scan()
 		at := fc.off(pos)
@@ -273,11 +317,12 @@ func (fc *file) parse() (pkg string, decls []ast.Decl, broken bool, err error) {
 			return pkg, decls, broken, nil
 		case token.COMMENT:
 			fc.comments = append(fc.comments, &ast.Comment{Slash: pos, Text: lit})
+			continue
 		case token.PACKAGE, token.IMPORT, token.CONST, token.TYPE, token.VAR, token.FUNC:
 			lineStart := tok == token.PACKAGE || at == 0 || src[at-1] == '\n' || at == 3 && src[0] == 0xEF // after a byte order mark
 			if lineStart {
 				cut()
-				start = at
+				start, leads = at, leads[:0]
 			}
 			hasPkg = hasPkg || tok == token.PACKAGE
 			broken = broken || (hasPkg || lineStart) && tok != token.PACKAGE && tok != token.IMPORT
@@ -286,8 +331,177 @@ func (fc *file) parse() (pkg string, decls []ast.Decl, broken bool, err error) {
 				pkg = lit
 			}
 		}
+		if prev == token.PERIOD && tok.IsKeyword() { // "x." typed above an if: go/parser takes the if for the name
+			src[prevAt] = ' '
+		}
+		if tok != token.SEMICOLON || lit == ";" {
+			if col := at - 1 - bytes.LastIndexByte(src[:at], '\n'); at == start || len(bytes.TrimLeft(src[at-col:at], " \t")) == 0 {
+				leads = append(leads, lead{at, col, tok, prevAt, end})
+			}
+			prev, prevAt = tok, at
+		}
 	}
 }
+
+// lead is the first token of a line. gofmt indents what brackets hold one deeper
+// than the line that opens them, so in a broken declaration the column of a line
+// tells what it belongs to where the brackets do not.
+type lead struct {
+	at, col int
+	tok     token.Token
+	prev    int // offset of the token before it
+	end     int // where that token ends
+}
+
+// parsePiece parses src[from:to] behind before.
+func parsePiece(src []byte, before string, from, to int) ([]ast.Decl, error) {
+	f, err := parseAt(append([]byte(before), src[from:to]...), from-len(before), goparser.AllErrors)
+	return f.Decls, err
+}
+
+// mend reads again what the brackets of a declaration with a syntax error hold,
+// each statement, spec, field or method alone, so that the error costs only the
+// one it is in, and gives the declaration the end its text shows. ls are the
+// lines of the declaration and end is where it ends at the latest.
+func (fc *file) mend(src []byte, d ast.Decl, ls []lead, end int) {
+	switch d := d.(type) {
+	case *ast.FuncDecl:
+		if d.Body == nil { // an error in the signature
+			i := slices.IndexFunc(ls, func(l lead) bool { return l.at > ls[0].at && src[l.prev] == '{' })
+			if i < 0 {
+				return
+			}
+			d.Body = &ast.BlockStmt{Lbrace: fc.pos.Pos(ls[i].prev)}
+		}
+		if in, to, ok := fc.held(src, ls, d.Body.Lbrace, &d.Body.Rbrace, end); ok {
+			d.Body.List = nil
+			parts(in, ls[0].col, to, func(ls []lead, to int) {
+				if ds, _ := parsePiece(src, chunkFunc, ls[0].at, to); len(ds) > 0 {
+					d.Body.List = append(d.Body.List, ds[0].(*ast.FuncDecl).Body.List...)
+				}
+			})
+		}
+	case *ast.GenDecl:
+		if !d.Lparen.IsValid() && len(ls) > 1 && ls[1].prev == ls[0].at { // a group that lost its "("
+			d.Lparen = d.TokPos
+		}
+		in, to, ok := fc.held(src, ls, d.Lparen, &d.Rparen, end)
+		if !ok {
+			if len(d.Specs) > 0 {
+				fc.mendType(src, d.Specs[0], ls, end)
+			}
+			return
+		}
+		d.Specs = nil
+		parts(in, ls[0].col, to, func(ls []lead, to int) {
+			ds, err := parsePiece(src, chunkPkg+d.Tok.String()+" ", ls[0].at, to)
+			if len(ds) == 0 {
+				return
+			}
+			if g, ok := ds[0].(*ast.GenDecl); ok && len(g.Specs) > 0 {
+				if err != nil {
+					fc.mendType(src, g.Specs[0], ls, to)
+				}
+				d.Specs = append(d.Specs, g.Specs[0])
+			}
+		})
+	}
+}
+
+// mendType is mend for the fields of a struct and the methods of an interface.
+func (fc *file) mendType(src []byte, s ast.Spec, ls []lead, end int) {
+	t, ok := s.(*ast.TypeSpec)
+	if !ok {
+		return
+	}
+	var l *ast.FieldList
+	before := chunkType
+	switch t := t.Type.(type) {
+	case *ast.StructType:
+		l = t.Fields
+	case *ast.InterfaceType:
+		l, before = t.Methods, chunkIface
+	default:
+		return
+	}
+	in, to, ok := fc.held(src, ls, l.Opening, &l.Closing, end)
+	if !ok {
+		return
+	}
+	l.List = nil
+	parts(in, ls[0].col, to, func(ls []lead, to int) {
+		ds, _ := parsePiece(src, before, ls[0].at, to)
+		if len(ds) == 0 {
+			return
+		}
+		switch t := ds[0].(*ast.GenDecl).Specs[0].(*ast.TypeSpec).Type.(type) {
+		case *ast.StructType:
+			l.List = append(l.List, t.Fields.List...)
+		case *ast.InterfaceType:
+			l.List = append(l.List, t.Methods.List...)
+		}
+	})
+}
+
+// held returns the lines between the bracket at open, the last of its line, and
+// the one that closes it, and where the last of them ends. The closing one starts a
+// line that is no deeper than the first of ls; shut is moved there when go/parser
+// took an earlier one for it, or to the end when there is none.
+func (fc *file) held(src []byte, ls []lead, open token.Pos, shut *token.Pos, end int) (in []lead, to int, ok bool) {
+	i := slices.IndexFunc(ls, func(l lead) bool { return open.IsValid() && l.at > fc.off(open) })
+	if i < 1 || ls[i].prev != fc.off(open) {
+		if open.IsValid() && !shut.IsValid() {
+			*shut = fc.pos.Pos(end - 1)
+		}
+		return nil, 0, false
+	}
+	closer, c := token.RPAREN, byte(')')
+	if src[ls[i].prev] == '{' {
+		closer, c = token.RBRACE, '}'
+	}
+	if shut.IsValid() && (fc.off(*shut) >= end || src[fc.off(*shut)] != c) { // where go/parser missed it
+		*shut = token.NoPos
+	}
+	if n := slices.IndexFunc(ls[i:], func(l lead) bool { return l.tok == closer && l.col <= ls[0].col }); n >= 0 {
+		*shut = max(*shut, fc.pos.Pos(ls[i+n].at))
+	} else if !shut.IsValid() {
+		*shut = fc.pos.Pos(end - 1)
+	}
+	in = ls[i:]
+	if n := slices.IndexFunc(in, func(l lead) bool { return l.at >= fc.off(*shut) }); n >= 0 {
+		in, end = in[:n], in[n].end
+	}
+	return in, end, true
+}
+
+// parts calls f with the lines of each statement, spec, field or method of ls and
+// where it ends: one starts at each line that is no deeper than the others and does
+// not go on with the one above, as a closing bracket or a case does. Lines as far
+// out as the opening one, a label or what is being typed, do not count for that.
+func parts(ls []lead, outer, end int, f func(ls []lead, end int)) {
+	col := math.MaxInt
+	for _, l := range ls {
+		if l.col > outer {
+			col = min(col, l.col)
+		}
+	}
+	for i := 0; i < len(ls); {
+		j := i + 1
+		for j < len(ls) && (ls[j].col > col || goesOn[ls[j].tok]) {
+			j++
+		}
+		to := end
+		if j < len(ls) {
+			to = ls[j].end
+		}
+		f(ls[i:j], to)
+		i = j
+	}
+}
+
+// goesOn are the tokens that start a line in the middle of a statement as deep as
+// its first line.
+var goesOn = map[token.Token]bool{token.RPAREN: true, token.RBRACK: true, token.RBRACE: true, token.CASE: true, token.DEFAULT: true}
 
 // off is the offset of p in the source.
 func (fc *file) off(p token.Pos) int { return fc.pos.Offset(p) }

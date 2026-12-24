@@ -47,9 +47,20 @@ broken, and an unclosed bracket takes the declarations after it along. The
 analyzer therefore cuts such a file before each `import`, `const`, `type`, `var`
 and `func` at the start of a line, and parses each piece alone. `gofmt` puts all
 top-level declarations there and nothing else, and `go/scanner` tells such a word
-from one in a raw string or a comment. What is complete keeps its symbol as if the
-file had no error. A function without its closing brace lasts to the end of its
-piece.
+from one in a raw string or a comment. In a piece with an error, only the first
+declaration counts: the rest is its body, read as something else.
+
+The analyzer then reads that declaration again by its lines. Each statement of a
+function, each entry of a `const`, `var`, `type` or `import` group, each struct field
+and each interface method starts a line that is indented one deeper than the
+declaration, and is parsed alone. So a half-typed line costs the calls of the
+statement it is in, or the entry it is in, and the others keep their symbols and
+relations. The declaration ends at the closing bracket that is indented as its first
+line, or at the end of its piece when there is none.
+
+Three breaks are repaired in the copy that is parsed: the lines git writes around a
+merge conflict are left out and both sides are read, `x.` above a line that starts
+with a keyword loses its dot, and a backquote that has no partner is dropped.
 
 An error is returned in two cases. The file then counts as failed instead of being
 indexed as empty:
@@ -291,9 +302,16 @@ type and the static file methods give a route without a relation.
 
 General:
 
-- In a file with syntax errors, declarations that do not start a line, as in code
-  not formatted with `gofmt`, may be lost. An unclosed raw string or `/*` hides the
-  rest of the file.
+- A broken declaration is put together by its indentation. In code that is not
+  formatted with `gofmt`, declarations that do not start a line, and the entries and
+  statements after the error, may be lost. A declaration keyword typed at the start of
+  a line inside a function ends the function there.
+- An unclosed `/*` hides the rest of the file. An unclosed raw string does so when a
+  raw string with Go declarations in it stands above it.
+- An error in the first line of an interface, a struct or a group, such as a missing
+  `{`, can cost what it holds.
+- An error inside a nested block can cost the calls after it in the same outer
+  statement.
 - Syntax newer than the Go version RagCode was built with is a syntax error. It
   costs only the declaration that uses it.
 - Methods whose receiver type cannot be read give no symbol.

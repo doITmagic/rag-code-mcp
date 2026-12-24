@@ -303,18 +303,14 @@ func (fc *file) scope(call *ast.CallExpr, fn *ast.SelectorExpr, groups map[strin
 	if pds := lit.Type.Params.List; len(pds) > 0 && len(pds[0].Names) > 0 {
 		param = pds[0].Names[0].Name
 	}
-	for _, fw := range fc.routers {
-		if fw.inline == nil || param == "" {
-			continue
-		}
-		if p, ok := fc.router(fn.X, groups); ok && fw.inline[fn.Sel.Name] {
-			return lit.Body, param, p, true
-		}
-		if p, ok := fc.groupPrefix(call, groups); ok {
-			return lit.Body, param, p, true
-		}
+	if param == "" || !slices.ContainsFunc(fc.routers, func(fw *framework) bool { return fw.inline != nil }) {
+		return nil, "", grp{}, false
 	}
-	return nil, "", grp{}, false
+	p, ok := fc.router(fn.X, groups)
+	if ok && !fc.inline(fn.Sel.Name) {
+		p, ok = fc.groupPrefix(call, fn.Sel.Name, p)
+	}
+	return lit.Body, param, p, ok
 }
 
 // route builds the symbol of "recv.Method(path, handler, ...)" when recv is
@@ -387,19 +383,19 @@ func (fc *file) handlerRelation(h ast.Expr) (parser.Relation, bool) {
 	return r, ok
 }
 
-// groupPrefix returns the router of "recv.Group(path, ...)" on a router:
+// inline reports a method that returns a router with the prefix of its receiver.
+func (fc *file) inline(method string) bool {
+	return slices.ContainsFunc(fc.routers, func(fw *framework) bool { return fw.inline[method] })
+}
+
+// groupPrefix returns the router of "recv.Group(path, ...)" on the router recv:
 // the full prefix, and the framework whose group method it is.
-func (fc *file) groupPrefix(e ast.Expr, groups map[string]grp) (grp, bool) {
-	call, fn := methodCall(e)
-	if fn == nil || len(call.Args) == 0 || !slices.ContainsFunc(fc.routers, func(fw *framework) bool { return fw.group == fn.Sel.Name }) {
-		return grp{}, false // before the receiver: router resolves it too, and a chain would double the work at each call
-	}
-	recv, ok := fc.router(fn.X, groups)
-	if !ok {
+func (fc *file) groupPrefix(call *ast.CallExpr, method string, recv grp) (grp, bool) {
+	if len(call.Args) == 0 {
 		return grp{}, false
 	}
 	for _, fw := range fc.frameworksOf(recv) {
-		if fw.group != fn.Sel.Name {
+		if fw.group != method {
 			continue
 		}
 		if path, ok := fc.pathLiteral(call.Args[0], fw, recv.fw != nil); ok {
@@ -410,8 +406,8 @@ func (fc *file) groupPrefix(e ast.Expr, groups map[string]grp) (grp, bool) {
 }
 
 // maxChain is how many calls of r.Group("/a").Group("/b")... are followed: each
-// call of a chain resolves the ones before it, which for thousands in one
-// expression takes minutes.
+// call of a chain resolves the ones before it, so the time grows with the square
+// of their number.
 const maxChain = 64
 
 // router returns the path prefix of a router expression and whether the
@@ -428,20 +424,28 @@ func (fc *file) router(e ast.Expr, groups map[string]grp) (grp, bool) {
 		return grp{}, false
 	}
 	defer func() { fc.depth-- }()
-	if g, ok := fc.groupPrefix(e, groups); ok {
-		return g, true
-	}
 	switch e := e.(type) {
-	case *ast.CallExpr: // r.With(mw).Get(...)
+	case *ast.CallExpr:
 		if fw := fc.newRouter(e); fw != nil {
 			return grp{fw: fw}, true
 		}
-		if _, fn := methodCall(e); fn != nil {
-			for _, fw := range fc.routers {
-				if fw.inline[fn.Sel.Name] {
-					return fc.router(fn.X, groups)
-				}
-			}
+		_, fn := methodCall(e)
+		if fn == nil {
+			break
+		}
+		inline := fc.inline(fn.Sel.Name)
+		if !inline && !slices.ContainsFunc(fc.routers, func(fw *framework) bool { return fw.group == fn.Sel.Name }) {
+			break
+		}
+		recv, ok := fc.router(fn.X, groups) // once: a second time here doubles the work at each call of a chain
+		if !ok {
+			break
+		}
+		if g, ok := fc.groupPrefix(e, fn.Sel.Name, recv); ok {
+			return g, true
+		}
+		if inline { // r.With(mw).Get(...)
+			return recv, true
 		}
 	case *ast.SelectorExpr:
 		if g, ok := groups[fc.text(e)]; ok {

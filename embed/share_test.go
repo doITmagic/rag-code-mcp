@@ -225,6 +225,44 @@ func TestBorrowKeepsTheModelCheckAndClose(t *testing.T) {
 	assert.Len(t, logLines(t, log, "start"), 1)
 }
 
+// standIn serves h and leaves a record for it as another process does. It
+// returns the path of the record.
+func standIn(t *testing.T, dir string, s serves, h http.HandlerFunc) string {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	// Two live pids: the parent of this test.
+	return writeRecord(t, dir, os.Getppid(), os.Getppid(), port, "k", s)
+}
+
+// An index batch that starts while the server answers /props keeps its mark.
+func TestBorrowKeepsTheBusyMark(t *testing.T) {
+	l, _, _ := newTestLlama(t)
+	var rec string
+	rec = standIn(t, l.runDir, l.serves(), func(w http.ResponseWriter, _ *http.Request) {
+		(&server{rec: rec}).mark(busyFor)
+		io.WriteString(w, `{"model_path":"m.gguf"}`)
+	})
+	assert.Nil(t, l.borrow(context.Background()))
+	fi, err := os.Stat(rec)
+	require.NoError(t, err)
+	assert.Greater(t, time.Until(fi.ModTime()), busyFor/2)
+}
+
+// A search on the loaded server of its own process does not read the model file.
+func TestSearchOnItsOwnServerSkipsTheModelCheck(t *testing.T) {
+	l, rt, _ := newTestLlama(t)
+	search(t, l, "a")
+	before := rt.labels.Load()
+	search(t, l, "b")
+	assert.Equal(t, before, rt.labels.Load())
+}
+
 // Records that must not be used, and servers that must not be believed: the
 // search answers from its own server.
 func TestSearchRefusesAWrongServer(t *testing.T) {
@@ -244,6 +282,8 @@ func TestSearchRefusesAWrongServer(t *testing.T) {
 		{name: "refuses the key", serves: good, asked: true},
 		{name: "redirects", serves: good, props: "redirect", asked: true},
 		{name: "another program", serves: good, props: "<html>", asked: true},
+		// A llama-server without a key takes any key.
+		{name: "another model file", serves: good, props: `{"model_path":"other.gguf"}`, answer: `{"data":[{"index":0,"embedding":[1,0,0,0,0,0]}]}`, asked: true},
 		{name: "no vectors", serves: good, props: props, answer: `{}`, asked: true, sent: true},
 		{name: "not JSON", serves: good, props: props, answer: `<html>`, asked: true, sent: true},
 		{name: "another size", serves: good, props: props, answer: `{"data":[{"index":0,"embedding":[1,2]}]}`, asked: true, sent: true},
@@ -257,7 +297,7 @@ func TestSearchRefusesAWrongServer(t *testing.T) {
 				io.WriteString(w, props)
 			}))
 			defer other.Close()
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := standIn(t, l.runDir, c.serves, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/embeddings" {
 					sent.Store(true)
 					io.WriteString(w, c.answer)
@@ -272,15 +312,7 @@ func TestSearchRefusesAWrongServer(t *testing.T) {
 				default:
 					io.WriteString(w, c.props)
 				}
-			}))
-			defer srv.Close()
-			u, err := url.Parse(srv.URL)
-			require.NoError(t, err)
-			port, err := strconv.Atoi(u.Port())
-			require.NoError(t, err)
-			require.NoError(t, os.MkdirAll(l.runDir, 0o700))
-			// Two live pids: the parent of this test.
-			rec := writeRecord(t, l.runDir, os.Getppid(), os.Getppid(), port, "k", c.serves)
+			})
 
 			search(t, l, "b")
 			assert.Equal(t, c.asked, asked.Load(), "asked")

@@ -66,17 +66,16 @@ func (b *loan) up() bool {
 // that first search within the seconds of one load each start their own; add a
 // lock file around the start if that turns out to be common.
 func (l *Llama) borrow(ctx context.Context) *loan {
+	if s := l.up.Load(); s != nil && !s.exited() {
+		return nil // this process has its own
+	}
 	// A replaced model file is refused here as it is before a start.
 	if l.rt == nil || l.bg.Err() != nil || l.checkModel() != nil {
 		return nil
 	}
-	if s := l.up.Load(); s != nil && !s.exited() {
-		return nil // this process has its own
-	}
 	recs, _ := filepath.Glob(filepath.Join(l.runDir, "llama-*.json"))
 	for _, p := range recs {
-		fi, err := os.Stat(p)
-		if err != nil || fi.ModTime().After(time.Now()) {
+		if !lendable(p) {
 			continue
 		}
 		b := &loan{path: p}
@@ -89,7 +88,14 @@ func (l *Llama) borrow(ctx context.Context) *loan {
 		if !pidAlive(b.Owner) || !pidAlive(b.Server) {
 			continue
 		}
-		if status, isLlama := b.ask(ctx, l.client); status != http.StatusOK || !isLlama {
+		if status, same := b.ask(ctx, l.client); status != http.StatusOK || !same {
+			continue
+		}
+		// An index batch may have started meanwhile: its mark must stay.
+		// shortcut: one that starts between this look and the touch still loses
+		// it, and each session that searches during it waits borrowWait once; keep
+		// the mark in a file of its own if that is ever seen.
+		if !lendable(p) {
 			continue
 		}
 		now := time.Now()
@@ -97,6 +103,12 @@ func (l *Llama) borrow(ctx context.Context) *loan {
 		return b
 	}
 	return nil
+}
+
+// lendable reports whether the record p is there and not marked busy.
+func lendable(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.ModTime().After(time.Now())
 }
 
 // callBorrowed posts body to the server of another process. Any error but a
@@ -125,9 +137,10 @@ func (l *Llama) callBorrowed(ctx context.Context, body []byte, n int) ([][]float
 func (r record) base() string { return "http://127.0.0.1:" + strconv.Itoa(r.Port) }
 
 // ask sends the key of the record to /props. It returns the status, 0 without an
-// answer, and whether the body is llama-server's: another program that took the
-// port may answer 200 to anything.
-func (r record) ask(ctx context.Context, c *http.Client) (status int, isLlama bool) {
+// answer, and whether the body names the model file of the record: another
+// program that took the port may answer 200 to anything, and so does a
+// llama-server started without a key, whatever its model.
+func (r record) ask(ctx context.Context, c *http.Client) (status int, same bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.base()+"/props", nil)
 	if err != nil {
 		return 0, false
@@ -142,7 +155,7 @@ func (r record) ask(ctx context.Context, c *http.Client) (status int, isLlama bo
 		ModelPath string `json:"model_path"`
 	}
 	err = json.NewDecoder(res.Body).Decode(&props)
-	return res.StatusCode, err == nil && props.ModelPath != ""
+	return res.StatusCode, err == nil && props.ModelPath != "" && props.ModelPath == r.ModelPath
 }
 
 // mark sets the modification time of the server's record to d from now (see

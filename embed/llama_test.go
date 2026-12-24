@@ -732,7 +732,7 @@ func startFake(t *testing.T, port int, key string) (*exec.Cmd, <-chan struct{}) 
 func writeRecord(t *testing.T, dir string, owner, server, port int, key string, s ...serves) string {
 	t.Helper()
 	p := filepath.Join(dir, "llama-"+strconv.Itoa(owner)+".json")
-	r := record{Owner: owner, Server: server, Port: port, Key: key}
+	r := record{Owner: owner, Server: server, Port: port, Key: key, ModelPath: "m.gguf"}
 	if len(s) > 0 {
 		r.serves = s[0]
 	}

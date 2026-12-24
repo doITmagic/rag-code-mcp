@@ -217,8 +217,9 @@ A server is used only when all of this holds:
 - Its record names the same model, runtime, `MaxTokens` and `Threads`. Records
   of releases that did not write these fields match nobody.
 - Its owner and the server still run.
-- `/props` accepts the recorded key and answers like `llama-server`. This check
-  decides, since a pid or a port may belong to another program by now. Requests
+- `/props` accepts the recorded key and names the model file of the record. This
+  check decides, since a pid or a port may belong to another program by now, even
+  to a `llama-server` that has no key and accepts any. Requests
   go only to `127.0.0.1` and redirects are not followed.
 - Its owner is not indexing.
 

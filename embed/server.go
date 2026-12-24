@@ -73,6 +73,9 @@ type record struct {
 	Server int    `json:"server"` // pid of llama-server
 	Port   int    `json:"port"`
 	Key    string `json:"key"`
+	// ModelPath is the model file as given to llama-server, which repeats it in
+	// /props. Not in serves: a borrower may keep the same file elsewhere.
+	ModelPath string `json:"model_path"`
 	serves
 }
 
@@ -372,7 +375,7 @@ func (l *Llama) start(ctx context.Context, warm bool) error {
 	}
 	if err := os.MkdirAll(l.runDir, 0o700); err == nil {
 		s.rec = filepath.Join(l.runDir, "llama-"+strconv.Itoa(os.Getpid())+".json")
-		data, _ := json.Marshal(record{Owner: os.Getpid(), Server: s.cmd.Process.Pid, Port: port, Key: s.key, serves: l.serves()})
+		data, _ := json.Marshal(record{Owner: os.Getpid(), Server: s.cmd.Process.Pid, Port: port, Key: s.key, ModelPath: model, serves: l.serves()})
 		if os.WriteFile(s.rec, data, 0o600) != nil {
 			s.rec = ""
 		}

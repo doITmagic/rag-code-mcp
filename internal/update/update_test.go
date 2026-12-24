@@ -314,7 +314,10 @@ func TestLatestReadsAReleaseList(t *testing.T) {
 	t.Setenv("RAGCODE_HOME", t.TempDir())
 	srv := releaseList(t, t.TempDir(), "v1.1.22", "v2.0.0-rc3", "v2.0.0-rc2")
 	assert.Equal(t, "v2.0.0-rc3", Latest(context.Background(), srv.Client(), srv.URL+"/releases"))
-	l, fresh := Cached()
+	l, fresh := Cached(srv.URL + "/releases")
 	assert.Equal(t, "v2.0.0-rc3", l)
 	assert.True(t, fresh)
+	l, fresh = Cached(GitHubLatest)
+	assert.Empty(t, l, "a final release does not offer the pre-release that a pre-release server found")
+	assert.False(t, fresh)
 }

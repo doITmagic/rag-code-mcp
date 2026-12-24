@@ -27,7 +27,7 @@ It calls [`index`](../../index/README.md) for `WriteAtomic` (the cache) and
 
 | File | Covers |
 |:---|:---|
-| [`update_test.go`](update_test.go) | `Less` (pre-releases and their order, build metadata, dev builds); `Source` (the release list only for a pre-release); install from a release list (the newest tag whatever the order, the final release over its pre-releases, nothing newer, an empty list) and `Latest` on one; install from a directory; no install when the release is older, equal or the current version is a dev build; a wrong or missing checksum leaves the binary alone; install from a GitHub-style JSON endpoint, and no download for an older tag; `Run` skips while another process holds `update.lock`; zip extraction for Windows; the `.old` rename only on Windows; `Replaced` after the binary is renamed over |
+| [`update_test.go`](update_test.go) | `Less` (pre-releases and their order, build metadata, dev builds); `Source` (the release list only for a pre-release); install from a release list (the newest tag whatever the order, the final release over its pre-releases, nothing newer, an empty list) and `Latest` on one; install from a directory; no install when the release is older, equal or the current version is a dev build; a wrong or missing checksum leaves the binary alone; install from a GitHub-style JSON endpoint, and no download for an older tag; `Run` skips while another process holds `update.lock`; zip extraction for Windows; the `.old` rename only on Windows; `Replaced` after the binary is renamed over; a tag cached from another URL is not used |
 
 ## Key types and functions
 
@@ -36,7 +36,7 @@ It calls [`index`](../../index/README.md) for `WriteAtomic` (the cache) and
 | `GitHubLatest` | `https://api.github.com/repos/doITmagic/rag-code-mcp/releases/latest`; GitHub leaves pre-releases out of it |
 | `GitHubReleases` | `https://api.github.com/repos/doITmagic/rag-code-mcp/releases?per_page=20`: the last 20 releases, pre-releases included |
 | `Source(current) string` | The GitHub endpoint a server of version `current` updates from: `GitHubReleases` when `current` is a pre-release (`v2.0.0-rc2`), so testers run the last pre-release and report on current code; `GitHubLatest` otherwise (a final release never takes a pre-release) |
-| `Cached() (latest, fresh)` | The tag of the last check from the cache and whether it is fresh (same ages as `Latest`); no request. `rag_server_info` answers from it. |
+| `Cached(url) (latest, fresh)` | The tag of the last check of `url` from the cache and whether it is fresh (same ages as `Latest`); no request. A tag another `url` gave (a release server after a pre-release one) is not used. `rag_server_info` answers from it. |
 | `Latest(ctx, client, url) string` | The latest tag at `url`. Read from `$RAGCODE_HOME/cache/update.json` when checked in the last 24 hours (one hour after a failed check, cached with an empty tag); otherwise fetched and written back. A request canceled by the caller is not cached. `""` means unknown |
 | `Less(a, b) bool` | `a < b` for `vMAJOR.MINOR.PATCH` tags (leading `v` optional, `+build` metadata ignored). A pre-release is older than its final release; two pre-releases of one version are ordered by name, with their numbers as numbers (`rc2` < `rc3` < `rc10`, `beta3` < `rc1`); a tag that does not parse (a `dev` build) is never older |
 | `Run(ctx, source, target, current) (string, error)` | `Install` under `$RAGCODE_HOME/cache/update.lock`. Returns `""` without error when another process holds the lock |
@@ -108,7 +108,7 @@ pre-release is installed over them with `rag-code-install`.
 
 | Path | What |
 |:---|:---|
-| `$RAGCODE_HOME/cache/update.json` | the cached latest tag and when it was checked |
+| `$RAGCODE_HOME/cache/update.json` | the cached latest tag, the URL it came from and when it was checked |
 | `$RAGCODE_HOME/cache/update.lock` | held while one process installs an update |
 | `$RAGCODE_HOME/bin/rag-code-mcp[.exe]` | replaced by a newer release |
 | `$RAGCODE_HOME/bin/rag-code-mcp.exe.old` | Windows only: the replaced binary |

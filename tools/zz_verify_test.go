@@ -298,7 +298,7 @@ func TestVerifyUpdateCacheExpiry(t *testing.T) {
 	v.t.releases = gh.URL
 	path := filepath.Join(config.HomeDir(), "cache", "update.json")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-	stale := fmt.Sprintf(`{"latest":"v0.0.1","checked_at":%q}`, time.Now().Add(-25*time.Hour).Format(time.RFC3339))
+	stale := fmt.Sprintf(`{"latest":"v0.0.1","checked_at":%q,"source":%q}`, time.Now().Add(-25*time.Hour).Format(time.RFC3339), gh.URL)
 	require.NoError(t, os.WriteFile(path, []byte(stale), 0o644))
 	var out struct {
 		Update Update `json:"update"`

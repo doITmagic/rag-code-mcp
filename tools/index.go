@@ -116,7 +116,7 @@ func embedderStatus(em embed.Embedder) embed.Status {
 // unreachable, and no clock decides how long that is.
 func (t *tools) update() Update {
 	u := Update{Current: t.version, Latest: "unknown"}
-	l, fresh := update.Cached()
+	l, fresh := update.Cached(t.releases)
 	if !fresh && t.refreshing.CompareAndSwap(false, true) {
 		t.bg.Add(1)
 		go func() {

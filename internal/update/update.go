@@ -50,6 +50,7 @@ const maxArchive = 256 << 20 // a release archive is ~40 MB
 type cache struct {
 	Latest    string    `json:"latest"`
 	CheckedAt time.Time `json:"checked_at"`
+	Source    string    `json:"source"` // the URL asked: a pre-release and a final release ask different ones
 }
 
 type release struct {
@@ -88,13 +89,13 @@ func Replaced() bool {
 // RestartNote is the sentence tool answers carry once Replaced is true.
 const RestartNote = "RagCode was updated on disk: restart this MCP server to use the new version (Claude Code: /mcp, then reconnect ragcode)"
 
-// Cached returns the release tag of the last check ("" when it failed or
+// Cached returns the release tag of the last check of url ("" when it failed or
 // never ran) and whether that check is fresh: under a day old, or under an
 // hour for a failed one.
-func Cached() (latest string, fresh bool) {
+func Cached(url string) (latest string, fresh bool) {
 	var ch cache
 	data, err := os.ReadFile(filepath.Join(config.HomeDir(), "cache", "update.json"))
-	if err != nil || json.Unmarshal(data, &ch) != nil || ch.CheckedAt.IsZero() {
+	if err != nil || json.Unmarshal(data, &ch) != nil || ch.CheckedAt.IsZero() || ch.Source != url {
 		return "", false
 	}
 	ttl := 24 * time.Hour
@@ -109,7 +110,7 @@ func Cached() (latest string, fresh bool) {
 // empty tag), otherwise from url. "" means unknown.
 func Latest(ctx context.Context, c *http.Client, url string) string {
 	path := filepath.Join(config.HomeDir(), "cache", "update.json")
-	if l, fresh := Cached(); fresh {
+	if l, fresh := Cached(url); fresh {
 		return l
 	}
 	rel, err := newest(ctx, c, url)
@@ -118,7 +119,7 @@ func Latest(ctx context.Context, c *http.Client, url string) string {
 	}
 	// A canceled request says nothing about the release; don't cache it.
 	if ctx.Err() == nil {
-		data, _ := json.Marshal(cache{Latest: rel.TagName, CheckedAt: time.Now()})
+		data, _ := json.Marshal(cache{Latest: rel.TagName, CheckedAt: time.Now(), Source: url})
 		_ = index.WriteAtomic(path, data)
 	}
 	return rel.TagName

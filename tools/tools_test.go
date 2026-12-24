@@ -622,8 +622,8 @@ func TestServerInfo(t *testing.T) {
 	assert.Equal(t, "done", out.Roots[0].State)
 	assert.Equal(t, 3, out.Roots[0].Files)
 
-	// The release answer is cached: a dead URL still yields the cached tag.
-	v.t.releases = "http://127.0.0.1:1/none"
+	// The release answer is cached: a dead server still yields the cached tag.
+	gh.Close()
 	r, _ = v.call(t, "rag_server_info", map[string]any{})
 	data(t, r, &out)
 	assert.Equal(t, "v2.0.0", out.Update.Latest)

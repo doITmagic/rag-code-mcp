@@ -350,6 +350,18 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	}
 	r.vanished = nil
 	extra := r.staleReferrers(ctx, files, goneIDs, changed, gone)
+	for _, f := range extra {
+		if e, ok := r.state.Files[f]; ok {
+			// Until it is stored again: a failed run's retry re-parses it.
+			e.ModTime = 0
+			r.state.Files[f] = e
+		}
+	}
+	if len(extra) > 0 {
+		// A killed run too: the deleted and the changed files are saved as done
+		// one by one, and then nothing would name their callers.
+		r.tick(true)
+	}
 	for _, f := range gone {
 		if err := purge(f); err != nil {
 			return r.finish(ctx, err)
@@ -369,14 +381,8 @@ func Run(ctx context.Context, o Options) (Status, error) {
 				}
 				continue
 			}
-			if e, ok := r.state.Files[f]; ok {
-				// Until it is stored again: a failed run's retry re-parses it.
-				e.ModTime = 0
-				r.state.Files[f] = e
-			}
 			live = append(live, f)
 		}
-		r.tick(true) // a killed run too: the changed files are saved as done one by one, and then nothing would name these
 		r.status.Total += len(live)
 		files = append(files, names(r.parse(ctx, live))...)
 		for _, f := range r.vanished {

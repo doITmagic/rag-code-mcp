@@ -1774,3 +1774,36 @@ func TestRunReportsGitRefusedRepository(t *testing.T) {
 	saved, _ = ReadStatus(e.root)
 	assert.Empty(t, saved.Warning)
 }
+
+// purgeStore fails DeleteByFile of file.
+type purgeStore struct {
+	*store.Memory
+	file string
+}
+
+func (p *purgeStore) DeleteByFile(ctx context.Context, collection, file string) error {
+	if file == p.file {
+		return errors.New("disk full")
+	}
+	return p.Memory.DeleteByFile(ctx, collection, file)
+}
+
+// A run that ends between the points of two deleted files forgot the callers
+// of the first one: it was in no state any more, so the next run, done, left
+// them linked to a symbol that no longer exists.
+func TestRunFailureWhilePurgingKeepsCallersQueued(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.write(t, "a.go", "func Target\n"), e.write(t, "b.go", "func Other\n")
+	c := e.write(t, "c.go", "func Caller -> a.Target\n")
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, e.symbols(t, c)["Caller"].Relations[0].TargetID)
+
+	require.NoError(t, os.Remove(a))
+	require.NoError(t, os.Remove(b))
+	_, err = e.run(t, func(o *Options) { o.Store = &purgeStore{e.store, b} })
+	require.EqualError(t, err, "disk full")
+	_, err = e.run(t, nil)
+	require.NoError(t, err)
+	assert.Empty(t, e.symbols(t, c)["Caller"].Relations[0].TargetID, "the target is gone")
+}

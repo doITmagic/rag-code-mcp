@@ -1,6 +1,7 @@
 package javascript
 
 import (
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -132,7 +133,8 @@ func readBarrel(root, m, p, ext string) *barrel {
 	}
 	grammar := map[string]string{".ts": "typescript", ".tsx": "tsx"}[ext]
 	tree, lang, err := parser.ParseTree(or(grammar, "javascript"), src)
-	if err != nil {
+	if err != nil { // its importers are indexed with less exact targets, and nothing else would say so
+		slog.Warn("parser/javascript: imported module not parsed, its re-exports are not followed", "file", p, "err", err)
 		return b
 	}
 	defer parser.ReleaseTree(tree)

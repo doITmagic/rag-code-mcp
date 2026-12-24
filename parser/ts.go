@@ -19,12 +19,12 @@ import (
 // indexer's binary check could otherwise run for minutes.
 const parseTimeoutMicros = 3 * 1000 * 1000
 
-// parseMemoryBudget bounds the memory of one parse; the library default is
+// ParseMemoryBudget bounds the memory of one parse; the library default is
 // 512 MiB. A valid 134 KB PHP data table (symfony polyfill-iconv) peaked at
 // 744 MB of heap and 1.4 s under the default, 207 MB and 0.3 s under this
 // one, and 32,000 files of real projects give the same symbols. A parse the
 // budget stops keeps the tree built so far.
-const parseMemoryBudget = 128 << 20
+const ParseMemoryBudget = 128 << 20
 
 // maxNesting is how deep the brackets of a file whose parse has errors may
 // nest. Error recovery on a cascade of unclosed ones returns a tree without
@@ -93,7 +93,7 @@ func pool(name string) (*gotreesitter.ParserPool, *gotreesitter.Language, error)
 
 func newPool(lang *gotreesitter.Language) *gotreesitter.ParserPool {
 	return gotreesitter.NewParserPool(lang, gotreesitter.WithParserPoolTimeoutMicros(parseTimeoutMicros),
-		gotreesitter.WithParserPoolMemoryBudgetBytes(parseMemoryBudget))
+		gotreesitter.WithParserPoolMemoryBudgetBytes(ParseMemoryBudget))
 }
 
 // ParseTree parses src with the named grammar. The returned Language is
@@ -123,7 +123,7 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 		ReleaseTree(t)
 		return nil, nil, fmt.Errorf("parser: %s: parse stopped: %s", grammar, r)
 	}
-	// The parse comes first: parseMemoryBudget and the timeout bound it, and
+	// The parse comes first: ParseMemoryBudget and the timeout bound it, and
 	// only it tells brackets in a string from a cascade of unclosed ones.
 	if nestingGuarded[grammar] && t.RootNode().HasError() {
 		if n := nesting(src); n > maxNesting {

@@ -197,6 +197,9 @@ Limits of the search:
 - Cycles are safe. The search for one name stops after 4096 modules.
 - Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 4 MiB are read. The
   file itself may not be a symlink.
+- A module that cannot be parsed (the timeout, the nesting limit) is treated as
+  one that declares nothing, and the log gets a warning: `imported module not
+  parsed, its re-exports are not followed`.
 - The cache is keyed by root and path and checked against mtime and size. A file
   read within 2 seconds of its mtime is not cached (`parser.Racy`), because a
   second write could leave the mtime unchanged.
@@ -430,7 +433,7 @@ components (`<router-view>`) and of Nuxt auto-imports.
 | `browser_test.go` | Classic scripts, wrappers, `window.f` |
 | `zz_verify_test.go` | Mixed cases: JSX, CommonJS, `defineComponent`, broken input, concurrency |
 | `nul_test.go` | A raw NUL byte in the source |
-| `root_test.go` | Config and module files outside the root are not read; a barrel rewritten within its mtime tick is seen |
+| `root_test.go` | Config and module files outside the root are not read; a barrel rewritten within its mtime tick is seen, one that is not parsed is logged |
 | `fifo_unix_test.go` | A `tsconfig.json` that is a FIFO is not read (Linux only) |
 
 ## Testing

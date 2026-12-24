@@ -269,7 +269,9 @@ The parse has limits, because error recovery on broken input can be quadratic:
 - After 3 seconds it fails with `parse stopped: timeout`. The file counts as
   failed instead of being indexed as empty. The limit is not exact: 100 KB of `(`
   in a `.js` file stopped only after 10.5 s (2026-12-24, Linux, i9-14900K).
-- At 128 MiB it stops and keeps the tree built so far, without an error.
+- At 128 MiB (`ParseMemoryBudget`) it stops and keeps the tree built so far,
+  without an error. The server's memory limit is twice this
+  ([`cmd/rag-code-mcp`](../cmd/rag-code-mcp/README.md#memory-limit)).
 - A code file with syntax errors and brackets nested more than 1000 deep fails
   with `not parsed: syntax errors and brackets nested N deep`. Recovery would
   return a tree without the file's declarations. The count includes brackets

@@ -14,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/doITmagic/rag-code-mcp/v2/index"
 
@@ -320,4 +322,45 @@ func TestLatestReadsAReleaseList(t *testing.T) {
 	l, fresh = Cached(GitHubLatest)
 	assert.Empty(t, l, "a final release does not offer the pre-release that a pre-release server found")
 	assert.False(t, fresh)
+}
+
+// Without a token GitHub takes 60 requests an hour from an address, which a
+// whole office may share; "403 Forbidden" does not say that waiting helps.
+func TestGetSaysWhenARequestLimitEnds(t *testing.T) {
+	in := time.Now().Add(20 * time.Minute)
+	clock := func(t time.Time) string { return t.Add(time.Minute - 1).Format("15:04 on 2 January") }
+	const why = "127.0.0.1 refused the request because this internet address has sent too many in a short time; try again "
+	reset := strconv.FormatInt(in.Unix(), 10)
+	for _, tc := range []struct {
+		name   string
+		status int
+		header map[string]string
+		want   string // "" for the plain status
+	}{
+		{"limit used up", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset}, why + "after " + clock(time.Unix(in.Unix(), 0))},
+		{"as 429", 429, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset}, why + "after " + clock(time.Unix(in.Unix(), 0))},
+		{"Retry-After date", 429, map[string]string{"Retry-After": in.UTC().Format(http.TimeFormat)}, why + "after " + clock(time.Unix(in.Unix(), 0))},
+		{"no time given", 403, map[string]string{"X-RateLimit-Remaining": "0"}, why + "later"},
+		{"time in the past", 403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "5"}, why + "later"},
+		{"another 403", 403, map[string]string{"X-RateLimit-Remaining": "12", "X-RateLimit-Reset": reset}, ""},
+		{"another status", 503, map[string]string{"Retry-After": "60"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tc.header {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			want := tc.want
+			if want == "" {
+				want = fmt.Sprintf("%s returned %d %s", srv.URL, tc.status, http.StatusText(tc.status))
+			}
+			_, err := get(context.Background(), srv.Client(), srv.URL)
+			assert.EqualError(t, err, want)
+		})
+	}
+	h := http.Header{"Retry-After": {"90"}}
+	assert.WithinDuration(t, time.Now().Add(90*time.Second), retryAt(h), 5*time.Second)
 }

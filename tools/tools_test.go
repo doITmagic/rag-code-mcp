@@ -576,7 +576,10 @@ func TestIndexWorkspace(t *testing.T) {
 	data(t, r, &plan)
 	assert.Contains(t, plan.Full, "index format")
 	assert.Contains(t, plan.Full, "every file is re-indexed")
-	// The same for an index embedded up to another token limit.
+	// The same for an index embedded up to another token limit, once the run
+	// that call queued has saved its state.
+	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running }, 10*time.Second, 20*time.Millisecond)
+	plan.Full = ""
 	st.Format, st.EmbedTokens = index.Format, 500
 	require.NoError(t, st.Save())
 	r, _ = v.call(t, "rag_index_workspace", map[string]any{"workspace_root": v.root})

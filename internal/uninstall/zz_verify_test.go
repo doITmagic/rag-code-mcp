@@ -7,7 +7,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -87,13 +86,10 @@ func TestRunRefusesHomeAncestorAsRagcodeHome(t *testing.T) {
 func TestRunKeepsForeignFilesInRagcodeHome(t *testing.T) {
 	setup(t)
 	custom := filepath.Join(t.TempDir(), "my work [1]")
-	if runtime.GOOS == "windows" {
-		custom = filepath.Join(t.TempDir(), "my work")
-	}
 	t.Setenv("RAGCODE_HOME", custom)
 	ours := []string{"config.yaml", "roots.json", "roots.json.lock", "bin/rag-code-mcp", "logs/ragcode.log", "logs/ragcode.log.1", "cache/update.json",
-		"index/ragcode-0123456789abcdef/index.db", "llama/b12359-cpu/llama-server", "models/embeddinggemma-2-Q8_0.gguf", "run/1.json"}
-	mine := []string{"thesis.txt", "bin/my-tool", "models/other.gguf"}
+		"index/ragcode-0123456789abcdef/index.db", "llama/b12359-cpu/llama-server", "models/embeddinggemma-2-Q8_0.gguf", "run/llama-1.json"}
+	mine := []string{"thesis.txt", "bin/my-tool", "models/other.gguf", "run/experiment-1/results.csv", "index/ragcode-notes/a.md"}
 	for _, f := range append(slices.Clone(ours), mine...) {
 		p := filepath.Join(custom, filepath.FromSlash(f))
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
@@ -107,6 +103,6 @@ func TestRunKeepsForeignFilesInRagcodeHome(t *testing.T) {
 	for _, f := range mine {
 		assert.FileExists(t, filepath.Join(custom, filepath.FromSlash(f)))
 	}
-	assert.NoDirExists(t, filepath.Join(custom, "index"))
+	assert.NoDirExists(t, filepath.Join(custom, "llama"))
 	assert.Contains(t, out.String(), "files that are not of RagCode")
 }

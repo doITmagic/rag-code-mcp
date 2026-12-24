@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -32,10 +33,11 @@ type Options struct {
 	Out    io.Writer
 }
 
-// owned lists what RagCode writes below its global directory.
+// owned lists what RagCode writes below its global directory: a directory and a
+// pattern for the names in it.
 var owned = []string{"config.yaml", "roots.json*", "bin/rag-code-mcp*", "bin/.rag-code-mcp-*", "logs/ragcode.log*",
-	"cache/update.*", "cache/llama.lock", "cache/ollama-*", "index/ragcode-*", "llama/b[0-9]*-*", "llama/.b[0-9]*", "llama/.download-*",
-	"models/" + llama.ModelName + ".gguf", "models/.download-*", "run/*"}
+	"cache/update.*", "cache/llama.lock", "cache/ollama-*", "index/ragcode-" + strings.Repeat("[0-9a-f]", 16), "llama/b[0-9]*-*", "llama/.b[0-9]*", "llama/.download-*",
+	"models/" + llama.ModelName + ".gguf", "models/.download-*", "run/llama-*.json"}
 
 // removeHome deletes the global directory home: all of it when it is std, the
 // ~/.ragcode that only RagCode uses, else only what RagCode writes there and
@@ -47,9 +49,12 @@ func removeHome(home, std string) error {
 	}
 	var errs []error
 	for _, o := range owned {
-		ps, _ := filepath.Glob(filepath.Join(globEscape(home), filepath.FromSlash(o)))
-		for _, p := range ps {
-			errs = append(errs, os.RemoveAll(p))
+		dir := filepath.Join(home, path.Dir(o)) // not Glob: home may hold a [ or a *
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			if ok, _ := path.Match(path.Base(o), e.Name()); ok {
+				errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+			}
 		}
 	}
 	for _, d := range []string{"bin", "logs", "cache", "index", "llama", "models", "run", ""} {
@@ -59,14 +64,6 @@ func removeHome(home, std string) error {
 		errs = append(errs, fmt.Errorf("kept %s: it holds files that are not of RagCode (%s, ...)", home, es[0].Name()))
 	}
 	return errors.Join(errs...)
-}
-
-// globEscape quotes what filepath.Glob would read as a pattern in dir.
-func globEscape(dir string) string {
-	if runtime.GOOS == "windows" { // no escape character there; brackets in a path are rare
-		return dir
-	}
-	return regexp.MustCompile(`[\\*?\[]`).ReplaceAllString(dir, `\$0`)
 }
 
 // Binary is the installed server path for the global dir.

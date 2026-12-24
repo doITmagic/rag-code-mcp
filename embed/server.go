@@ -49,7 +49,7 @@ func (l *Llama) sleepSeconds() int {
 type server struct {
 	cmd   *exec.Cmd
 	base  string        // http://127.0.0.1:<port>
-	key   string        // API key; only this process and the server's environment hold it
+	key   string        // API key; besides the server's environment only the record holds it
 	done  chan struct{} // closed once the process has exited
 	tail  *tailBuf      // the end of its output, for error messages
 	ready bool          // /health has answered 200
@@ -67,12 +67,16 @@ func (s *server) exited() bool {
 }
 
 // record is what a running server leaves on disk, so that another RagCode
-// process can remove it if its owner was killed.
+// process can search with it (borrow), and remove it if its owner was killed.
 type record struct {
 	Owner  int    `json:"owner"`  // pid of the RagCode process
 	Server int    `json:"server"` // pid of llama-server
 	Port   int    `json:"port"`
 	Key    string `json:"key"`
+	// ModelPath is the model file as given to llama-server, which repeats it in
+	// /props. Not in serves: a borrower may keep the same file elsewhere.
+	ModelPath string `json:"model_path"`
+	serves
 }
 
 func (l *Llama) lock(ctx context.Context) error {
@@ -212,6 +216,11 @@ func (l *Llama) armIdle() {
 		// The value now, not the one this timer was made with: later calls only
 		// reset it.
 		if idle := l.idle(); idle > 0 && l.users == 0 && l.srv != nil && time.Since(l.lastUse) >= idle {
+			// The searches of other processes count as use.
+			if d := l.srv.usedSince(); d >= 0 && d < idle {
+				l.timer.Reset(idle - d)
+				return
+			}
 			l.drop()
 		}
 	})
@@ -366,7 +375,7 @@ func (l *Llama) start(ctx context.Context, warm bool) error {
 	}
 	if err := os.MkdirAll(l.runDir, 0o700); err == nil {
 		s.rec = filepath.Join(l.runDir, "llama-"+strconv.Itoa(os.Getpid())+".json")
-		data, _ := json.Marshal(record{Owner: os.Getpid(), Server: s.cmd.Process.Pid, Port: port, Key: s.key})
+		data, _ := json.Marshal(record{Owner: os.Getpid(), Server: s.cmd.Process.Pid, Port: port, Key: s.key, ModelPath: model, serves: l.serves()})
 		if os.WriteFile(s.rec, data, 0o600) != nil {
 			s.rec = ""
 		}
@@ -454,21 +463,14 @@ func sweep(dir string, c *http.Client) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(r.Port)+"/props", nil)
-		loading := pidAlive(r.Server)
-		if err == nil {
-			req.Header.Set("Authorization", "Bearer "+r.Key)
-			if res, err := c.Do(req); err == nil {
-				res.Body.Close()
-				loading = loading && res.StatusCode == http.StatusServiceUnavailable
-				if res.StatusCode == http.StatusOK && r.Server > 0 {
-					if proc, err := os.FindProcess(r.Server); err == nil {
-						_ = proc.Kill()
-					}
-				}
+		status, _ := r.ask(ctx, c)
+		cancel()
+		loading := pidAlive(r.Server) && (status == 0 || status == http.StatusServiceUnavailable)
+		if status == http.StatusOK && r.Server > 0 {
+			if proc, err := os.FindProcess(r.Server); err == nil {
+				_ = proc.Kill()
 			}
 		}
-		cancel()
 		if !loading {
 			_ = os.Remove(p)
 		}

@@ -49,7 +49,7 @@ of an older RagCode still loads, but a mistyped key goes unnoticed too.
 | `llama_server` | empty | Absolute path of your own `llama-server` binary, instead of the downloaded one. |
 | `embed_threads` | a third of the logical CPUs, at least 2 | CPU threads for the model. `0` lets llama.cpp choose, which means every performance core. |
 | `embed_max_tokens` | `8192` | How much of one symbol the model reads, from `256` to `32768` tokens. See [below](#embed_max_tokens). |
-| `embed_idle_stop` | `30m` | How long the model stays loaded after the last use. At least `1m`, or `0` for never stopping. |
+| `embed_idle_stop` | `30m` | How long the model stays loaded after the last use, [also by another session](../../embed/README.md#one-server-for-several-processes). At least `1m`, or `0` for never stopping. |
 | `embed_warm_start` | `false` | Load the model in the background at start. It downloads nothing, and needs twice `min_free_memory_mb` of free memory. |
 | `min_free_memory_mb` | `750` | Free memory needed to load the model. See [below](#min_free_memory_mb). |
 | `log_level` | `info` | `debug`, `info`, `warn` or `error`. |

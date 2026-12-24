@@ -128,7 +128,9 @@ before, to pick up edits made while no server was running. See
 
 With `embed_warm_start` on, `App.Warm` loads the embedding model in the
 background, so the first search finds it loaded. A search that arrives during
-the load waits for that same load.
+the load waits for that same load. Nothing is loaded when another RagCode
+process already has a model this one can
+[search with](../../embed/README.md#one-server-for-several-processes).
 
 ### Automatic update
 

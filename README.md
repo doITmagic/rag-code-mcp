@@ -37,34 +37,30 @@ The last v1 release is
 downloads the embedding runtime (llama.cpp) and model, about 310 MB for the
 model, into `~/.ragcode`.
 
-v2 is a pre-release, tag `v2.0.0-rc2`, so the links below name that tag.
-`releases/latest` still points to v1; after the final v2 release the
-`releases/latest/download/<archive>` links will work too.
-
 ### Linux
 
 ```bash
 # amd64
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/download/v2.0.0-rc2/rag-code-mcp_linux_amd64.tar.gz | tar xz && ./rag-code-install -y
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_amd64.tar.gz | tar xz && ./rag-code-install -y
 
 # arm64
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/download/v2.0.0-rc2/rag-code-mcp_linux_arm64.tar.gz | tar xz && ./rag-code-install -y
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_arm64.tar.gz | tar xz && ./rag-code-install -y
 ```
 
 ### macOS
 
 ```bash
 # Apple Silicon
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/download/v2.0.0-rc2/rag-code-mcp_darwin_arm64.tar.gz | tar xz && ./rag-code-install -y
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_arm64.tar.gz | tar xz && ./rag-code-install -y
 
 # Intel
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/download/v2.0.0-rc2/rag-code-mcp_darwin_amd64.tar.gz | tar xz && ./rag-code-install -y
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_amd64.tar.gz | tar xz && ./rag-code-install -y
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/download/v2.0.0-rc2/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath . -Force; .\rag-code-install.exe -y
+Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath . -Force; .\rag-code-install.exe -y
 ```
 
 ### WSL
@@ -79,7 +75,8 @@ file system when you work from WSL.
 
 - ✅ Removes a RagCode v1 install first (its indexes are not compatible, so projects are indexed again)
 - ✅ Copies `rag-code-mcp` to `~/.ragcode/bin` and writes `~/.ragcode/config.yaml`
-- ✅ Downloads the llama.cpp `llama-server` and the model `embeddinggemma-2-Q8_0` into `~/.ragcode`, checked against pinned SHA-256 sums (or leaves that to the server's first use with `-skip-download`)
+- ✅ Downloads the llama.cpp `llama-server` and the model `embeddinggemma-2-Q8_0` into `~/.ragcode`, checked against pinned SHA-256 sums (or leaves that to the server's first use with `-skip-download`); an interrupted model download starts again from the beginning
+- ✅ Adds the system libraries `llama-server` needs when the machine lacks them (`libgomp` on a minimal Linux, the Microsoft C++ runtime on a new Windows), inside `~/.ragcode` only
 - ✅ Removes the `ragcode-ollama` container an earlier v2 installer created
 - ✅ Registers the server in the IDE and AI-client configs it finds ([list](#-ide-integration))
 - ✅ Puts `~/.ragcode/bin` on `PATH` (Linux, macOS); on Windows it prints a one-line PowerShell command to run, and changes nothing itself
@@ -136,9 +133,8 @@ most one GitHub check a day), after checking the archive against
 turns the automatic update off. See [internal/update](internal/update/README.md).
 
 A final release takes final releases only. A pre-release (`-rc`) also takes
-the newer pre-releases, so testers always run the last one. `v2.0.0-rc1` and
-`v2.0.0-rc2` do not do this yet: they update on their own only to the final
-v2, and a newer pre-release is installed over them with `rag-code-install`.
+the newer pre-releases, so testers always run the last one (`v2.0.0-rc1` and
+`v2.0.0-rc2` update only to the final v2).
 
 ### Uninstall
 
@@ -165,7 +161,9 @@ Once installed, there is nothing to configure:
 
 While the first run is going, the tools answer `indexing` with partial
 results; `rag_search` still finds code by name and text before the index
-exists. Later runs index only the files that changed.
+exists. Without a GPU the first run of a large project takes a while, and a
+search by meaning can take 3 to 30 seconds until it ends, because both use the
+same CPU. Later runs index only the files that changed.
 
 The client passes the project as `workspace_root`; when it is empty and the
 client lists exactly one root, that root is used, otherwise the call asks for

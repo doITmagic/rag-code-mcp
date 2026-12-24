@@ -1,13 +1,21 @@
-// Package golang is the Go analyzer: tree-sitter "go" grammar, one symbol
-// per top-level declaration, relations resolved through the file's own
-// import table and the types it declares.
+// Package golang is the Go analyzer: go/parser, one symbol per top-level
+// declaration, relations resolved through the file's own import table and the
+// types it declares.
 package golang
 
 import (
 	"bufio"
 	"bytes"
+	"cmp"
+	"errors"
+	"go/ast"
+	goparser "go/parser"
+	"go/scanner"
+	"go/token"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +25,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
-	"github.com/odvcencio/gotreesitter"
 )
 
 func init() { parser.Register(Analyzer{}) }
@@ -28,7 +35,7 @@ type Analyzer struct{}
 func (Analyzer) Language() string     { return "go" }
 func (Analyzer) Extensions() []string { return []string{".go"} }
 
-// builtins are identifiers a call_expression may name without referring to a
+// builtins are identifiers a call may name without referring to a
 // declared function: predeclared functions and conversion-only type names.
 var builtins = map[string]bool{
 	"append": true, "cap": true, "clear": true, "close": true, "complex": true, "copy": true,
@@ -42,19 +49,23 @@ var builtins = map[string]bool{
 
 // file is the per-call context: nothing in it outlives Analyze.
 type file struct {
-	src     []byte
-	lang    *gotreesitter.Language
-	module  string
-	imports map[string]string // local name → import path
-	types   map[string]bool   // type names declared in this file
-	values  map[string]bool   // var and const names declared at the top of this file
-	fields  map[string]bool   // struct field names declared in this file, less its method names
-	tparams map[string]bool   // type parameters of the declaration being walked
-	test    bool              // a _test.go file: nothing in it is package API
-	routers []*framework      // HTTP routers this file imports
-	// valueRels is each value relation by the start byte of the name it was
-	// read from, so a route's handler finds its own (a.Handle vs b.Handle).
-	valueRels map[uint32]parser.Relation
+	src      []byte
+	pos      *token.File    // positions of src, without the //line directives go/parser follows
+	comments []*ast.Comment // in source order
+	module   string
+	imports  map[string]string // local name → import path
+	types    map[string]bool   // type names declared in this file
+	values   map[string]bool   // var and const names declared at the top of this file
+	fields   map[string]bool   // struct field names declared in this file, less its method names
+	tparams  map[string]bool   // type parameters of the declaration being walked
+	typ      map[ast.Expr]bool // expressions that stand where a type does
+	tok      token.Token       // keyword of the group being walked: a ValueSpec does not say var or const
+	test     bool              // a _test.go file: nothing in it is package API
+	routers  []*framework      // HTTP routers this file imports
+	// valueRels is each value relation by the position of the name it was
+	// read from, so a route's handler finds its own (a.Handle vs b.Handle);
+	// filled only in a file that imports a router.
+	valueRels map[token.Pos]parser.Relation
 
 	// fieldTypes is the qualified type of each named field of the non-generic
 	// structs this file declares, by struct then field name; "" for slices,
@@ -68,92 +79,82 @@ type file struct {
 	routerVars, routerFields map[string]*framework
 	consts                   map[string]string // top-level string consts: a route path may name one
 	declLocals               map[string]bool   // locals of the declaration whose routes are read
+	depth                    int               // of the router chain being followed, up to maxChain
 }
 
-// Analyze parses one Go file. Malformed input yields whatever declarations
-// tree-sitter could recover; an error means a parser failure or a break that
-// left none of them.
+// Analyze parses one Go file. Malformed input yields every declaration that is
+// complete and what go/parser reads of the broken ones; an error means a break
+// that left none of them.
 func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
-	tree, lang, err := parser.ParseTree("go", f.Source)
-	if err != nil {
-		return nil, err
-	}
-	defer tree.Release()
 	fc := &file{
 		src:     f.Source,
-		lang:    lang,
 		module:  modulePath(f.Root, filepath.Dir(f.Path)),
 		imports: map[string]string{},
 		types:   map[string]bool{},
 		values:  map[string]bool{},
 		fields:  map[string]bool{},
+		typ:     map[ast.Expr]bool{},
 		test:    strings.HasSuffix(f.Path, "_test.go"),
 		fwPkgs:  map[string]*framework{}, routerVars: map[string]*framework{}, routerFields: map[string]*framework{},
 		consts:     map[string]string{},
-		valueRels:  map[uint32]parser.Relation{},
+		valueRels:  map[token.Pos]parser.Relation{},
 		fieldTypes: map[string]map[string]string{},
 	}
-	root := tree.RootNode()
+	pkg, tops, broken, err := fc.parse()
+	if err != nil {
+		return nil, err
+	}
+	// An external test package (package flux_test) is another package than
+	// flux, as go/types sees it.
+	if fc.test && strings.HasSuffix(pkg, "_test") {
+		fc.module += "_test"
+	}
 	// Pass 1: import table, locally declared type names, and the names a
 	// value use cannot be a function or method of.
 	methods := map[string]bool{}
-	for _, n := range parser.NamedChildren(root) {
-		switch n.Type(lang) {
-		case "package_clause":
-			// An external test package (package flux_test) is another package
-			// than flux, as go/types sees it.
-			if p := parser.NamedChildren(n); fc.test && len(p) == 1 && strings.HasSuffix(fc.text(p[0]), "_test") {
-				fc.module += "_test"
-			}
-		case "import_declaration":
-			parser.Walk(n, func(c *gotreesitter.Node) bool {
-				if c.Type(lang) == "import_spec" {
-					fc.addImport(c)
-					return false
-				}
-				return true
-			})
-		case "type_declaration":
-			for _, spec := range fc.specs(n, "type_spec", "type_alias") {
-				if name := fc.text(parser.Field(spec, lang, "name")); name != "" {
+	for _, d := range tops {
+		fc.markTypes(d)
+		if m, ok := d.(*ast.FuncDecl); ok && m.Recv != nil {
+			methods[fc.name(m.Name)] = true
+		}
+		decl, ok := d.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range decl.Specs {
+			switch spec := spec.(type) {
+			case *ast.ImportSpec:
+				fc.addImport(spec)
+			case *ast.TypeSpec:
+				if name := fc.name(spec.Name); name != "" {
 					fc.types[name] = true
 					fc.addFieldTypes(name, spec)
 				}
-			}
-			parser.Walk(n, func(c *gotreesitter.Node) bool {
-				if c.Type(lang) == "field_declaration" {
-					fw := fc.routerType(parser.Field(c, lang, "type"))
-					for _, name := range fc.names(c) {
-						fc.fields[name] = true
-						if old, dup := fc.routerFields[name]; dup && fw != nil && old != fw {
-							fc.routerFields[name] = nil
-						} else if fw != nil {
-							fc.routerFields[name] = fw
+				ast.Inspect(spec, func(n ast.Node) bool {
+					if st, ok := n.(*ast.StructType); ok {
+						for _, f := range st.Fields.List {
+							fc.addFields(f)
 						}
 					}
+					return true
+				})
+			case *ast.ValueSpec:
+				fw := fc.routerType(spec.Type)
+				if fw == nil && len(spec.Values) == 1 {
+					fw = fc.newRouter(spec.Values[0])
 				}
-				return true
-			})
-		case "var_declaration", "const_declaration":
-			for _, spec := range fc.specs(n, "var_spec", "const_spec") {
-				v := parser.NamedChildren(parser.Field(spec, lang, "value"))
-				fw := fc.routerType(parser.Field(spec, lang, "type"))
-				if fw == nil && len(v) == 1 {
-					fw = fc.newRouter(v[0])
-				}
-				names := fc.names(spec)
-				for _, name := range names {
-					fc.values[name] = true
+				for _, id := range spec.Names {
+					fc.values[fc.name(id)] = true
 					if fw != nil {
-						fc.routerVars[name] = fw
+						fc.routerVars[fc.name(id)] = fw
 					}
 				}
-				if s, ok := fc.stringLit(v); ok && n.Type(lang) == "const_declaration" && len(names) == 1 {
-					fc.consts[names[0]] = s
+				if decl.Tok == token.CONST && len(spec.Names) == 1 && len(spec.Values) == 1 {
+					if s, ok := stringLit(spec.Values[0]); ok {
+						fc.consts[fc.name(spec.Names[0])] = s
+					}
 				}
 			}
-		case "method_declaration":
-			methods[fc.text(parser.Field(n, lang, "name"))] = true
 		}
 	}
 	for m := range methods {
@@ -161,32 +162,34 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	}
 	// Pass 2: symbols.
 	var syms []parser.Symbol
-	var decls []*gotreesitter.Node // functions and methods, syms[at[i]] is decls[i]
+	var decls []*ast.FuncDecl // functions and methods, syms[at[i]] is decls[i]
 	var at []int
-	for _, n := range parser.NamedChildren(root) {
-		switch n.Type(lang) {
-		case "function_declaration", "method_declaration":
+	for _, d := range tops {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
 			k := len(syms)
-			if n.Type(lang) == "function_declaration" {
-				syms = fc.appendFunc(syms, n, parser.KindFunction, "", "")
-			} else if recv, owner := fc.receiver(n); owner != "" {
-				syms = fc.appendFunc(syms, n, parser.KindMethod, recv, owner)
+			if d.Recv == nil {
+				syms = fc.appendFunc(syms, d, parser.KindFunction, "", "")
+			} else if recv, owner := fc.receiver(d); owner != "" {
+				syms = fc.appendFunc(syms, d, parser.KindMethod, recv, owner)
 			}
 			if len(syms) > k {
-				decls, at = append(decls, n), append(at, k)
+				decls, at = append(decls, d), append(at, k)
 			}
-		case "type_declaration":
-			syms = fc.appendTypes(syms, n)
-		case "var_declaration":
-			syms = fc.appendValues(syms, n, "var_spec", parser.KindVariable)
-		case "const_declaration":
-			syms = fc.appendValues(syms, n, "const_spec", parser.KindConstant)
+		case *ast.GenDecl:
+			fc.tok = d.Tok
+			switch d.Tok {
+			case token.TYPE:
+				syms = fc.appendTypes(syms, d)
+			case token.VAR:
+				syms = fc.appendValues(syms, d, parser.KindVariable)
+			case token.CONST:
+				syms = fc.appendValues(syms, d, parser.KindConstant)
+			}
 		}
 	}
-	if len(syms) == 0 {
-		if err := parser.Swallowed("go", root, lang, "func", "type", "var", "const"); err != nil {
-			return nil, err
-		}
+	if len(syms) == 0 && broken {
+		return nil, errors.New("parser: go: not parsed: syntax errors left no declaration")
 	}
 	if len(fc.routers) > 0 && !fc.test { // a test's router setup is no route of the app
 		syms = append(syms, fc.routes(decls, at, syms)...)
@@ -194,10 +197,473 @@ func (Analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	return parser.Finalize(f, syms), nil
 }
 
-func (fc *file) text(n *gotreesitter.Node) string { return parser.Text(n, fc.src) }
+// What is put before a piece of a file to make it a file of its own.
+const (
+	chunkPkg   = "package p;"
+	chunkFunc  = chunkPkg + "func _(){"
+	chunkType  = chunkPkg + "type _ struct{"
+	chunkIface = chunkPkg + "type _ interface{"
+)
 
-func (fc *file) addImport(spec *gotreesitter.Node) {
-	path := fc.text(parser.Field(spec, fc.lang, "path"))
+// srcBase is the token.Pos of the first byte of the file. A piece at offset o is
+// parsed at srcBase+o less the length of what is put before it, and 2 is the
+// lowest base a token.FileSet gives after another file.
+const srcBase = len(chunkIface) + 2
+
+// parseAt parses src so that the positions of its nodes are srcBase + at.
+func parseAt(src []byte, at int, mode goparser.Mode) (*ast.File, error) {
+	fset := token.NewFileSet()
+	fset.AddFile("", 1, srcBase+at-2) // the next file starts one past the end of this one
+	return goparser.ParseFile(fset, "", src, mode|goparser.SkipObjectResolution)
+}
+
+// conflict is a line git leaves in a file with a merge conflict.
+var conflict = regexp.MustCompile(`(?m)^(<{7}|\|{7}|={7}|>{7})([ \r].*)?$`)
+
+// rawDecl is a declaration at the start of a line of a raw string.
+var rawDecl = regexp.MustCompile("\n(import|const|type|var|func)[ (]")
+
+// closeRaw takes out a backquote when the file has an odd one, as while a struct
+// tag is being typed: from there on it reads as code what stands in raw strings and
+// the other way round, and the declarations are gone.
+// shortcut: it takes the start of the first raw string with a declaration in it, so
+// one with Go code above the odd backquote is mistaken for it.
+func closeRaw(src []byte) {
+	var s scanner.Scanner
+	odd, at := false, -1
+	pos := token.NewFileSet().AddFile("", -1, len(src))
+	s.Init(pos, src, func(_ token.Position, msg string) { odd = odd || strings.HasPrefix(msg, "raw string") }, 0)
+	for {
+		p, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if at < 0 && tok == token.STRING && lit[0] == '`' && rawDecl.MatchString(lit) {
+			at = pos.Offset(p)
+		}
+	}
+	if odd && at >= 0 {
+		src[at] = ' '
+	}
+}
+
+// parse returns the package name and the top-level declarations of the file and
+// fills fc.pos and fc.comments. broken says that the file has syntax errors and a
+// declaration keyword, so having no symbol is a failure.
+//
+// go/parser gives up on a file whose package clause is broken, and an unclosed
+// bracket takes the declarations after it along. A file with errors is
+// therefore cut before each declaration keyword at the start of a line, where
+// gofmt puts all top-level ones and nothing else, and each piece is parsed alone:
+// what is complete comes out as in a file without errors. mend does the same
+// inside the piece with the error.
+// shortcut: in a broken file that is not formatted, declarations that do not
+// start a line depend on what go/parser recovers; fine while it is mid-edit.
+func (fc *file) parse() (pkg string, decls []ast.Decl, broken bool, err error) {
+	fset := token.NewFileSet()
+	fc.pos = fset.AddFile("", srcBase, len(fc.src))
+	fc.pos.SetLinesForContent(fc.src)
+	src := fc.src
+	if bytes.IndexByte(src, 0) >= 0 { // an error to go/scanner, also in a string
+		src = bytes.ReplaceAll(src, []byte{0}, []byte{' '})
+	}
+	f, err := parseAt(src, 0, goparser.ParseComments)
+	if err == nil {
+		for _, g := range f.Comments {
+			fc.comments = append(fc.comments, g.List...)
+		}
+		return f.Name.Name, f.Decls, false, nil
+	}
+	if err := parser.CheckNesting("go", src); err != nil {
+		return "", nil, true, err
+	}
+	src = bytes.Clone(src) // both sides of a conflict are read
+	for _, m := range conflict.FindAllIndex(src, -1) {
+		copy(src[m[0]:m[1]], bytes.Repeat([]byte{' '}, m[1]-m[0]))
+	}
+	closeRaw(src)
+	var s scanner.Scanner // tells a keyword from the same word in a raw string or a comment
+	s.Init(token.NewFileSet().AddFile("", srcBase, len(src)), src, nil, scanner.ScanComments)
+	start, end, hasPkg := 0, 0, false // start of the open piece, end of its last token
+	var leads []lead                  // of the open piece
+	cut := func() {
+		if start == end {
+			return
+		}
+		if bytes.HasPrefix(src[start:end], []byte("package")) {
+			f, _ := parseAt(src[start:end], start, goparser.AllErrors)
+			decls = append(decls, f.Decls...)
+			return
+		}
+		ds, err := parsePiece(src, chunkPkg, start, end)
+		if err != nil && len(ds) > 0 { // what follows the first one is the rest of it, read as something else
+			ds = ds[:1]
+			fc.mend(src, ds[0], leads, end)
+		}
+		decls = append(decls, ds...)
+	}
+	open := true // no comment since the last token
+	prev, prevAt := token.ILLEGAL, 0
+	for {
+		pos, tok, lit := s.Scan()
+		at := fc.off(pos)
+		if open { // what precedes this token is the previous one, its line break and blanks
+			end = len(bytes.TrimRight(src[:at], " \t\r\n"))
+		}
+		open = tok != token.COMMENT
+		switch tok {
+		case token.EOF:
+			cut()
+			return pkg, decls, broken, nil
+		case token.COMMENT:
+			fc.comments = append(fc.comments, &ast.Comment{Slash: pos, Text: lit})
+			continue
+		case token.PACKAGE, token.IMPORT, token.CONST, token.TYPE, token.VAR, token.FUNC:
+			lineStart := tok == token.PACKAGE || at == 0 || src[at-1] == '\n' || at == 3 && src[0] == 0xEF // after a byte order mark
+			if lineStart {
+				cut()
+				start, leads = at, leads[:0]
+			}
+			hasPkg = hasPkg || tok == token.PACKAGE
+			broken = broken || (hasPkg || lineStart) && tok != token.PACKAGE && tok != token.IMPORT
+		case token.IDENT:
+			if hasPkg && pkg == "" {
+				pkg = lit
+			}
+		}
+		if prev == token.PERIOD && tok.IsKeyword() { // "x." typed above an if: go/parser takes the if for the name
+			src[prevAt] = ' '
+		}
+		if tok != token.SEMICOLON || lit == ";" {
+			if col := at - 1 - bytes.LastIndexByte(src[:at], '\n'); at == start || len(bytes.TrimLeft(src[at-col:at], " \t")) == 0 {
+				leads = append(leads, lead{at, col, tok, prevAt, end})
+			}
+			prev, prevAt = tok, at
+		}
+	}
+}
+
+// lead is the first token of a line. gofmt indents what brackets hold one deeper
+// than the line that opens them, so in a broken declaration the column of a line
+// tells what it belongs to where the brackets do not.
+type lead struct {
+	at, col int
+	tok     token.Token
+	prev    int // offset of the token before it
+	end     int // where that token ends
+}
+
+// parsePiece parses src[from:to] behind before.
+func parsePiece(src []byte, before string, from, to int) ([]ast.Decl, error) {
+	f, err := parseAt(append([]byte(before), src[from:to]...), from-len(before), goparser.AllErrors)
+	return f.Decls, err
+}
+
+// mend reads again what the brackets of a declaration with a syntax error hold,
+// each statement, spec, field or method alone, so that the error costs only the
+// one it is in, and gives the declaration the end its text shows. ls are the
+// lines of the declaration and end is where it ends at the latest.
+func (fc *file) mend(src []byte, d ast.Decl, ls []lead, end int) {
+	switch d := d.(type) {
+	case *ast.FuncDecl:
+		if d.Body == nil { // an error in the signature
+			i := slices.IndexFunc(ls, func(l lead) bool { return l.at > ls[0].at && src[l.prev] == '{' })
+			if i < 0 {
+				return
+			}
+			d.Body = &ast.BlockStmt{Lbrace: fc.pos.Pos(ls[i].prev)}
+		}
+		if in, to, ok := fc.held(src, ls, d.Body.Lbrace, &d.Body.Rbrace, end); ok {
+			d.Body.List = nil
+			parts(in, ls[0].col, to, func(ls []lead, to int) {
+				if ds, _ := parsePiece(src, chunkFunc, ls[0].at, to); len(ds) > 0 {
+					d.Body.List = append(d.Body.List, ds[0].(*ast.FuncDecl).Body.List...)
+				}
+			})
+		}
+	case *ast.GenDecl:
+		if !d.Lparen.IsValid() && len(ls) > 1 && ls[1].prev == ls[0].at { // a group that lost its "("
+			d.Lparen = d.TokPos
+		}
+		in, to, ok := fc.held(src, ls, d.Lparen, &d.Rparen, end)
+		if !ok {
+			if len(d.Specs) > 0 {
+				fc.mendType(src, d.Specs[0], ls, end)
+			}
+			return
+		}
+		d.Specs = nil
+		parts(in, ls[0].col, to, func(ls []lead, to int) {
+			ds, err := parsePiece(src, chunkPkg+d.Tok.String()+" ", ls[0].at, to)
+			if len(ds) == 0 {
+				return
+			}
+			if g, ok := ds[0].(*ast.GenDecl); ok && len(g.Specs) > 0 {
+				if err != nil {
+					fc.mendType(src, g.Specs[0], ls, to)
+				}
+				d.Specs = append(d.Specs, g.Specs[0])
+			}
+		})
+	}
+}
+
+// mendType is mend for the fields of a struct and the methods of an interface.
+func (fc *file) mendType(src []byte, s ast.Spec, ls []lead, end int) {
+	t, ok := s.(*ast.TypeSpec)
+	if !ok {
+		return
+	}
+	var l *ast.FieldList
+	before := chunkType
+	switch t := t.Type.(type) {
+	case *ast.StructType:
+		l = t.Fields
+	case *ast.InterfaceType:
+		l, before = t.Methods, chunkIface
+	default:
+		return
+	}
+	in, to, ok := fc.held(src, ls, l.Opening, &l.Closing, end)
+	if !ok {
+		return
+	}
+	l.List = nil
+	parts(in, ls[0].col, to, func(ls []lead, to int) {
+		ds, _ := parsePiece(src, before, ls[0].at, to)
+		if len(ds) == 0 {
+			return
+		}
+		switch t := ds[0].(*ast.GenDecl).Specs[0].(*ast.TypeSpec).Type.(type) {
+		case *ast.StructType:
+			l.List = append(l.List, t.Fields.List...)
+		case *ast.InterfaceType:
+			l.List = append(l.List, t.Methods.List...)
+		}
+	})
+}
+
+// held returns the lines between the bracket at open, the last of its line, and
+// the one that closes it, and where the last of them ends. The closing one starts a
+// line that is no deeper than the first of ls; shut is moved there when go/parser
+// took an earlier one for it, or to the end when there is none.
+func (fc *file) held(src []byte, ls []lead, open token.Pos, shut *token.Pos, end int) (in []lead, to int, ok bool) {
+	i := slices.IndexFunc(ls, func(l lead) bool { return open.IsValid() && l.at > fc.off(open) })
+	if i < 1 || ls[i].prev != fc.off(open) {
+		if open.IsValid() && !shut.IsValid() {
+			*shut = fc.pos.Pos(end - 1)
+		}
+		return nil, 0, false
+	}
+	closer, c := token.RPAREN, byte(')')
+	if src[ls[i].prev] == '{' {
+		closer, c = token.RBRACE, '}'
+	}
+	if shut.IsValid() && (fc.off(*shut) >= end || src[fc.off(*shut)] != c) { // where go/parser missed it
+		*shut = token.NoPos
+	}
+	if n := slices.IndexFunc(ls[i:], func(l lead) bool { return l.tok == closer && l.col <= ls[0].col }); n >= 0 {
+		*shut = max(*shut, fc.pos.Pos(ls[i+n].at))
+	} else if !shut.IsValid() {
+		*shut = fc.pos.Pos(end - 1)
+	}
+	in = ls[i:]
+	if n := slices.IndexFunc(in, func(l lead) bool { return l.at >= fc.off(*shut) }); n >= 0 {
+		in, end = in[:n], in[n].end
+	}
+	return in, end, true
+}
+
+// parts calls f with the lines of each statement, spec, field or method of ls and
+// where it ends: one starts at each line that is no deeper than the others and does
+// not go on with the one above, as a closing bracket or a case does. Lines as far
+// out as the opening one, a label or what is being typed, do not count for that.
+func parts(ls []lead, outer, end int, f func(ls []lead, end int)) {
+	col := math.MaxInt
+	for _, l := range ls {
+		if l.col > outer {
+			col = min(col, l.col)
+		}
+	}
+	for i := 0; i < len(ls); {
+		j := i + 1
+		for j < len(ls) && (ls[j].col > col || goesOn[ls[j].tok]) {
+			j++
+		}
+		to := end
+		if j < len(ls) {
+			to = ls[j].end
+		}
+		f(ls[i:j], to)
+		i = j
+	}
+}
+
+// goesOn are the tokens that start a line in the middle of a statement as deep as
+// its first line.
+var goesOn = map[token.Token]bool{token.RPAREN: true, token.RBRACK: true, token.RBRACE: true, token.CASE: true, token.DEFAULT: true}
+
+// off is the offset of p in the source.
+func (fc *file) off(p token.Pos) int { return fc.pos.Offset(p) }
+
+func (fc *file) line(p token.Pos) int { return fc.pos.Line(fc.pos.Pos(fc.off(p))) }
+
+// text is the source of n, "" for nil and for a node without its end.
+func (fc *file) text(n ast.Node) string {
+	if n == nil {
+		return ""
+	}
+	start, end := fc.off(n.Pos()), fc.off(n.End())
+	return string(fc.src[start:max(start, end)])
+}
+
+// name is the name of id, "" for the "_" go/parser puts where one is missing.
+func (fc *file) name(id *ast.Ident) string {
+	if at := fc.off(id.Pos()); id.Name == "_" && (at >= len(fc.src) || fc.src[at] != '_') {
+		return ""
+	}
+	return id.Name
+}
+
+// identName is the name of e when it is an identifier, else "".
+func identName(e ast.Expr) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// markTypes fills fc.typ: go/ast has one node for a name, a pointer or an
+// index, whether it stands for a type or for a value.
+func (fc *file) markTypes(root ast.Node) {
+	mark := func(es ...ast.Expr) {
+		for _, e := range es {
+			if e != nil {
+				fc.typ[e] = true
+			}
+		}
+	}
+	var callee ast.Expr
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Field:
+			mark(n.Type)
+		case *ast.TypeSpec:
+			mark(n.Type)
+		case *ast.ValueSpec:
+			mark(n.Type)
+		case *ast.CompositeLit:
+			mark(n.Type)
+		case *ast.TypeAssertExpr:
+			mark(n.Type)
+		case *ast.Ellipsis:
+			mark(n.Elt)
+		case *ast.ArrayType:
+			mark(n.Elt)
+		case *ast.MapType:
+			mark(n.Key, n.Value)
+		case *ast.ChanType:
+			mark(n.Value)
+		case *ast.TypeSwitchStmt:
+			for _, c := range n.Body.List {
+				if c, ok := c.(*ast.CaseClause); ok {
+					mark(c.List...)
+				}
+			}
+		case *ast.StarExpr:
+			if fc.typ[n] {
+				mark(n.X)
+			}
+		case *ast.ParenExpr:
+			if fc.typ[n] {
+				mark(n.X)
+			}
+		case *ast.UnaryExpr: // ~T
+			if fc.typ[n] {
+				mark(n.X)
+			}
+		case *ast.BinaryExpr: // A | B
+			if fc.typ[n] {
+				mark(n.X, n.Y)
+			}
+		case *ast.CallExpr:
+			callee = n.Fun
+			if typeLit(n.Fun) {
+				mark(n.Fun)
+			}
+			if _, args := typeArgs(n.Fun); args != nil {
+				mark(args...)
+			} else if name := identName(n.Fun); (name == "new" || name == "make") && len(n.Args) > 0 && typeLike(n.Args[0]) {
+				mark(n.Args[0])
+			}
+		case *ast.IndexExpr:
+			if fc.typ[n] || n != callee && typeLit(n.Index) {
+				mark(n.X, n.Index)
+			}
+		case *ast.IndexListExpr:
+			if fc.typ[n] || n != callee {
+				mark(n.X)
+				mark(n.Indices...)
+			}
+		}
+		return true
+	})
+}
+
+// typeArgs splits F[A, B] into F and its type arguments; args is nil when an
+// index cannot be a type. m[k] reads as F[A]: only type information tells.
+func typeArgs(e ast.Expr) (fn ast.Expr, args []ast.Expr) {
+	switch x := e.(type) {
+	case *ast.IndexListExpr:
+		return x.X, x.Indices
+	case *ast.IndexExpr:
+		if typeLike(x.Index) {
+			return x.X, []ast.Expr{x.Index}
+		}
+	}
+	return e, nil
+}
+
+// typeLike reports an expression that could be a type.
+func typeLike(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return !constants[e.Name]
+	case *ast.SelectorExpr:
+		return identName(e.X) != ""
+	case *ast.StarExpr:
+		return typeLike(e.X)
+	case *ast.ParenExpr:
+		return typeLike(e.X)
+	case *ast.IndexListExpr:
+		return true
+	case *ast.IndexExpr:
+		_, nested := e.X.(*ast.IndexExpr) // a[i][j] is no type
+		return !nested && typeLike(e.X) && typeLike(e.Index)
+	}
+	return typeLit(e)
+}
+
+// typeLit reports a type written out, such as []T or func(): never a value.
+func typeLit(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.StructType, *ast.InterfaceType:
+		return true
+	case *ast.ParenExpr:
+		if p, ok := e.X.(*ast.StarExpr); ok { // (*[]T)(x), (*T[int])(x); (*T)(x) may be a call through a pointer
+			_, args := typeArgs(p.X)
+			return typeLit(p.X) || args != nil && typeLike(p.X)
+		}
+		return typeLit(e.X)
+	}
+	return false
+}
+
+// constants are the predeclared identifiers that name no function and no type.
+var constants = map[string]bool{"nil": true, "true": true, "false": true, "iota": true}
+
+func (fc *file) addImport(spec *ast.ImportSpec) {
+	path := spec.Path.Value
 	if p, err := strconv.Unquote(path); err == nil {
 		path = p
 	}
@@ -206,12 +672,10 @@ func (fc *file) addImport(spec *gotreesitter.Node) {
 	}
 	fw := fc.addFramework(path)
 	name := assumedName(path)
-	if n := parser.Field(spec, fc.lang, "name"); n != nil {
-		switch n.Type(fc.lang) {
-		case "dot", "blank_identifier":
+	if spec.Name != nil {
+		if name = spec.Name.Name; name == "." || name == "_" {
 			return
 		}
-		name = fc.text(n)
 	}
 	fc.imports[name] = path
 	if fw != nil {
@@ -236,39 +700,9 @@ func assumedName(path string) string {
 	return name
 }
 
-// specs returns the spec nodes of a grouped or single declaration; grouped
-// specs may sit under a *_spec_list node.
-func (fc *file) specs(decl *gotreesitter.Node, kinds ...string) []*gotreesitter.Node {
-	var out []*gotreesitter.Node
-	parser.Walk(decl, func(n *gotreesitter.Node) bool {
-		if n == decl {
-			return true
-		}
-		t := n.Type(fc.lang)
-		for _, k := range kinds {
-			if t == k {
-				out = append(out, n)
-				return false
-			}
-		}
-		return strings.HasSuffix(t, "_spec_list")
-	})
-	return out
-}
-
-// lone is the node of a declaration's only spec: the declaration itself, or
-// the spec when it stands in parentheses, as in a longer group.
-func (fc *file) lone(decl, spec *gotreesitter.Node) *gotreesitter.Node {
-	if bytes.IndexByte(fc.src[decl.StartByte():spec.StartByte()], '(') >= 0 {
-		return spec
-	}
-	return decl
-}
-
 // base builds the symbol shared fields from the node that holds the whole
 // declaration text.
-func (fc *file) base(n *gotreesitter.Node, name string, kind parser.Kind, owner string) parser.Symbol {
-	start, end := parser.Lines(n)
+func (fc *file) base(n ast.Node, name string, kind parser.Kind, owner string) parser.Symbol {
 	content := fc.text(n)
 	return parser.Symbol{
 		Name:          name,
@@ -279,8 +713,8 @@ func (fc *file) base(n *gotreesitter.Node, name string, kind parser.Kind, owner 
 		Content:       content,
 		Signature:     strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(firstLine(content)), "{")),
 		Doc:           fc.docAbove(n),
-		StartLine:     start,
-		EndLine:       end,
+		StartLine:     fc.line(n.Pos()),
+		EndLine:       fc.line(n.End()),
 		Exported:      !fc.test && upper(name) && (owner == "" || upper(owner)),
 	}
 }
@@ -291,67 +725,52 @@ func upper(name string) bool {
 	return unicode.IsUpper(r)
 }
 
-func (fc *file) appendFunc(syms []parser.Symbol, n *gotreesitter.Node, kind parser.Kind, recv, owner string) []parser.Symbol {
-	name := fc.text(parser.Field(n, fc.lang, "name"))
+func (fc *file) appendFunc(syms []parser.Symbol, d *ast.FuncDecl, kind parser.Kind, recv, owner string) []parser.Symbol {
+	name := fc.name(d.Name)
 	if name == "" {
 		return syms
 	}
-	s := fc.base(n, name, kind, owner)
-	if body := parser.Field(n, fc.lang, "body"); body != nil {
-		s.Signature = strings.TrimSpace(string(fc.src[n.StartByte():body.StartByte()]))
+	s := fc.base(d, name, kind, owner)
+	if d.Body != nil {
+		s.Signature = strings.TrimSpace(string(fc.src[fc.off(d.Pos()):fc.off(d.Body.Pos())]))
 	}
-	s.Relations, _ = fc.relations(n, recv, owner)
+	s.Relations, _ = fc.relations(d, recv, owner)
 	return append(syms, s)
 }
 
 // receiver returns the receiver variable name and base type of a method.
-func (fc *file) receiver(n *gotreesitter.Node) (recv, owner string) {
-	var decl *gotreesitter.Node
-	parser.Walk(parser.Field(n, fc.lang, "receiver"), func(c *gotreesitter.Node) bool {
-		if c.Type(fc.lang) == "parameter_declaration" {
-			decl = c
-		}
-		return decl == nil
-	})
-	if decl == nil {
+func (fc *file) receiver(d *ast.FuncDecl) (recv, owner string) {
+	if len(d.Recv.List) == 0 {
 		return "", ""
 	}
-	recv = fc.text(parser.Field(decl, fc.lang, "name"))
-	if recv == "_" {
-		recv = ""
+	r := d.Recv.List[0]
+	if len(r.Names) > 0 && r.Names[0].Name != "_" {
+		recv = r.Names[0].Name
 	}
-	owner, _ = fc.resolveType(parser.Field(decl, fc.lang, "type"))
+	owner, _ = fc.resolveType(r.Type)
 	return recv, owner
 }
 
-func (fc *file) appendTypes(syms []parser.Symbol, decl *gotreesitter.Node) []parser.Symbol {
-	specs := fc.specs(decl, "type_spec", "type_alias")
-	for _, spec := range specs {
-		name := fc.text(parser.Field(spec, fc.lang, "name"))
+func (fc *file) appendTypes(syms []parser.Symbol, decl *ast.GenDecl) []parser.Symbol {
+	for _, sp := range decl.Specs {
+		spec := sp.(*ast.TypeSpec)
+		name := fc.name(spec.Name)
 		if name == "" {
 			continue
 		}
-		node := spec
-		if len(specs) == 1 {
-			node = fc.lone(decl, spec)
-		}
 		kind := parser.KindType
-		typ := parser.Field(spec, fc.lang, "type")
-		switch typ.Type(fc.lang) {
-		case "struct_type":
+		switch spec.Type.(type) {
+		case *ast.StructType:
 			kind = parser.KindClass
-		case "interface_type":
+		case *ast.InterfaceType:
 			kind = parser.KindInterface
 		}
-		s := fc.base(node, name, kind, "")
-		if s.Doc == "" && len(specs) == 1 { // the comment above a group of one is about it
-			s.Doc = fc.docAbove(decl)
-		}
+		s := fc.specBase(decl, spec, name, kind)
 		rels, elems := fc.relations(spec, "", "")
 		s.Relations = rels
 		var methods []parser.Symbol // no relations: the interface symbol holds its type uses once
 		for _, e := range elems {
-			m := fc.base(e, fc.text(parser.Field(e, fc.lang, "name")), parser.KindMethod, name)
+			m := fc.base(e, fc.name(e.Names[0]), parser.KindMethod, name)
 			m.Metadata = map[string]string{"interface": "true"}
 			methods = append(methods, m)
 			s.Metadata = map[string]string{"methods": strings.TrimPrefix(s.Metadata["methods"]+","+m.Name, ",")}
@@ -361,23 +780,29 @@ func (fc *file) appendTypes(syms []parser.Symbol, decl *gotreesitter.Node) []par
 	return syms
 }
 
-func (fc *file) appendValues(syms []parser.Symbol, decl *gotreesitter.Node, specKind string, kind parser.Kind) []parser.Symbol {
-	specs := fc.specs(decl, specKind)
-	for _, spec := range specs {
-		names := fc.names(spec)
-		node := spec
-		if len(specs) == 1 {
-			node = fc.lone(decl, spec)
-		}
+// specBase is base for one spec of a type, var or const declaration: the node
+// is the whole declaration, or the spec when it stands in parentheses.
+func (fc *file) specBase(decl *ast.GenDecl, spec ast.Spec, name string, kind parser.Kind) parser.Symbol {
+	if !decl.Lparen.IsValid() {
+		return fc.base(decl, name, kind, "")
+	}
+	s := fc.base(spec, name, kind, "")
+	if s.Doc == "" && len(decl.Specs) == 1 { // the comment above a group of one is about it
+		s.Doc = fc.docAbove(decl)
+	}
+	return s
+}
+
+func (fc *file) appendValues(syms []parser.Symbol, decl *ast.GenDecl, kind parser.Kind) []parser.Symbol {
+	for _, sp := range decl.Specs {
+		spec := sp.(*ast.ValueSpec)
 		rels, _ := fc.relations(spec, "", "")
-		for _, name := range names {
-			if name == "_" && len(rels) == 0 { // var _ = Describe(...) keeps its calls
+		for _, id := range spec.Names {
+			name := fc.name(id)
+			if name == "" || name == "_" && len(rels) == 0 { // var _ = Describe(...) keeps its calls
 				continue
 			}
-			s := fc.base(node, name, kind, "")
-			if s.Doc == "" && len(specs) == 1 {
-				s.Doc = fc.docAbove(decl)
-			}
+			s := fc.specBase(decl, spec, name, kind)
 			s.Relations = rels
 			syms = append(syms, s)
 		}
@@ -385,41 +810,36 @@ func (fc *file) appendValues(syms []parser.Symbol, decl *gotreesitter.Node, spec
 	return syms
 }
 
-// names lists the children of n in its "name" field: the names of a var,
-// const or field declaration.
-func (fc *file) names(n *gotreesitter.Node) []string {
-	var out []string
-	for i := 0; i < n.ChildCount(); i++ {
-		if n.FieldNameForChild(i, fc.lang) == "name" {
-			out = append(out, fc.text(n.Child(i)))
+// addFields records the names of a struct field and its router type.
+func (fc *file) addFields(f *ast.Field) {
+	fw := fc.routerType(f.Type)
+	for _, id := range f.Names {
+		name := id.Name
+		fc.fields[name] = true
+		if old, dup := fc.routerFields[name]; dup && fw != nil && old != fw {
+			fc.routerFields[name] = nil
+		} else if fw != nil {
+			fc.routerFields[name] = fw
 		}
 	}
-	return out
 }
 
 // addFieldTypes records the field types of struct type spec name. A generic
 // struct is skipped: its field typed T would read as <module>.T.
-func (fc *file) addFieldTypes(name string, spec *gotreesitter.Node) {
-	typ := parser.Field(spec, fc.lang, "type")
-	if typ == nil || typ.Type(fc.lang) != "struct_type" || parser.Field(spec, fc.lang, "type_parameters") != nil {
+func (fc *file) addFieldTypes(name string, spec *ast.TypeSpec) {
+	st, ok := spec.Type.(*ast.StructType)
+	if !ok || spec.TypeParams != nil {
 		return
 	}
 	fc.fieldTypes[name] = map[string]string{}
-	parser.Walk(typ, func(c *gotreesitter.Node) bool {
-		if c.Type(fc.lang) != "field_declaration" {
-			return true
+	for _, f := range st.Fields.List {
+		_, tqn := fc.resolveType(f.Type)
+		for _, id := range f.Names {
+			fc.fieldTypes[name][id.Name] = tqn
 		}
-		_, tqn := fc.resolveType(parser.Field(c, fc.lang, "type"))
-		for _, f := range fc.names(c) {
-			fc.fieldTypes[name][f] = tqn
-		}
-		return false // an inline struct's fields are not name's
-	})
+	}
 }
 
-// relations collects calls, type uses and embeddings under n. recv is the
-// enclosing method's receiver variable (calls on it resolve to owner), and
-// the returned nodes are its method_elem nodes when n is an interface.
 // locals returns the parameter and variable names declared inside n, and the
 // qualified type of those declared with one type only (s *T, var s T,
 // s := &T{...}, never reassigned to something else), "" for the others.
@@ -429,278 +849,386 @@ func (fc *file) addFieldTypes(name string, spec *gotreesitter.Node) {
 // shortcut: one set for the whole declaration, so a local shadows a package
 // function or an import of the same name everywhere in it, not only after its
 // declaration.
-func (fc *file) locals(n *gotreesitter.Node) (map[string]bool, map[string]string) {
+func (fc *file) locals(n ast.Node) (map[string]bool, map[string]string) {
 	out, types := map[string]bool{}, map[string]string{}
-	decls, uses := map[uint32]string{}, map[string][]uint32{} // by start byte, by name
-	var closures []*gotreesitter.Node
-	idents := func(c, typ *gotreesitter.Node) {
+	decls, uses := map[token.Pos]string{}, map[string][]token.Pos{} // by position, by name
+	var closures []*ast.FuncLit
+	declare := func(id *ast.Ident, tqn string) {
+		decls[id.Pos()] = id.Name
+		if t, ok := types[id.Name]; ok && t != tqn {
+			tqn = ""
+		}
+		out[id.Name], types[id.Name] = true, tqn
+	}
+	idents := func(es []ast.Expr, typ ast.Expr) {
 		_, tqn := fc.resolveType(typ)
-		for _, id := range parser.NamedChildren(c) {
-			if id.Type(fc.lang) == "identifier" {
-				name := fc.text(id)
-				decls[id.StartByte()] = name
-				if t, ok := types[name]; ok && t != tqn {
-					tqn = ""
-				}
-				out[name], types[name] = true, tqn
+		for _, e := range es {
+			if id, ok := e.(*ast.Ident); ok {
+				declare(id, tqn)
 			}
 		}
 	}
-	recvList := parser.Field(n, fc.lang, "receiver") // the receiver is no local: a local of its name shadows it
-	parser.Walk(n, func(c *gotreesitter.Node) bool {
-		if recvList != nil && c.StartByte() == recvList.StartByte() && c.Type(fc.lang) == "parameter_list" {
-			return false
+	// literal is the type of the only value of a declaration, nil when it has several.
+	literal := func(values []ast.Expr) ast.Expr {
+		if len(values) != 1 {
+			return nil
 		}
-		switch c.Type(fc.lang) {
-		case "function_type", "method_elem":
+		return literalType(values[0])
+	}
+	var sig *ast.FuncType // the signature of the function being entered: any other func type declares nothing
+	var visit func(c ast.Node) bool
+	visit = func(c ast.Node) bool {
+		switch c := c.(type) {
+		case *ast.FuncDecl:
+			sig = c.Type
+			if c.Recv == nil {
+				uses[c.Name.Name] = append(uses[c.Name.Name], c.Name.Pos())
+			}
+			ast.Inspect(c.Type, visit) // the receiver is no local: a local of its name shadows it
+			if c.Body != nil {
+				ast.Inspect(c.Body, visit)
+			}
 			return false
-		case "func_literal":
+		case *ast.FuncLit:
+			sig = c.Type
 			closures = append(closures, c)
-		case "identifier":
-			uses[fc.text(c)] = append(uses[fc.text(c)], c.StartByte())
-		case "parameter_declaration", "var_spec":
-			typ := parser.Field(c, fc.lang, "type")
-			if v := parser.NamedChildren(parser.Field(c, fc.lang, "value")); typ == nil && len(v) == 1 {
-				typ = fc.literalType(v[0])
+		case *ast.FuncType:
+			if c != sig {
+				return false
 			}
-			idents(c, typ)
-		case "variadic_parameter_declaration", "const_spec":
-			idents(c, nil)
-		case "short_var_declaration":
-			var typ *gotreesitter.Node
-			if v := parser.NamedChildren(parser.Field(c, fc.lang, "right")); len(v) == 1 {
-				typ = fc.literalType(v[0])
+			for _, l := range []*ast.FieldList{c.Params, c.Results} {
+				if l == nil {
+					continue
+				}
+				for _, f := range l.List {
+					_, tqn := fc.resolveType(f.Type)
+					for _, id := range f.Names {
+						declare(id, tqn)
+					}
+				}
 			}
-			idents(parser.Field(c, fc.lang, "left"), typ)
-		case "assignment_statement": // s = &Other{} or s = f(): s has no single type any more
-			left, right := parser.NamedChildren(parser.Field(c, fc.lang, "left")), parser.NamedChildren(parser.Field(c, fc.lang, "right"))
-			for i, id := range left {
-				if name := fc.text(id); id.Type(fc.lang) == "identifier" && out[name] {
+		case *ast.InterfaceType:
+			return false
+		case *ast.StructType: // a field name is no use of a variable
+			for _, f := range c.Fields.List {
+				ast.Inspect(f.Type, visit)
+			}
+			return false
+		case *ast.TypeSpec:
+			ast.Inspect(c.Type, visit)
+			return false
+		case *ast.SelectorExpr:
+			if !fc.typ[c] {
+				ast.Inspect(c.X, visit)
+			}
+			return false
+		case *ast.LabeledStmt:
+			ast.Inspect(c.Stmt, visit)
+			return false
+		case *ast.BranchStmt:
+			return false
+		case *ast.Ident:
+			if !fc.typ[c] {
+				uses[c.Name] = append(uses[c.Name], c.Pos())
+			}
+		case *ast.GenDecl:
+			fc.tok = c.Tok
+		case *ast.ValueSpec:
+			var typ ast.Expr
+			if fc.tok == token.VAR {
+				typ = cmp.Or(c.Type, literal(c.Values))
+			}
+			_, tqn := fc.resolveType(typ)
+			for _, id := range c.Names {
+				declare(id, tqn)
+			}
+		case *ast.AssignStmt:
+			if c.Tok == token.DEFINE {
+				idents(c.Lhs, literal(c.Rhs))
+				break
+			}
+			for i, l := range c.Lhs { // s = &Other{} or s = f(): s has no single type any more
+				if name := identName(l); out[name] {
 					var tqn string
-					if len(left) == len(right) {
-						_, tqn = fc.resolveType(fc.literalType(right[i]))
+					if len(c.Lhs) == len(c.Rhs) {
+						_, tqn = fc.resolveType(literalType(c.Rhs[i]))
 					}
 					if tqn != types[name] {
 						types[name] = ""
 					}
 				}
 			}
-		case "range_clause", "receive_statement":
-			idents(parser.Field(c, fc.lang, "left"), nil)
-		case "type_switch_statement":
-			idents(parser.Field(c, fc.lang, "alias"), nil)
-		}
-		return true
-	})
-	// innermost is the closure holding byte at, nil outside every closure.
-	innermost := func(at uint32) *gotreesitter.Node {
-		var in *gotreesitter.Node
-		for _, l := range closures {
-			if at >= l.StartByte() && at < l.EndByte() && (in == nil || l.StartByte() > in.StartByte()) {
-				in = l
+		case *ast.RangeStmt:
+			idents([]ast.Expr{c.Key, c.Value}, nil)
+		case *ast.CommClause:
+			if a, ok := c.Comm.(*ast.AssignStmt); ok {
+				idents(a.Lhs, nil)
 			}
 		}
-		return in
+		return true
 	}
-	own, scopes := map[string]bool{}, map[string][]*gotreesitter.Node{} // declared in the function itself, closures declaring it
-	for at, name := range decls {
-		if l := innermost(at); l == nil {
+	ast.Inspect(n, visit)
+	own, scopes := map[string]bool{}, map[string][]*ast.FuncLit{} // declared in the function itself, closures declaring it
+	for p, name := range decls {
+		if l := innermost(closures, p); l == nil {
 			own[name] = true
 		} else {
 			scopes[name] = append(scopes[name], l)
 		}
 	}
 	for name, ls := range scopes {
-		for _, u := range uses[name] {
-			if !own[name] && !slices.ContainsFunc(ls, func(l *gotreesitter.Node) bool { return u >= l.StartByte() && u < l.EndByte() }) {
-				types[name] = "" // used where no closure declares it: a package-level name
-				break
-			}
+		slices.SortFunc(ls, func(a, b *ast.FuncLit) int { return cmp.Compare(a.Pos(), b.Pos()) })
+		if !own[name] && slices.ContainsFunc(uses[name], func(u token.Pos) bool { return innermost(ls, u) == nil }) {
+			types[name] = "" // used where no closure declares it: a package-level name
 		}
 	}
 	return out, types
 }
 
-// literalType is the type node of T{...} or &T{...}, nil for anything else.
-func (fc *file) literalType(e *gotreesitter.Node) *gotreesitter.Node {
-	if e.Type(fc.lang) == "unary_expression" && fc.text(parser.Field(e, fc.lang, "operator")) == "&" {
-		e = parser.Field(e, fc.lang, "operand")
+// innermost is the last closure of ls, sorted by position, that holds p; nil
+// when none does.
+func innermost(ls []*ast.FuncLit, p token.Pos) *ast.FuncLit {
+	i, _ := slices.BinarySearchFunc(ls, p+1, func(l *ast.FuncLit, p token.Pos) int { return cmp.Compare(l.Pos(), p) })
+	for i--; i >= 0; i-- {
+		if p < ls[i].End() {
+			return ls[i]
+		}
 	}
-	if e == nil || e.Type(fc.lang) != "composite_literal" {
-		return nil
-	}
-	return parser.Field(e, fc.lang, "type")
+	return nil
 }
 
-func (fc *file) relations(n *gotreesitter.Node, recv, owner string) (rels []parser.Relation, methods []*gotreesitter.Node) {
-	add := func(kind parser.RelationKind, name, tqn string, at *gotreesitter.Node) {
+// literalType is the type of T{...} or &T{...}, nil for anything else.
+func literalType(e ast.Expr) ast.Expr {
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = u.X
+	}
+	if c, ok := e.(*ast.CompositeLit); ok {
+		return c.Type
+	}
+	return nil
+}
+
+// relations collects calls, type uses and embeddings under n. recv is the
+// enclosing method's receiver variable (calls on it resolve to owner), and
+// the returned fields are its methods when n is an interface.
+func (fc *file) relations(n ast.Node, recv, owner string) (rels []parser.Relation, methods []*ast.Field) {
+	tok := fc.tok
+	add := func(kind parser.RelationKind, name, tqn string, at ast.Node) {
 		if name == "" {
 			return
 		}
-		line, _ := parser.Lines(at)
-		rels = append(rels, parser.Relation{Kind: kind, TargetName: name, TargetQualifiedName: tqn, Line: line})
+		rels = append(rels, parser.Relation{Kind: kind, TargetName: name, TargetQualifiedName: tqn, Line: fc.line(at.Pos())})
 	}
 	fc.tparams = map[string]bool{}
-	parser.Walk(n, func(c *gotreesitter.Node) bool {
-		if c.Type(fc.lang) == "type_parameter_declaration" {
-			for i := 0; i < c.ChildCount(); i++ {
-				if c.FieldNameForChild(i, fc.lang) == "name" {
-					fc.tparams[fc.text(c.Child(i))] = true
+	var recvList *ast.FieldList // the owner, not a use of it
+	var own ast.Expr            // of a type spec: an inline interface inside it lists another type's methods
+	switch n := n.(type) {
+	case *ast.FuncDecl:
+		if recvList = n.Recv; recvList != nil {
+			ast.Inspect(recvList, func(c ast.Node) bool {
+				if id, ok := c.(*ast.Ident); ok && fc.typ[id] && id.Name != owner { // T of (s *Stack[T])
+					fc.tparams[id.Name] = true
+				}
+				return true
+			})
+		}
+	case *ast.TypeSpec:
+		own = n.Type
+	}
+	ast.Inspect(n, func(c ast.Node) bool {
+		var l *ast.FieldList
+		switch c := c.(type) {
+		case *ast.FuncType:
+			l = c.TypeParams
+		case *ast.TypeSpec:
+			l = c.TypeParams
+		}
+		if l != nil {
+			for _, f := range l.List {
+				for _, id := range f.Names {
+					fc.tparams[id.Name] = true
 				}
 			}
 		}
 		return true
 	})
-	recvList := parser.Field(n, fc.lang, "receiver") // the owner, not a use of it
-	parser.Walk(recvList, func(c *gotreesitter.Node) bool {
-		if c.Type(fc.lang) == "type_identifier" && fc.text(c) != owner { // T of (s *Stack[T])
-			fc.tparams[fc.text(c)] = true
-		}
-		return true
-	})
 	locals, localTypes := fc.locals(n)
-	own := parser.Field(n, fc.lang, "type") // of a type spec: an inline interface inside it lists another type's methods
 	// target is callTarget, then the single declared type of a local or
 	// parameter operand (s *T, var s T, s := &T{...}): s.M is <module of T>.T.M,
 	// then the field type of a struct this file declares, on the receiver or
 	// on such a local: s.f.M is <type of f>.M.
-	target := func(op *gotreesitter.Node, name string) string {
-		tqn := fc.callTarget(op, name, recv, owner, locals)
-		if t := localTypes[fc.text(op)]; tqn == "" && t != "" && op.Type(fc.lang) == "identifier" {
-			tqn = t + "." + name
+	target := func(op ast.Expr, name string) string {
+		if tqn := fc.callTarget(op, name, recv, owner, locals); tqn != "" {
+			return tqn
 		}
-		if x := parser.Field(op, fc.lang, "operand"); tqn == "" && op.Type(fc.lang) == "selector_expression" && x != nil && x.Type(fc.lang) == "identifier" {
-			st, t := "", localTypes[fc.text(x)]
-			if s := t[strings.LastIndex(t, ".")+1:]; fc.text(x) == recv && !locals[recv] {
+		switch op := op.(type) {
+		case *ast.Ident:
+			if t := localTypes[op.Name]; t != "" {
+				return t + "." + name
+			}
+		case *ast.SelectorExpr:
+			x := identName(op.X)
+			if x == "" {
+				return ""
+			}
+			st, t := "", localTypes[x]
+			if s := t[strings.LastIndex(t, ".")+1:]; x == recv && !locals[recv] {
 				st = owner
-			} else if fc.text(x) != recv && t != "" && parser.Qualify(fc.module, "", s) == t { // not the shadow's struct for the receiver's field
+			} else if x != recv && t != "" && parser.Qualify(fc.module, "", s) == t { // not the shadow's struct for the receiver's field
 				st = s
 			}
-			if ft := fc.fieldTypes[st][fc.text(parser.Field(op, fc.lang, "field"))]; ft != "" {
-				tqn = ft + "." + name
+			if ft := fc.fieldTypes[st][op.Sel.Name]; ft != "" {
+				return ft + "." + name
 			}
 		}
-		return tqn
+		return ""
 	}
-	// value records a function or method named as a value (passed,
+	// values records each function or method named as a value (passed,
 	// assigned, returned, put in a literal: mux.HandleFunc(p, s.h)) with the
 	// target a call on it would get, marked Value: only the index sees the
 	// whole package, so it tells a function from a var, const or field
 	// declared in another file. What it could never link exactly (an operand
 	// of unknown type) and what this file shows is no function are skipped.
-	var value func(e *gotreesitter.Node)
-	value = func(e *gotreesitter.Node) {
-		var name, tqn string
-		switch e.Type(fc.lang) {
-		case "expression_list", "literal_element":
-			for _, x := range parser.NamedChildren(e) {
-				value(x)
+	values := func(es []ast.Expr) {
+		for _, e := range es {
+			if kv, ok := e.(*ast.KeyValueExpr); ok { // not the field name or map key
+				e = kv.Value
 			}
-			return
-		case "keyed_element": // the value, not the field name or map key
-			value(e.NamedChild(1))
-			return
-		case "identifier":
-			if name = fc.text(e); !builtins[name] && !locals[name] && name != recv && !fc.types[name] && !fc.values[name] {
-				tqn = parser.Qualify(fc.module, "", name)
+			if fc.typ[e] { // new(T)
+				continue
 			}
-		case "selector_expression":
-			op := parser.Field(e, fc.lang, "operand")
-			if e = parser.Field(e, fc.lang, "field"); e == nil {
-				return
+			var id *ast.Ident
+			var tqn string
+			switch e := e.(type) {
+			case *ast.Ident:
+				if id = e; !builtins[id.Name] && !constants[id.Name] && !locals[id.Name] && id.Name != recv && !fc.types[id.Name] && !fc.values[id.Name] {
+					tqn = parser.Qualify(fc.module, "", id.Name)
+				}
+			case *ast.SelectorExpr:
+				if id = e.Sel; !fc.fields[id.Name] {
+					tqn = target(e.X, id.Name) // s := &server{}; HandleFunc(p, s.h)
+				}
 			}
-			if name = fc.text(e); !fc.fields[name] {
-				tqn = target(op, name) // s := &server{}; HandleFunc(p, s.h)
+			if tqn == "" || fc.name(id) == "" {
+				continue
 			}
-		}
-		if name != "" && tqn != "" {
-			line, _ := parser.Lines(e)
-			r := parser.Relation{Kind: parser.RelCall, TargetName: name, TargetQualifiedName: tqn, Line: line, Value: true}
+			r := parser.Relation{Kind: parser.RelCall, TargetName: id.Name, TargetQualifiedName: tqn, Line: fc.line(id.Pos()), Value: true}
 			rels = append(rels, r)
-			fc.valueRels[e.StartByte()] = r
+			if len(fc.routers) > 0 {
+				fc.valueRels[id.Pos()] = r
+			}
 		}
 	}
-	var visit func(c *gotreesitter.Node) bool
-	visit = func(c *gotreesitter.Node) bool {
-		switch c.Type(fc.lang) {
-		case "argument_list", "literal_value", "return_statement":
-			for _, e := range parser.NamedChildren(c) {
-				value(e)
+	var visit func(c ast.Node) bool
+	all := func(es []ast.Expr) {
+		for _, e := range es {
+			ast.Inspect(e, visit)
+		}
+	}
+	visit = func(c ast.Node) bool {
+		switch c := c.(type) {
+		case *ast.FieldList:
+			return c != recvList
+		case *ast.ReturnStmt:
+			values(c.Results)
+		case *ast.AssignStmt:
+			values(c.Rhs) // never the left side (x.f = ...)
+		case *ast.GenDecl:
+			fc.tok = c.Tok
+		case *ast.ValueSpec:
+			if fc.tok == token.VAR {
+				values(c.Values)
 			}
-		case "short_var_declaration", "assignment_statement":
-			value(parser.Field(c, fc.lang, "right")) // never the left side (x.f = ...)
-		case "var_spec":
-			value(parser.Field(c, fc.lang, "value"))
-		case "parameter_list":
-			if recvList != nil && c.StartByte() == recvList.StartByte() {
+		case *ast.Ident:
+			if fc.typ[c] {
+				if name, tqn := fc.resolveType(c); tqn != "" {
+					add(parser.RelUsesType, name, tqn, c)
+				}
+			}
+		case *ast.SelectorExpr:
+			if fc.typ[c] {
+				name, tqn := fc.resolveType(c)
+				add(parser.RelUsesType, name, tqn, c)
 				return false
 			}
-		case "type_spec", "type_alias": // skip the declared name
-			parser.Walk(parser.Field(c, fc.lang, "type_parameters"), visit)
-			parser.Walk(parser.Field(c, fc.lang, "type"), visit)
-			return false
-		case "type_identifier":
-			if name, tqn := fc.resolveType(c); tqn != "" {
-				add(parser.RelUsesType, name, tqn, c)
+		case *ast.CallExpr:
+			if len(c.Args) == 1 && typeLit(c.Fun) { // []T(x)
+				return true
 			}
-		case "call_expression":
-			fn := parser.Field(c, fc.lang, "function")
-			switch fn.Type(fc.lang) {
-			case "identifier":
-				name := fc.text(fn)
-				switch {
+			fn, targs := typeArgs(c.Fun)
+			if targs != nil && len(c.Args) == 1 && !c.Ellipsis.IsValid() && typeLike(fn) {
+				// "F[int](x)" may be a conversion; without type info it is a
+				// generic call unless F is a type declared here.
+				kind, name, tqn := fc.genericCall(fn)
+				add(kind, name, tqn, c)
+				if len(targs) > 1 || typeLit(targs[0]) { // one name may be the index k of m[k](x)
+					ast.Inspect(c.Fun, visit)
+				}
+				ast.Inspect(c.Args[0], visit)
+				return false
+			}
+			switch fn := fn.(type) {
+			case *ast.Ident:
+				switch name := fc.name(fn); {
 				case builtins[name], locals[name], name == recv: // a local or receiver func value is no package symbol
 				case fc.types[name]: // conversion to a local type
 					add(parser.RelUsesType, name, parser.Qualify(fc.module, "", name), c)
 				default:
 					add(parser.RelCall, name, parser.Qualify(fc.module, "", name), c)
 				}
-			case "selector_expression":
-				field := parser.Field(fn, fc.lang, "field")
-				name := fc.text(field)
+			case *ast.SelectorExpr:
 				// at the field: a chain split over lines is on the method name's line
-				add(parser.RelCall, name, target(parser.Field(fn, fc.lang, "operand"), name), field)
+				name := fc.name(fn.Sel)
+				add(parser.RelCall, name, target(fn.X, name), fn.Sel)
 			}
-		case "composite_literal", "type_conversion_expression":
-			t := parser.Field(c, fc.lang, "type")
-			if c.Type(fc.lang) == "type_conversion_expression" && t != nil && t.Type(fc.lang) == "generic_type" {
-				// "F[int](x)" parses as a conversion; without type info it
-				// is a generic call unless F is a type declared here.
-				kind, name, tqn := fc.genericCall(t)
-				add(kind, name, tqn, c)
-				parser.Walk(parser.Field(c, fc.lang, "operand"), visit)
-				return false
+			ast.Inspect(c.Fun, visit)
+			if c.Ellipsis.IsValid() { // f(xs...) passes a slice
+				values(c.Args[:len(c.Args)-1])
+			} else {
+				values(c.Args)
 			}
-			// The type itself is picked up by the type_identifier and
-			// qualified_type cases.
-		case "qualified_type":
-			name, tqn := fc.resolveType(c)
-			add(parser.RelUsesType, name, tqn, c)
+			all(c.Args)
 			return false
-		case "field_declaration":
-			if parser.Field(c, fc.lang, "name") == nil { // embedded
-				name, tqn := fc.resolveType(parser.Field(c, fc.lang, "type"))
-				add(parser.RelExtends, name, tqn, c)
-				return false
+		case *ast.CompositeLit:
+			if c.Type != nil {
+				ast.Inspect(c.Type, visit)
 			}
-		case "interface_type":
-			for _, e := range parser.NamedChildren(c) {
-				switch e.Type(fc.lang) {
-				case "type_elem":
-					name, tqn := fc.resolveType(e.NamedChild(0))
-					add(parser.RelExtends, name, tqn, e)
-				case "method_elem":
-					if own != nil && c.StartByte() == own.StartByte() {
-						methods = append(methods, e)
-					}
-					parser.Walk(e, visit)
+			values(c.Elts)
+			all(c.Elts)
+			return false
+		case *ast.StructType:
+			for _, f := range c.Fields.List {
+				if len(f.Names) == 0 { // embedded
+					name, tqn := fc.resolveType(f.Type)
+					add(parser.RelExtends, name, tqn, f)
+					continue
 				}
+				ast.Inspect(f.Type, visit)
+			}
+			return false
+		case *ast.InterfaceType:
+			for _, f := range c.Methods.List {
+				if len(f.Names) == 0 {
+					t := f.Type
+					for b, ok := t.(*ast.BinaryExpr); ok; b, ok = t.(*ast.BinaryExpr) { // the first of A | B
+						t = b.X
+					}
+					name, tqn := fc.resolveType(t)
+					add(parser.RelExtends, name, tqn, f)
+					continue
+				}
+				if c == own {
+					methods = append(methods, f)
+				}
+				ast.Inspect(f.Type, visit)
 			}
 			return false
 		}
 		return true
 	}
-	parser.Walk(n, visit)
+	fc.tok = tok // locals walked over the groups inside n
+	ast.Inspect(n, visit)
+	fc.tok = tok
 	return rels, methods
 }
 
@@ -708,43 +1236,43 @@ func (fc *file) relations(n *gotreesitter.Node, recv, owner string) (rels []pars
 // receiver variable, a type declared here (T.M, (*T).M, T{}.M), or an
 // import; "" when the operand's type is unknown, as for a parameter or local
 // that shadows an import.
-func (fc *file) callTarget(operand *gotreesitter.Node, name, recv, owner string, locals map[string]bool) string {
-	switch operand.Type(fc.lang) {
-	case "identifier":
-		id := fc.text(operand)
-		switch {
+func (fc *file) callTarget(operand ast.Expr, name, recv, owner string, locals map[string]bool) string {
+	switch op := operand.(type) {
+	case *ast.Ident:
+		switch id := op.Name; {
 		case locals[id]:
 			return ""
 		case recv != "" && id == recv:
 			return parser.Qualify(fc.module, owner, name)
 		case fc.types[id]:
 			return parser.Qualify(fc.module, id, name)
+		case fc.imports[id] != "":
+			return fc.imports[id] + "." + name
 		}
-		if p, ok := fc.imports[id]; ok {
-			return p + "." + name
+	case *ast.ParenExpr:
+		switch x := op.X.(type) {
+		case *ast.StarExpr:
+			return fc.callTarget(x.X, name, "", "", locals)
+		case *ast.UnaryExpr:
+			return fc.callTarget(x.X, name, "", "", locals)
 		}
-	case "parenthesized_expression":
-		if u := operand.NamedChild(0); u != nil && u.Type(fc.lang) == "unary_expression" {
-			return fc.callTarget(parser.Field(u, fc.lang, "operand"), name, "", "", locals)
-		}
-	case "composite_literal":
-		if _, tqn := fc.resolveType(parser.Field(operand, fc.lang, "type")); tqn != "" {
+	case *ast.CompositeLit:
+		if _, tqn := fc.resolveType(op.Type); tqn != "" {
 			return tqn + "." + name
 		}
 	}
 	return ""
 }
 
-// genericCall classifies "F[T](x)" / "pkg.F[T](x)": a conversion to a type
-// declared in this file, otherwise a call resolved like an identifier or
+// genericCall classifies "F[T](x)" / "pkg.F[T](x)", given F: a conversion to a
+// type declared in this file, otherwise a call resolved like an identifier or
 // an import selector.
-func (fc *file) genericCall(t *gotreesitter.Node) (parser.RelationKind, string, string) {
-	name, tqn := fc.resolveType(t)
-	inner := fc.bare(t)
+func (fc *file) genericCall(fn ast.Expr) (parser.RelationKind, string, string) {
+	name, tqn := fc.resolveType(fn)
 	switch {
-	case inner == nil || builtins[name]:
+	case builtins[name]:
 		return parser.RelUsesType, "", ""
-	case inner.Type(fc.lang) == "qualified_type":
+	case identName(bare(fn)) == "":
 		return parser.RelCall, name, tqn
 	case fc.types[name]:
 		return parser.RelUsesType, name, tqn
@@ -752,41 +1280,38 @@ func (fc *file) genericCall(t *gotreesitter.Node) (parser.RelationKind, string, 
 	return parser.RelCall, name, parser.Qualify(fc.module, "", name)
 }
 
-// bare strips pointers, generics and parentheses off a type node.
-func (fc *file) bare(t *gotreesitter.Node) *gotreesitter.Node {
-	for t != nil {
-		switch t.Type(fc.lang) {
-		case "generic_type":
-			t = parser.Field(t, fc.lang, "type")
-		case "pointer_type", "parenthesized_type", "unary_expression":
-			t = t.NamedChild(0)
+// bare strips pointers, generics and parentheses off a type.
+func bare(t ast.Expr) ast.Expr {
+	for {
+		switch x := t.(type) {
+		case *ast.IndexExpr:
+			t = x.X
+		case *ast.IndexListExpr:
+			t = x.X
+		case *ast.StarExpr:
+			t = x.X
+		case *ast.ParenExpr:
+			t = x.X
 		default:
 			return t
 		}
 	}
-	return nil
 }
 
-// resolveType returns the short name of a type node and its qualified name:
+// resolveType returns the short name of a type and its qualified name:
 // an import for pkg.T, this module for a type declared in the file, "" when
 // unknown. Pointers, generics and parentheses are stripped.
-func (fc *file) resolveType(t *gotreesitter.Node) (name, tqn string) {
-	t = fc.bare(t)
-	if t == nil {
-		return "", ""
-	}
-	switch t.Type(fc.lang) {
-	case "type_identifier":
+func (fc *file) resolveType(t ast.Expr) (name, tqn string) {
+	switch t := bare(t).(type) {
+	case *ast.Ident:
 		// Not predeclared, not a type parameter: declared in this package,
 		// in this file or another one.
-		name = fc.text(t)
-		if !builtins[name] && !fc.tparams[name] {
+		if name = fc.name(t); name != "" && !builtins[name] && !constants[name] && !fc.tparams[name] {
 			tqn = parser.Qualify(fc.module, "", name)
 		}
-	case "qualified_type":
-		name = fc.text(parser.Field(t, fc.lang, "name"))
-		if p, ok := fc.imports[fc.text(parser.Field(t, fc.lang, "package"))]; ok {
-			tqn = p + "." + name
+	case *ast.SelectorExpr:
+		if name = fc.name(t.Sel); fc.imports[identName(t.X)] != "" {
+			tqn = fc.imports[identName(t.X)] + "." + name
 		}
 	}
 	return name, tqn
@@ -794,29 +1319,44 @@ func (fc *file) resolveType(t *gotreesitter.Node) (name, tqn string) {
 
 // docAbove returns the comment block that ends on the line right above n,
 // without comment markers; "//go:" directives are dropped.
-func (fc *file) docAbove(n *gotreesitter.Node) string {
-	var lines []string
-	next := int(n.StartPoint().Row)
-	for p := n.PrevSibling(); p != nil && p.Type(fc.lang) == "comment" && int(p.EndPoint().Row) == next-1; p = p.PrevSibling() {
-		next = int(p.StartPoint().Row)
-		lines = append([]string{fc.text(p)}, lines...)
+func (fc *file) docAbove(n ast.Node) string {
+	i, _ := slices.BinarySearchFunc(fc.comments, n.Pos(), func(c *ast.Comment, p token.Pos) int { return cmp.Compare(c.Pos(), p) })
+	first, next := i, fc.off(n.Pos())
+	for ; first > 0; first-- {
+		start := fc.off(fc.comments[first-1].Pos())
+		end := start + commentLen(fc.src[start:])
+		// only a line break between them: no code, no blank line
+		if gap := fc.src[end:max(end, next)]; len(bytes.TrimSpace(gap)) > 0 || bytes.Count(gap, []byte{'\n'}) != 1 {
+			break
+		}
+		next = start
 	}
 	var out []string
-	for _, c := range lines {
-		if strings.HasPrefix(c, "/*") {
-			c = strings.TrimSuffix(strings.TrimPrefix(c, "/*"), "*/")
-			for _, l := range strings.Split(c, "\n") {
+	for _, c := range fc.comments[first:i] {
+		if strings.HasPrefix(c.Text, "/*") {
+			for _, l := range strings.Split(strings.TrimSuffix(c.Text[2:], "*/"), "\n") {
 				out = append(out, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "*")))
 			}
 			continue
 		}
-		c = strings.TrimPrefix(c, "//")
-		if strings.HasPrefix(c, "go:") {
-			continue
+		if !strings.HasPrefix(c.Text, "//go:") {
+			out = append(out, strings.TrimSpace(c.Text[2:]))
 		}
-		out = append(out, strings.TrimSpace(c))
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// commentLen is the length of the comment src starts with. Comment.End is
+// short of it in a file with CRLF line ends: the text has no carriage returns.
+func commentLen(src []byte) int {
+	mark, n := []byte("\n"), 0
+	if bytes.HasPrefix(src, []byte("/*")) {
+		mark, n = []byte("*/"), 2
+	}
+	if i := bytes.Index(src[n:], mark); i >= 0 {
+		return i + 2*n
+	}
+	return len(src)
 }
 
 func firstLine(s string) string {

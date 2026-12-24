@@ -20,7 +20,7 @@ graph LR
     ENG[engine: watch.go<br/>ForFile filter] --> REG
     IDX[index: index.go<br/>parser.Analyze per file] --> REG
     REG --> A[language analyzer<br/>golang / python / javascript /<br/>php / gdscript / web / docs]
-    A -->|all but docs| TS[ts.go<br/>pooled tree-sitter parsers]
+    A -->|all but golang and docs| TS[ts.go<br/>pooled tree-sitter parsers]
     A --> FIN[Finalize<br/>ID, QualifiedName, lines]
     FIN --> RES[index: resolve<br/>TargetID + Resolution]
     RES --> ST[store<br/>embeddings + metadata]
@@ -35,7 +35,8 @@ graph LR
 | [`store`](../store/README.md) | Stores `Symbol` values and looks them up by qualified-name suffix. |
 | [`tools`](../tools/README.md) | Parses files live for `rag_read_file_context` and for a search made before the index is ready. Compares the names in queries. |
 
-The package depends on
+Go files are parsed with `go/parser` of the standard library. For the other
+languages the package depends on
 [`gotreesitter`](https://github.com/odvcencio/gotreesitter), a tree-sitter
 runtime in pure Go with bundled grammars, so the build needs no CGO.
 
@@ -293,7 +294,8 @@ The parse has limits, because error recovery on broken input can be quadratic:
   with `not parsed: syntax errors and brackets nested N deep`. Recovery would
   return a tree without the file's declarations. The count includes brackets
   in strings and comments, so the check applies only to a file that already
-  has errors. HTML is exempt.
+  has errors. HTML is exempt. The Go analyzer applies the same limit through
+  `CheckNesting`.
 
 A raw NUL byte is parsed as a space, with offsets unchanged. The lexer would
 otherwise end the file there, although NUL is valid in a JavaScript regex or
@@ -306,8 +308,9 @@ children that start at column 0. An indented one may be a method of a class
 the error swallowed, and it would come out with the wrong owner.
 
 `Swallowed` detects a file whose declarations disappeared into an `ERROR`
-node. The Go, Python, PHP and GDScript analyzers call it when they found no
-symbol, and JavaScript has its own version. The file then fails with `syntax
+node. The Python, PHP and GDScript analyzers call it when they found no
+symbol, and JavaScript has its own version. The Go analyzer has the same rule
+for its own parser. The file then fails with `syntax
 errors left no declaration`. A broken file that still yields some symbols keeps
 them, without an error.
 
@@ -330,7 +333,7 @@ covers large sources. `normalize_test.go`,
 
 | Package | Covers | Approach |
 |---------|--------|----------|
-| [golang](golang/README.md) | Go, with HTTP routes | tree-sitter |
+| [golang](golang/README.md) | Go, with HTTP routes | `go/parser` |
 | [python](python/README.md) | Python and stubs | tree-sitter |
 | [javascript](javascript/README.md) | JS, TS, JSX, TSX, Vue components | tree-sitter |
 | [php](php/README.md) | PHP with Laravel routes and WordPress hooks, Blade | tree-sitter, line scanner for Blade |

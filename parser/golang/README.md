@@ -7,9 +7,9 @@ top-level declaration becomes a symbol that carries its calls, type uses and
 embeddings. A file that imports an HTTP router also gives one `route` symbol per
 registration call (see [Routes](#routes)).
 
-The analyzer reads the syntax tree of a single file through tree-sitter. It does
-not use `go/types`, so it works on code that does not compile, but it has no type
-information beyond what the file itself declares. When the file does not show the
+The analyzer reads the syntax tree of a single file through `go/parser` of the
+standard library. It does not use `go/types`, so it works on code that does not
+compile, but it has no type information beyond what the file itself declares. When the file does not show the
 type of an operand, the relation keeps its short name and an empty
 `TargetQualifiedName`. The [index](../../index/README.md#6-resolve) then decides
 whether that name can be linked.
@@ -27,13 +27,47 @@ whether that name can be linked.
 
 ```mermaid
 graph TD
-    A[parser.File] --> B[ParseTree go]
+    A[parser.File] --> B[go/parser<br/>a broken file in pieces]
     B --> C[Pass 1: imports, declared types,<br/>struct fields, consts, vars]
     M[modulePath: nearest go.mod<br/>at or above the dir, not above Root] --> D
     C --> D[Pass 2: one symbol per<br/>top-level declaration, with relations]
     D --> R[routes, when the file<br/>imports a router]
     R --> F[parser.Finalize]
 ```
+
+Analyzing a file allocates about 15 to 60 times its size, 2 MB for a test file
+of 60 KB. No parser and no buffer is kept for the next file.
+
+Lines and offsets are those of the file. `//line` directives are ignored, and a
+byte order mark, CRLF line ends, bytes that are not UTF-8 and NUL bytes do not
+move them.
+
+**Files with syntax errors.** `go/parser` gives up on a file whose package clause is
+broken, and an unclosed bracket takes the declarations after it along. The
+analyzer therefore cuts such a file before each `import`, `const`, `type`, `var`
+and `func` at the start of a line, and parses each piece alone. `gofmt` puts all
+top-level declarations there and nothing else, and `go/scanner` tells such a word
+from one in a raw string or a comment. In a piece with an error, only the first
+declaration counts: the rest is its body, read as something else.
+
+The analyzer then reads that declaration again by its lines. Each statement of a
+function, each entry of a `const`, `var`, `type` or `import` group, each struct field
+and each interface method starts a line that is indented one deeper than the
+declaration, and is parsed alone. So a half-typed line costs the calls of the
+statement it is in, or the entry it is in, and the others keep their symbols and
+relations. The declaration ends at the closing bracket that is indented as its first
+line, or at the end of its piece when there is none.
+
+Three breaks are repaired in the copy that is parsed: the lines git writes around a
+merge conflict are left out and both sides are read, `x.` above a line that starts
+with a keyword loses its dot, and a backquote that has no partner is dropped.
+
+An error is returned in two cases. The file then counts as failed instead of being
+indexed as empty:
+
+- It has a declaration keyword and gave no symbol (`syntax errors left no
+  declaration`).
+- It has syntax errors and brackets nested more than 1000 deep.
 
 Pass 1 collects the names that pass 2 resolves against. An import without an
 alias gets the name goimports would assume. That is the last path element, or the
@@ -268,9 +302,18 @@ type and the static file methods give a route without a relation.
 
 General:
 
-- A file with syntax errors keeps the declarations tree-sitter recovered. If it
-  recovered none, for example because an unclosed struct swallowed the rest of
-  the file, the file is reported as failed (`syntax errors left no declaration`).
+- A broken declaration is put together by its indentation. In code that is not
+  formatted with `gofmt`, declarations that do not start a line, and the entries and
+  statements after the error, may be lost. A declaration keyword typed at the start of
+  a line inside a function ends the function there.
+- An unclosed `/*` hides the rest of the file. An unclosed raw string does so when a
+  raw string with Go declarations in it stands above it.
+- An error in the first line of an interface, a struct or a group, such as a missing
+  `{`, can cost what it holds.
+- An error inside a nested block can cost the calls after it in the same outer
+  statement.
+- Syntax newer than the Go version RagCode was built with is a syntax error. It
+  costs only the declaration that uses it.
 - Methods whose receiver type cannot be read give no symbol.
 - An imported package whose real name differs from the goimports guess is not
   recognized, and calls to it have an empty target. Only the parsed file is read,
@@ -286,6 +329,9 @@ Relations:
   interface shares with its implementation asks which one is meant.
 - A conversion to a type declared in another file or package, `T(x)` or
   `pkg.T(x)`, is recorded as a `call`.
+- `m[k](x)` is written like the generic call `F[T](x)` and is recorded as a `call`
+  of `m`. For the same reason the type argument of `F[T](x)`, with one argument in
+  each pair of brackets, is not recorded as a type use.
 - A local shadows a package function, an import or the receiver across the whole
   declaration, not only after the line that declares it (`shortcut:` in `locals`).
 - A method expression `T.M` or `pkg.T.M` on a type declared in another file has an
@@ -312,6 +358,7 @@ Routes:
   `h.RegisterRoutes(apiRouter)` elsewhere, the route in `RegisterRoutes` is
   `/health` and not `/api/health`. Joining them would need the receiver's type
   from another file.
+- A chain such as `r.Group("/a").Group("/b")` is followed for 64 calls.
 - Struct fields are matched by name only. If one struct in the file has a router
   field `api`, every `x.api` counts as a router.
 
@@ -319,12 +366,12 @@ Routes:
 
 | File | Contents |
 |------|----------|
-| `golang.go` | The analyzer: imports, symbols, relations and the cached `go.mod` lookup. |
+| `golang.go` | The analyzer: parsing, imports, symbols, relations and the cached `go.mod` lookup. |
 | `routes.go` | The router table (`frameworks`), receivers, prefixes and paths. To support another router, start with an entry in that table. |
 
 ### Tests
 
-`golang_test.go` covers symbols, relations and modules, and `routes_test.go`
+`golang_test.go` covers symbols, relations, modules and broken files, and `routes_test.go`
 covers routes. `zz_verify_test.go` holds edge cases of resolution, garbage input
 and very large or deeply nested files.
 

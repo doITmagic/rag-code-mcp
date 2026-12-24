@@ -36,7 +36,7 @@ type Options struct {
 // owned lists what RagCode writes below its global directory: a directory and a
 // pattern for the names in it.
 var owned = []string{"config.yaml", "roots.json*", "bin/rag-code-mcp*", "bin/.rag-code-mcp-*", "logs/ragcode.log*",
-	"cache/update.*", "cache/llama.lock", "cache/ollama-*", "index/ragcode-" + strings.Repeat("[0-9a-f]", 16), "llama/b[0-9]*-*", "llama/.b[0-9]*", "llama/.download-*",
+	"cache/update.*", "cache/llama.lock", "cache/ollama-removed", "cache/ollama-volume-pending", "index/ragcode-" + strings.Repeat("[0-9a-f]", 16), "llama/b[0-9]*-cpu", "llama/b[0-9]*-vulkan", "llama/.b[0-9]*", "llama/.download-*",
 	"models/" + llama.ModelName + ".gguf", "models/.download-*", "run/llama-*.json"}
 
 // removeHome deletes the global directory home: all of it when it is std, the
@@ -52,7 +52,8 @@ func removeHome(home, std string) error {
 		dir := filepath.Join(home, path.Dir(o)) // not Glob: home may hold a [ or a *
 		es, _ := os.ReadDir(dir)
 		for _, e := range es {
-			if ok, _ := path.Match(path.Base(o), e.Name()); ok {
+			// only an index, a runtime and what one is unpacked in are directories
+			if ok, _ := path.Match(path.Base(o), e.Name()); ok && (!e.IsDir() || path.Dir(o) == "index" || path.Dir(o) == "llama") {
 				errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 			}
 		}

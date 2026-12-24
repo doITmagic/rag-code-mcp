@@ -122,6 +122,10 @@ func fakeLlamaServer() {
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/props", func(w http.ResponseWriter, r *http.Request) {
+		if n, _ := strconv.Atoi(os.Getenv("RAGCODE_FAKE_LOAD_MS")); time.Since(began) < time.Duration(n)*time.Millisecond {
+			http.Error(w, `{"error":{"message":"Loading model"}}`, http.StatusServiceUnavailable)
+			return
+		}
 		if auth(w, r) {
 			w.Write([]byte(`{}`))
 		}
@@ -741,6 +745,39 @@ func TestSweepDeadOwner(t *testing.T) {
 	}
 	_, err = os.Stat(rec)
 	assert.True(t, os.IsNotExist(err), "record removed")
+}
+
+// An orphan that is still loading its model answers 503: its record stays, so
+// a later sweep can end it. Without the record it would run until a reboot
+// where a child outlives its parent (Windows, macOS).
+func TestSweepKeepsTheRecordOfALoadingOrphan(t *testing.T) {
+	dir := t.TempDir()
+	port, err := freePort()
+	require.NoError(t, err)
+	cmd := exec.Command(os.Args[0], "--port", strconv.Itoa(port))
+	cmd.Env = append(os.Environ(), "RAGCODE_FAKE_LLAMA=1", "RAGCODE_FAKE_LOG=", "RAGCODE_FAKE_MODE=", "RAGCODE_FAKE_LOAD_MS=1500", "LLAMA_API_KEY=k4")
+	require.NoError(t, cmd.Start())
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+	dead := exec.Command(os.Args[0], "-test.run=^$")
+	dead.Env = append(os.Environ(), "RAGCODE_FAKE_LLAMA=", "RAGCODE_FAKE_MODE=")
+	require.NoError(t, dead.Run())
+	rec := writeRecord(t, dir, dead.Process.Pid, cmd.Process.Pid, port, "k4")
+
+	sweep(dir, &http.Client{}) // no connection yet, or 503
+	require.FileExists(t, rec, "the server still loads: the record stays")
+	require.Eventually(t, func() bool {
+		sweep(dir, &http.Client{})
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}, 10*time.Second, 200*time.Millisecond, "a later sweep ends it")
+	sweep(dir, &http.Client{})
+	assert.NoFileExists(t, rec)
 }
 
 // A server orphaned by a killed RagCode is removed when the next RagCode

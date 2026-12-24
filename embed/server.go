@@ -438,7 +438,9 @@ func (s *server) stop() {
 
 // sweep removes servers left behind by RagCode processes that were killed
 // before they could stop them. A record counts only when its owner is gone
-// and its port still answers to its key: then the pid is that server.
+// and its port still answers to its key: then the pid is that server. One that
+// gives no such answer yet (still loading the model: 503, or no connection)
+// keeps its record while the pid lives, for the next sweep to end it.
 func sweep(dir string, c *http.Client) {
 	recs, _ := filepath.Glob(filepath.Join(dir, "llama-*.json"))
 	for _, p := range recs {
@@ -453,10 +455,12 @@ func sweep(dir string, c *http.Client) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(r.Port)+"/props", nil)
+		loading := pidAlive(r.Server)
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+r.Key)
 			if res, err := c.Do(req); err == nil {
 				res.Body.Close()
+				loading = loading && res.StatusCode == http.StatusServiceUnavailable
 				if res.StatusCode == http.StatusOK && r.Server > 0 {
 					if proc, err := os.FindProcess(r.Server); err == nil {
 						_ = proc.Kill()
@@ -465,7 +469,9 @@ func sweep(dir string, c *http.Client) {
 			}
 		}
 		cancel()
-		_ = os.Remove(p)
+		if !loading {
+			_ = os.Remove(p)
+		}
 	}
 }
 

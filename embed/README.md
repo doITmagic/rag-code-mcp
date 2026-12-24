@@ -244,7 +244,8 @@ guard, each running server is recorded in `~/.ragcode/run/llama-<pid>.json`
 When an embedder is created (`NewLlama`) and again before each server start, `sweep` reads the records, skips the ones whose owner
 still runs, and for the others kills the server pid only when its port still
 answers `/props` with the recorded key (so a reused pid is never killed), then
-removes the record.
+removes the record. A server that still loads its model (503, or no connection
+yet) keeps its record while its pid lives, and the next sweep ends it.
 
 ### Request
 

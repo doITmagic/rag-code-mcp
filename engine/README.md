@@ -355,7 +355,7 @@ logs one warning per root and sets `Status.Unwatched`. The server still takes
 | a file no analyzer handles | ignored |
 | new directory | watched, and the files already in it are queued; a directory moved in sends no events for them |
 | remove or rename of a watched directory | full run |
-| `.gitignore`, `go.mod`, `tsconfig*.json` or `jsconfig.json`, at any depth | full run; these can change how other files are indexed |
+| `.gitignore`, `go.mod`, `tsconfig*.json`, `jsconfig.json`, `package.json` or `pnpm-workspace.yaml`, at any depth | full run; these can change how other files are indexed |
 | `.git/HEAD` or a branch under `.git/refs/heads` | full run |
 | `.git` created by `git init` | `.git` is watched, full run |
 | a directory that turns into a linked worktree | its watches are dropped, full run to remove its files from the index |

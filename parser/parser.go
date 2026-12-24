@@ -102,6 +102,10 @@ type File struct {
 	Root     string
 	Source   []byte
 	Language string
+	// Shared keeps what an analyzer reads once for many files (the packages of
+	// a JavaScript monorepo). The caller makes one per run, so an edited
+	// project file is seen by the next run; nil shares nothing.
+	Shared *sync.Map
 }
 
 // Analyzer turns one file into symbols. Implementations must be stateless and
@@ -110,6 +114,13 @@ type Analyzer interface {
 	Language() string
 	Extensions() []string // lower-case, with leading dot, e.g. ".py"
 	Analyze(f File) ([]Symbol, error)
+}
+
+// ProjectKeyer is an Analyzer whose relations also depend on project files
+// only it can read: ProjectKey changes when the project file f.Path changes
+// what it takes from it, "" when it takes nothing.
+type ProjectKeyer interface {
+	ProjectKey(f File) string
 }
 
 // Qualify builds the canonical qualified name. Empty parts are skipped.

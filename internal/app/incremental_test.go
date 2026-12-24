@@ -209,6 +209,56 @@ func TestModuleRename(t *testing.T) {
 	require.True(t, ok, "the unchanged package under its new import path")
 }
 
+// A package of a JavaScript monorepo that gets another name or entry point
+// moves the imports of files nobody edited, also those that reach it through
+// a re-export; a new version or dependency parses nothing again.
+func TestPackageEntryChange(t *testing.T) {
+	t.Setenv("RAGCODE_HOME", t.TempDir())
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tick := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(rel, data string) {
+		f := filepath.Join(root, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o755))
+		require.NoError(t, os.WriteFile(f, []byte(data), 0o644))
+		tick = tick.Add(time.Second)
+		require.NoError(t, os.Chtimes(f, tick, tick))
+	}
+	st := store.NewMemory()
+	run := func() index.Status {
+		s, err := index.Run(context.Background(), index.Options{Root: root, Collection: "c", Store: st, Embedder: &embed.Fake{}})
+		require.NoError(t, err)
+		return s
+	}
+	links := func() string {
+		hits, err := st.Scroll(context.Background(), "c", store.Filter{Name: "use"}, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		r := hits[0].Symbol.Relations[0]
+		return r.TargetQualifiedName + " " + r.Resolution
+	}
+	write("package.json", `{"workspaces": ["packages/*"]}`)
+	write("packages/lib/package.json", `{"name": "lib", "main": "src/one.js"}`)
+	write("packages/lib/src/one.js", "export function f() {}\n")
+	write("packages/lib/src/two.js", "export function f() {}\n")
+	write("packages/mid/package.json", `{"name": "mid"}`)
+	write("packages/mid/index.js", "export { f } from 'lib';\n")
+	write("app/use.js", "import { f } from 'mid';\nexport function use() { f(); }\n")
+	run()
+	require.Equal(t, "packages/lib/src/one.f exact", links())
+
+	write("packages/lib/package.json", `{"name": "lib", "version": "2.0.0", "main": "src/one.js", "dependencies": {"x": "1"}}`)
+	require.LessOrEqual(t, run().Total, 1, "a version and a dependency move no import")
+
+	write("packages/lib/package.json", `{"name": "lib", "main": "src/two.js"}`)
+	run()
+	require.Equal(t, "packages/lib/src/two.f exact", links())
+
+	write("packages/lib/package.json", `{"name": "other", "main": "src/two.js"}`)
+	run()
+	require.Equal(t, "lib.f ", links())
+}
+
 type countEmbedder struct {
 	embed.Fake
 	texts int

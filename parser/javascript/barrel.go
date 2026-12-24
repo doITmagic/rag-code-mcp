@@ -79,6 +79,7 @@ var barrelCache sync.Map
 type barrelEntry struct {
 	mtime time.Time
 	size  int64
+	pkgs  string // packages.sum it was resolved with: an edited package.json moves its re-exports
 	b     *barrel
 }
 
@@ -92,9 +93,9 @@ func (c *fileCtx) barrel(m string) *barrel {
 		if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 {
 			continue
 		}
-		key := c.root + "\x00" + p
+		key, pkgs := c.root+"\x00"+p, packagesOf(c.shared, c.root, path.Dir(m)).sum
 		if v, ok := barrelCache.Load(key); ok {
-			if e := v.(barrelEntry); e.size == info.Size() && e.mtime.Equal(info.ModTime()) {
+			if e := v.(barrelEntry); e.size == info.Size() && e.mtime.Equal(info.ModTime()) && e.pkgs == pkgs {
 				return e.b
 			}
 		}
@@ -102,9 +103,9 @@ func (c *fileCtx) barrel(m string) *barrel {
 			continue
 		}
 		at := time.Now()
-		b := readBarrel(c.root, m, p, ext)
+		b := readBarrel(c.shared, c.root, m, p, ext)
 		if !parser.Racy(info.ModTime(), at) {
-			barrelCache.Store(key, barrelEntry{info.ModTime(), info.Size(), b})
+			barrelCache.Store(key, barrelEntry{info.ModTime(), info.Size(), pkgs, b})
 		}
 		return b
 	}
@@ -113,7 +114,7 @@ func (c *fileCtx) barrel(m string) *barrel {
 
 // readBarrel parses the file at p (module m) with pass 1 only, imports not
 // followed, and keeps its exports. The result is read-only once stored.
-func readBarrel(root, m, p, ext string) *barrel {
+func readBarrel(shared *sync.Map, root, m, p, ext string) *barrel {
 	b := &barrel{own: map[string]bool{}, named: map[string]string{}}
 	src, err := os.ReadFile(p)
 	if err != nil {
@@ -128,7 +129,7 @@ func readBarrel(root, m, p, ext string) *barrel {
 	if tree.RootNode().HasError() && unbalanced(src) {
 		return b
 	}
-	c := newCtx(src, lang, root, m, path.Dir(m), "")
+	c := newCtx(src, lang, shared, root, m, path.Dir(m), "")
 	c.noFollow = true
 	for _, nc := range parser.NamedChildren(tree.RootNode()) {
 		c.scan(nc)

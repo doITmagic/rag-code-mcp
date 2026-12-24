@@ -133,15 +133,8 @@ type tsconfig struct {
 // "paths" (or its directory), not an inherited baseUrl; package "extends"
 // (e.g. "@tsconfig/node20") are not followed. Upgrade if a repo needs either.
 func readPaths(root, cfg string, depth int) []pathAlias {
-	p := filepath.Join(root, filepath.FromSlash(cfg))
-	if !parser.InRoot(root, p) { // also keeps a FIFO, `..` and symlinks out of the workspace from being read
-		return nil
-	}
-	if info, err := os.Stat(p); err != nil || info.Size() > 4<<20 {
-		return nil
-	}
-	raw, err := os.ReadFile(p)
-	if err != nil || depth > 4 {
+	raw := readConfig(root, cfg)
+	if raw == nil || depth > 4 {
 		return nil
 	}
 	var tc tsconfig
@@ -177,16 +170,37 @@ func readPaths(root, cfg string, depth int) []pathAlias {
 	}
 	out := make([]pathAlias, 0, len(tc.CompilerOptions.Paths))
 	for pattern, targets := range tc.CompilerOptions.Paths {
-		a := pathAlias{prefix: pattern}
-		if i := strings.Index(pattern, "*"); i >= 0 {
-			a = pathAlias{prefix: pattern[:i], suffix: pattern[i+1:], wildcard: true}
-		}
+		a := newPathAlias(pattern)
 		for _, t := range targets {
 			a.targets = append(a.targets, path.Join(base, t))
 		}
 		out = append(out, a)
 	}
 	return out
+}
+
+// newPathAlias splits a pattern at its "*".
+func newPathAlias(pattern string) pathAlias {
+	if i := strings.Index(pattern, "*"); i >= 0 {
+		return pathAlias{prefix: pattern[:i], suffix: pattern[i+1:], wildcard: true}
+	}
+	return pathAlias{prefix: pattern}
+}
+
+// readConfig reads a root-relative project file up to 4 MiB, nil when it cannot.
+func readConfig(root, cfg string) []byte {
+	p := filepath.Join(root, filepath.FromSlash(cfg))
+	if !parser.InRoot(root, p) { // also keeps a FIFO, `..` and symlinks out of the workspace from being read
+		return nil
+	}
+	if info, err := os.Stat(p); err != nil || info.Size() > 4<<20 {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 func fileExists(p string) bool {

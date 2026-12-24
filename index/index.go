@@ -134,6 +134,7 @@ type run struct {
 	named        map[string][]string // ids of the name pass, which callers are resolved against
 	prev         Status              // the status of the last run, before this one wrote its own
 	touched      bool                // the run deleted or upserted points
+	shared       sync.Map            // parser.File.Shared of this run
 	embedBytes   int                 // the byte cap of an embed text
 	vanished     []string            // files parse found deleted since the scan
 	lastProgress time.Time
@@ -562,7 +563,7 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 			return ok && e.ModTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Hash == ""
 		}
 		projects := map[string]string{}
-		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(p) }); err != nil {
+		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(r.root, p, &r.shared) }); err != nil {
 			return nil, nil, err
 		}
 		r.projectsChanged(projects)
@@ -712,7 +713,7 @@ func (r *run) parse(ctx context.Context, files []string) []parsed {
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				results <- parseOne(r.root, f, budget)
+				results <- parseOne(r.root, f, &r.shared, budget)
 			}
 		}()
 	}
@@ -755,7 +756,7 @@ func (r *run) parse(ctx context.Context, files []string) []parsed {
 	return out
 }
 
-func parseOne(root, path string, budget *semaphore.Weighted) (p parsed) {
+func parseOne(root, path string, shared *sync.Map, budget *semaphore.Weighted) (p parsed) {
 	p.path = path
 	defer func() {
 		if v := recover(); v != nil {
@@ -788,7 +789,7 @@ func parseOne(root, path string, budget *semaphore.Weighted) (p parsed) {
 	w := min(max(int64(len(src)), 1), parseBudget)
 	_ = budget.Acquire(context.Background(), w)
 	defer budget.Release(w)
-	p.syms, p.err = parser.Analyze(parser.File{Path: path, Root: root, Source: src})
+	p.syms, p.err = parser.Analyze(parser.File{Path: path, Root: root, Source: src, Shared: shared})
 	return p
 }
 

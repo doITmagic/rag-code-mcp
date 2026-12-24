@@ -25,6 +25,8 @@ Besides the file it analyzes, the package looks at other files of the workspace:
   nearest `package.json`, to resolve [aliases](#aliases). This happens once per
   script, at its first specifier that is not a relative or `/` path. The result
   is not cached between files.
+- It reads the `package.json` files of a [monorepo](#packages-of-a-monorepo). This
+  happens once per index run, through `parser.File.Shared`.
 - It parses the modules a file imports from, to follow [re-exports](#re-exports).
   These parses are cached for the whole process.
 
@@ -140,8 +142,9 @@ know. The analyzer tries each ancestor of the importing file, nearest first:
 `webui/components/chat/store.js` importing `/js/api.js` gets `webui/js/api` when
 `webui/js/api.js` exists.
 
-Package names (`react`, `@scope/pkg`), and `/` or aliased specifiers whose file
-was not found, are kept as written. They are never read from the workspace. If
+Names of packages outside the workspace (`react`), and `/`, aliased or
+[monorepo](#packages-of-a-monorepo) specifiers whose file was not found, are kept
+as written. They are never read from the workspace. If
 the workspace root has a file with the package's name, the package's module
 becomes `node_modules/<specifier>`, so that the two do not share qualified
 names.
@@ -167,6 +170,30 @@ exists. Two sources are tried in this order.
 | `~/`, `@/` | `app/`, `src/`, the project directory |
 | `~~/`, `@@/` | the project directory |
 | `#shared/` | `shared/` |
+
+### Packages of a monorepo
+
+A bare specifier that no alias explains may name a package of the workspace
+(`packages.go`). `import { distance } from '@acme/common'` then maps to the source
+of `packages/common`, and is followed through its re-exports.
+
+The packages are those of the nearest directory, from the importing file up to the
+root, that has a `pnpm-workspace.yaml` or a `package.json` with `workspaces`. Each
+directory its globs match, and the declaring directory itself, counts when it has
+a `package.json` with a `name`. A nested workspace does not see the packages of
+the one around it.
+
+The entry points of a `package.json` mostly name build output, which is not
+indexed. The first of these whose source file exists is taken:
+
+1. The targets of the matching `exports` key, in the order they are written and
+   under any condition. For the bare name, then those of `source`, `types`,
+   `module` and `main`. A target in `dist`, `build`, `lib`, `out`, `es`, `esm` or
+   `cjs` stands for the same path in `src`.
+2. For the bare name `src/index`. For a subpath, `pkg/sub`, the file `sub` or
+   `src/sub`.
+3. A target in `lib`, `out`, `es`, `esm` or `cjs` itself, then `index`, then a
+   declaration file.
 
 ### Re-exports
 
@@ -199,7 +226,8 @@ Limits of the search:
   file itself may not be a symlink.
 - The cache is keyed by root and path and checked against mtime and size. A file
   read within 2 seconds of its mtime is not cached (`parser.Racy`), because a
-  second write could leave the mtime unchanged.
+  second write could leave the mtime unchanged. It is also read again when the
+  packages of its monorepo changed.
 
 ## Symbols extracted
 
@@ -226,8 +254,9 @@ declares, that declaration becomes exported and no second symbol is made.
 [Browser globals](#browser-globals) have one exception.
 
 - Importers know a default export only as `default`, so the declaration is
-  qualified `<module>.default` whatever its local name. An anonymous one is also
-  named `default`.
+  qualified `<module>.default` whatever its local name, and its members
+  `<module>.default.<member>`. `Name` and `Owner` keep the local name, by which the
+  [tools](../../tools/README.md) find it. An anonymous one is also named `default`.
 - The component name is the file stem in PascalCase, for `.js` and `.ts` files too.
 - `Exported` is true for `export` declarations and for names in `export { }`,
   `module.exports = ...`, `exports.x = name` and `window.x = name`. Methods
@@ -379,6 +408,13 @@ components (`<router-view>`) and of Nuxt auto-imports.
 - The module of `types.d.ts` is `types.d`, while `import './types'` names
   `types`. The [index](../../index/README.md) links the two for top-level names,
   not for the members of a class.
+- In the globs of a workspace, `{a,b}` is not expanded, and hidden, symlinked,
+  `node_modules`, `vendor`, `target`, `build` and `dist` directories are not
+  entered. The globs of one workspace visit at most 20,000 directories.
+- A package whose entry has another name in the source than in the build
+  (`dist/index.js` from `src/main.ts`) resolves only when a field names the source.
+- `imports` of a `package.json` (`#internal`) and a package that imports itself
+  outside a monorepo are not resolved.
 - Package `extends` (`@tsconfig/node20`), an inherited `baseUrl` and the
   `references` of a tsconfig are not followed.
 - Editing a barrel, or an object literal whose members are re-exported, does not
@@ -420,12 +456,14 @@ components (`<router-view>`) and of Nuxt auto-imports.
 | `javascript.go` | The analyzer: grammar choice, the bracket check, Vue blocks and templates, wrappers, the two passes, specifier and name resolution. |
 | `barrel.go` | Re-exports: reads an imported module with pass 1 only and maps a name to the module that declares it. |
 | `alias.go` | Aliases: finds and reads the config, applies `paths` and the conventions. |
+| `packages.go` | Packages of a monorepo: reads the workspace globs and the `package.json` files, maps a package name to its source. |
 
 ### Tests
 
 | File | Covers |
 |------|--------|
 | `javascript_test.go` | Imports, exports, TypeScript, Vue scripts, aliases, re-exports |
+| `packages_test.go` | Packages of a monorepo |
 | `vue_template_test.go` | Relations of a Vue `<template>` |
 | `browser_test.go` | Classic scripts, wrappers, `window.f` |
 | `zz_verify_test.go` | Mixed cases: JSX, CommonJS, `defineComponent`, broken input, concurrency |

@@ -40,9 +40,9 @@ type Response struct {
 
 // IndexInfo summarizes the workspace index state inside a response.
 type IndexInfo struct {
-	State   string `json:"state"` // not_indexed|queued|indexing|done|failed
-	Done    int    `json:"done"`
-	Total   int    `json:"total"`
+	State   string `json:"state"`          // not_indexed|queued|indexing|done|failed
+	Done    int    `json:"done,omitempty"` // files of the run; only while it is not done
+	Total   int    `json:"total,omitempty"`
 	Branch  string `json:"branch,omitempty"`
 	Age     string `json:"age,omitempty"` // time since the last finished run
 	Error   string `json:"error,omitempty"`
@@ -55,7 +55,7 @@ type tools struct {
 	cfg      config.Config
 	version  string
 	started  time.Time
-	releases string // GitHub latest-release URL; tests point it at a local server
+	releases string // GitHub release URL of this version (update.Source); tests point it at a local server
 	http     *http.Client
 
 	refreshing atomic.Bool    // a background release check is running
@@ -65,19 +65,19 @@ type tools struct {
 // Register adds every rag_* tool to server.
 func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version string, startedAt time.Time) {
 	t := &tools{e: e, cfg: cfg, version: version, started: startedAt,
-		releases: update.GitHubLatest,
+		releases: update.Source(version),
 		http:     http.DefaultClient}
 	t.register(server)
 }
 
 func (t *tools) register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."}, t.search)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line."}, t.findUsages)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included."}, t.findUsages)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function as a tree, up to depth 4."}, t.callHierarchy)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_list_package_exports", Description: "The exported symbols of a package or module, grouped by kind."}, t.listExports)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_read_file_context", Description: "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."}, t.readFile)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."}, t.indexWorkspace)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, uptime, Ollama reachability, update availability, registered languages and known workspaces."}, t.serverInfo)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, uptime, embedder state, update availability, registered languages and known workspaces."}, t.serverInfo)
 }
 
 // ---- responses ----
@@ -108,11 +108,13 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	if update.Replaced() {
 		r.Message = strings.TrimPrefix(r.Message+"; "+update.RestartNote, "; ")
 	}
-	b, err := json.Marshal(r)
-	if err != nil {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // an agent reads this: \u003c for every < costs 6 characters
+	if err := enc.Encode(r); err != nil {
 		return fail("cannot encode the response: " + err.Error())
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(b.String(), "\n")}}}, nil, nil
 }
 
 // fail is a tool error: one actionable sentence, IsError set.
@@ -135,6 +137,9 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 		info.State = "not_indexed"
 	default:
 		info.State = s.Phase
+		if s.Phase == "done" {
+			info.Done, info.Total = 0, 0
+		}
 	}
 	if s.Unwatched != "" {
 		info.Watch = "off (" + s.Unwatched + "): run rag_index_workspace after editing files"
@@ -184,9 +189,9 @@ func (t *tools) resolveRoot(ctx context.Context, req *mcp.CallToolRequest, root 
 	return t.e.Workspace(root)
 }
 
-// open resolves the root and checks the dependencies. The result is nil when
-// the tool can go on; otherwise it is the answer to return.
-func (t *tools) open(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
+// resolve is the part of open that every tool shares: the workspace for root,
+// or the answer to return.
+func (t *tools) resolve(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
 	w, err := t.resolveRoot(ctx, req, root)
 	if err != nil {
 		res, _, _ := fail(err.Error())
@@ -194,6 +199,25 @@ func (t *tools) open(ctx context.Context, req *mcp.CallToolRequest, root string)
 	}
 	if err := ctx.Err(); err != nil {
 		res, _, _ := fail(err.Error())
+		return nil, res
+	}
+	return w, nil
+}
+
+// openLookup is open for the tools that read the index and embed nothing
+// (usages, call hierarchy, package exports): they never wait for the embedder,
+// which may be downloading its model, loading it or short of memory. A missing
+// index comes back from the first read as not_indexed.
+func (t *tools) openLookup(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
+	return t.resolve(ctx, req, root)
+}
+
+// open resolves the root and checks the dependencies of a search: the embedder
+// answers at once, or says that it is downloading, low on memory or down. The
+// result is nil when the tool can go on; otherwise it is the answer to return.
+func (t *tools) open(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
+	w, res := t.resolve(ctx, req, root)
+	if res != nil {
 		return nil, res
 	}
 	if ok, msg := w.Ready(ctx); !ok && msg != engine.ErrNotIndexed.Error() {
@@ -229,7 +253,22 @@ func storeErr(ctx context.Context, w *engine.Workspace, err error) (*mcp.CallToo
 	if errors.Is(err, embed.ErrLowMemory) {
 		return reply("low_memory", err.Error(), nil, w)
 	}
-	return reply("dependency_down", err.Error()+": check that Ollama is running (rag_server_info)", nil, w)
+	if errors.Is(err, embed.ErrFetching) {
+		return reply("dependency_down", engine.FetchingMsg, nil, w)
+	}
+	return reply("dependency_down", err.Error()+": see the embedder state in rag_server_info", nil, w)
+}
+
+// lookupErr is storeErr for the tools that embed nothing: a failure there is
+// the index store's, not the embedder's.
+func lookupErr(ctx context.Context, w *engine.Workspace, err error) (*mcp.CallToolResult, any, error) {
+	if cerr := ctx.Err(); cerr != nil {
+		return fail(cerr.Error())
+	}
+	if errors.Is(err, engine.ErrNotIndexed) {
+		return notIndexed(w)
+	}
+	return reply("dependency_down", fmt.Sprintf("index store unavailable (%v)", err), nil, w)
 }
 
 // insideRoot resolves p (absolute or relative to root, symlinks followed like
@@ -312,13 +351,20 @@ func readLines(root, path string) []string {
 	return strings.Split(string(data), "\n")
 }
 
-// capLines keeps the first n lines of s.
+// capLines keeps the first n lines of s, each cut at maxLineBytes.
 func capLines(s string, n int) string {
 	lines := strings.SplitN(s, "\n", n+1)
-	if len(lines) <= n {
-		return s
+	more := len(lines) > n
+	if more {
+		lines = lines[:n]
 	}
-	return strings.Join(lines[:n], "\n") + "\n… (truncated)"
+	for i, l := range lines {
+		lines[i] = capLine(l)
+	}
+	if more {
+		lines = append(lines, "… (truncated)")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func isTestFile(path string) bool {

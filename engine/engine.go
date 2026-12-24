@@ -163,6 +163,9 @@ type Engine struct {
 	rootsMu sync.Mutex        // with roots.json.lock across processes: held across the roots.json rewrite
 }
 
+// Embedder is the embedder the engine was built with, for status output.
+func (e *Engine) Embedder() embed.Embedder { return e.embed }
+
 // New returns an engine. log may be nil.
 func New(cfg config.Config, st store.Store, em embed.Embedder, log *slog.Logger) *Engine {
 	if log == nil {
@@ -196,6 +199,7 @@ func (e *Engine) Workspace(root string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	os.Remove(missingMark(real)) // in use, so not missing: a drive mounted after the server started
 	e.mu.Lock()
 	_, seen := e.ws[real]
 	e.mu.Unlock()
@@ -461,6 +465,17 @@ func ReadRoots() ([]string, error) {
 }
 
 func (e *Engine) registerRoot(root string) error {
+	return e.editRoots(func(roots []string) []string {
+		if slices.Contains(roots, root) {
+			return roots
+		}
+		return append(roots, root)
+	})
+}
+
+// editRoots rewrites roots.json with what edit returns, when that has another
+// length.
+func (e *Engine) editRoots(edit func([]string) []string) error {
 	e.rootsMu.Lock()
 	defer e.rootsMu.Unlock()
 	// Other server processes rewrite the file too: without the file lock, two
@@ -488,13 +503,42 @@ func (e *Engine) registerRoot(root string) error {
 		}
 		e.log.Warn("engine: roots.json unreadable, kept as roots.json.bad", "err", err)
 	}
-	if slices.Contains(roots, root) {
+	n := len(roots)
+	if roots = edit(roots); len(roots) == n {
 		return nil
 	}
-	roots = append(roots, root)
 	slices.Sort(roots)
 	data, _ := json.MarshalIndent(roots, "", "  ")
 	return index.WriteAtomic(rootsPath(), data)
+}
+
+// forgetAfter is how long a known root may be missing before its index is
+// deleted. The index is a cache a later visit rebuilds, so the time only has
+// to outlast a drive that is unplugged or not mounted for a while.
+const forgetAfter = 30 * 24 * time.Hour
+
+// missingMark is the file whose mtime says since when root is missing.
+func missingMark(root string) string { return filepath.Join(index.Dir(root), "missing") }
+
+// forgetRoot marks a root that is not on disk as missing, and deletes its
+// index once the mark is older than forgetAfter. It reports whether the root
+// is to leave roots.json.
+func forgetRoot(root string) bool {
+	mark := missingMark(root)
+	fi, err := os.Stat(mark)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Dir(mark)); errors.Is(err, os.ErrNotExist) {
+			return true // never indexed: nothing to keep it for
+		}
+		_ = os.WriteFile(mark, nil, 0o644) // on failure the next start tries again
+		return false
+	}
+	if err != nil || time.Since(fi.ModTime()) < forgetAfter {
+		return false
+	}
+	// Windows keeps a file another server holds open: the root stays listed
+	// and the next start tries again.
+	return os.RemoveAll(filepath.Dir(mark)) == nil
 }
 
 // Resume opens every known root that still exists and, when auto_index is on,
@@ -506,9 +550,31 @@ func (e *Engine) Resume(ctx context.Context) {
 	if err != nil {
 		e.log.Warn("engine: roots.json unreadable, no known root resumed", "err", err)
 	}
+	var missing, forgotten []string
+	defer func() {
+		if len(missing) > 0 { // one line for all: an IDE may start hundreds of servers a day
+			e.log.Info("engine: known roots not on disk", "roots", missing)
+		}
+		if len(forgotten) > 0 {
+			e.log.Info("engine: roots not on disk for "+forgetAfter.String()+", index deleted", "roots", forgotten)
+			if err := e.editRoots(func(rs []string) []string {
+				return slices.DeleteFunc(rs, func(r string) bool { return slices.Contains(forgotten, r) })
+			}); err != nil {
+				e.log.Warn("engine: cannot update roots.json", "err", err)
+			}
+		}
+	}()
 	for _, root := range roots {
 		if ctx.Err() != nil {
 			return
+		}
+		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+			if forgetRoot(root) {
+				forgotten = append(forgotten, root)
+			} else {
+				missing = append(missing, root)
+			}
+			continue
 		}
 		w, err := e.Workspace(root)
 		if errors.Is(err, ErrClosed) {
@@ -571,7 +637,10 @@ const (
 // when idle; false once Close has begun. A request that is not explicit (the
 // watcher, a tool call on a missing index) is dropped while w.refuse covers
 // its kind: it would walk the whole tree only to be refused again (max_files),
-// or the index belongs to a newer RagCode (index.ErrNewerFormat).
+// or the index belongs to a newer RagCode (index.ErrNewerFormat). An explicit
+// request also cuts the armed retry timer (failure backoff or lock wait), so
+// it starts at once: the user acts after fixing the cause and must not wait.
+// The other requests wait the timer out.
 func (e *Engine) enqueue(w *Workspace, kind queueKind, files, deleted []string, explicit bool) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -581,6 +650,12 @@ func (e *Engine) enqueue(w *Workspace, kind queueKind, files, deleted []string, 
 	if !e.closed {
 		w.fails = 0 // a new request gets a fresh backoff
 		e.merge(w, kind, files, deleted)
+		if explicit && w.retry != nil {
+			// A timer that already fired waits for e.mu: its func then finds
+			// retry nil, and kick is guarded by running and queued.
+			w.retry.Stop()
+			w.retry = nil
+		}
 		e.kick(w)
 	}
 	return !e.closed
@@ -770,7 +845,7 @@ func (e *Engine) runJobs(w *Workspace) {
 
 func (e *Engine) runOne(w *Workspace, kind queueKind, files, deleted []string) (index.Status, error) {
 	o := index.Options{Root: w.Root, Collection: w.Collection, Store: e.store, Embedder: e.embed,
-		Recreate: kind == kindRecreate, Exclude: e.cfg.ExcludePatterns, MaxFiles: e.cfg.MaxFiles, Log: e.log, Progress: func(s index.Status) {
+		Recreate: kind == kindRecreate, Exclude: e.cfg.ExcludePatterns, MaxFiles: e.cfg.MaxFiles, EmbedTokens: e.cfg.EmbedMaxTokens, Log: e.log, Progress: func(s index.Status) {
 			e.mu.Lock()
 			w.status = s
 			e.mu.Unlock()

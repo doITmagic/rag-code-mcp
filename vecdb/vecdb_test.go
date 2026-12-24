@@ -1,6 +1,7 @@
 package vecdb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -163,6 +164,56 @@ func TestCollections(t *testing.T) {
 	assert.FileExists(t, d.Path("c"), "drop keeps the file (Windows cannot delete an open one)")
 	assert.ErrorIs(t, d.Drop(ctx, "c"), ErrNotFound)
 	assert.ErrorIs(t, d.Upsert(ctx, "c", []Point{pt("a", make([]float32, 8), nil)}), ErrNotFound)
+}
+
+// An emptied collection gives its space back: a recreated or dropped index of
+// a large repository would otherwise keep its size on disk for good.
+func TestEmptiedCollectionShrinks(t *testing.T) {
+	for name, empty := range map[string]func(d *DB) error{
+		"drop":     func(d *DB) error { return d.Drop(ctx, "c") },
+		"recreate": func(d *DB) error { _, err := d.Ensure(ctx, "c", 3); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := New(t.TempDir())
+			defer d.Close()
+			_, err := d.Ensure(ctx, "c", 2)
+			require.NoError(t, err)
+			var ps []Point
+			for i := range 200 {
+				ps = append(ps, Point{ID: fmt.Sprint(i), Vector: []float32{1, 0}, Payload: bytes.Repeat([]byte("x"), 10_000)})
+			}
+			require.NoError(t, d.Upsert(ctx, "c", ps))
+			size := func() (n int64) {
+				for _, suffix := range []string{"", "-wal"} {
+					if fi, err := os.Stat(d.Path("c") + suffix); err == nil {
+						n += fi.Size()
+					}
+				}
+				return n
+			}
+			require.Greater(t, size(), int64(2_000_000))
+			require.NoError(t, empty(d))
+			assert.Less(t, size(), int64(200_000))
+			_, err = d.Ensure(ctx, "c", 3)
+			require.NoError(t, err)
+			require.NoError(t, d.Upsert(ctx, "c", []Point{pt("a", []float32{1, 0, 0}, nil)}), "still usable")
+		})
+	}
+}
+
+func TestPointsAndAfter(t *testing.T) {
+	d, c := seeded(t)
+	ps, err := d.Points(ctx, c, Cond{{Field: "kind", Values: []string{"method"}}})
+	require.NoError(t, err)
+	assert.Equal(t, []Point{{ID: "a", Vector: []float32{1, 0}, Payload: []byte("payload-a")}, {ID: "b", Vector: []float32{0, 1}, Payload: []byte("payload-b")}}, ps)
+	hits, err := d.Scan(ctx, c, Cond{{After: "a"}}, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b", "c"}, ids(hits))
+	hits, err = d.Scan(ctx, c, Cond{{After: "a"}, {Field: "kind", Values: []string{"method"}}}, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b"}, ids(hits))
+	_, err = d.Points(ctx, "none", nil)
+	assert.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestVectorSizeMismatch(t *testing.T) {

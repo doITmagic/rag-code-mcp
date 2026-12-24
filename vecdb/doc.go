@@ -13,9 +13,8 @@
 //     committed write, writers wait for each other (busy timeout);
 //   - nothing is cached in the process beyond SQLite's page cache.
 //
-// Limits: search is exact (every candidate is scored), which stays in the
-// tens of milliseconds up to about 100,000 points of 768 dimensions; there
-// is no approximate index. Filters are exact keyword matches on fields.
+// Limits: search is exact (every candidate is scored), about 0.2 s at 100,000
+// points of 768 dimensions; there is no approximate index. Filters are exact keyword matches on fields.
 //
 // The package imports nothing from the rest of this module, so it can move
 // to its own repository unchanged.

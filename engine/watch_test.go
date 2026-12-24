@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -193,7 +194,8 @@ func TestWatcherRestartRetried(t *testing.T) {
 }
 
 // Only a full walk applies ignore rules to files already indexed (or newly
-// eligible): a .gitignore edit, at any depth, queues one.
+// eligible) and compares the project files: an edit of a .gitignore, a go.mod
+// or a tsconfig.json, at any depth, queues one.
 func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.WatchEnabled = true
@@ -206,7 +208,7 @@ func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	w, err := e.Workspace(root)
 	require.NoError(t, err)
 	require.NotNil(t, w.watch)
-	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore")} {
+	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore"), "go.mod", filepath.Join("sub", "tsconfig.json")} {
 		n := len(rec.snapshot())
 		writeFile(t, filepath.Join(root, p), "local.json\n")
 		require.Eventually(t, func() bool {
@@ -459,7 +461,45 @@ func TestWatcherRefUpdateQueuesOneFullRun(t *testing.T) {
 	require.Eventually(t, func() bool { return fullRuns(rec) > n }, 2*time.Second, 10*time.Millisecond)
 	time.Sleep(500 * time.Millisecond)
 	assert.Equal(t, n+1, fullRuns(rec))
+
+	// A fetch, a tag or a stash moves no file of the working tree.
+	for _, ref := range []string{"remotes/origin/main", "tags/v1", "stash"} {
+		writeFile(t, filepath.Join(root, ".git", "refs", filepath.FromSlash(ref)), "ccc\n")
+	}
+	time.Sleep(500 * time.Millisecond)
+	assert.Equal(t, n+1, fullRuns(rec))
 }
+
+// On Windows adding a watch waits for the goroutine that delivers the events:
+// they are taken from it also while nobody handles them, in order, and past
+// maxNotes they turn into one overflow.
+func TestPumpNeverBlocksTheSender(t *testing.T) {
+	events, errs := make(chan fsnotify.Event), make(chan error)
+	out := pump(events, errs)
+	send := func(from, to int) {
+		for i := from; i < to; i++ {
+			select {
+			case events <- fsnotify.Event{Name: strconv.Itoa(i)}:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("event %d not taken", i)
+			}
+		}
+	}
+	send(0, 5000)
+	errs <- errors.New("x")
+	for i := range 5000 {
+		require.Equal(t, strconv.Itoa(i), (<-out).ev.Name)
+	}
+	require.EqualError(t, (<-out).err, "x")
+
+	send(0, maxNotes+3)
+	require.ErrorIs(t, (<-out).err, fsnotify.ErrEventOverflow)
+	require.Equal(t, strconv.Itoa(maxNotes+1), (<-out).ev.Name)
+	close(events)
+	for range out { // what is left may be dropped, but it ends
+	}
+}
+
 func TestWatcherStartFailureWarnedOnce(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.WatchEnabled = true

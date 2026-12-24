@@ -3,10 +3,12 @@ package tools
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -24,7 +26,7 @@ const (
 
 // ReadInput is the input of rag_read_file_context.
 type ReadInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	FilePath      string `json:"file_path" jsonschema:"File to read, absolute or relative to the root."`
 	Symbol        string `json:"symbol,omitempty" jsonschema:"Return only this symbol (name or qualified name) with its relations."`
 	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line to return (1-based)."`
@@ -40,6 +42,19 @@ type Outline struct {
 	EndLine       int    `json:"end_line"`
 	Signature     string `json:"signature,omitempty"`
 	Exported      bool   `json:"exported"`
+}
+
+// SymbolContext is one symbol read with its code.
+type SymbolContext struct {
+	QualifiedName string            `json:"qualified_name"`
+	Kind          string            `json:"kind"`
+	StartLine     int               `json:"start_line"`
+	EndLine       int               `json:"end_line"`
+	Signature     string            `json:"signature,omitempty"`
+	Doc           string            `json:"doc,omitempty"`
+	Content       string            `json:"content"`
+	Relations     []string          `json:"relations,omitempty"` // "call pkg.F": each kind and target once
+	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 
 func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadInput) (*mcp.CallToolResult, any, error) {
@@ -62,7 +77,7 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 	case in.EndLine > 0 && in.EndLine < max(in.StartLine, 1):
 		return fail(fmt.Sprintf("end_line %d is before start_line %d", in.EndLine, max(in.StartLine, 1)))
 	}
-	ranged := in.StartLine > 0 || in.EndLine > 0
+	ranged := in.Symbol == "" && (in.StartLine > 0 || in.EndLine > 0) // a symbol has its own lines
 	big := info.Size() > maxReadSize
 	if big && !ranged {
 		return fail(fmt.Sprintf("%s is %d bytes, over the 8 MiB limit; pass start_line and end_line", path, info.Size()))
@@ -109,7 +124,7 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 	if why == "no analyzer" && bytes.IndexByte(head, 0) >= 0 {
 		why = "binary"
 	}
-	if why != "" && why != "no analyzer" {
+	if why != "" && (why != "no analyzer" || in.Symbol != "") {
 		if in.Symbol != "" {
 			return fail(fmt.Sprintf("%s is not parsed (%s); pass start_line and end_line", path, why))
 		}
@@ -129,22 +144,26 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["language"] = syms[0].Language
 	}
 	if in.Symbol != "" {
-		var found []parser.Symbol
+		var found []SymbolContext
 		for _, s := range syms {
-			if s.Name == in.Symbol || parser.MatchQualified(s.QualifiedName, in.Symbol) {
-				found = append(found, s)
+			if s.Name != in.Symbol && !parser.MatchQualified(s.QualifiedName, in.Symbol) {
+				continue
 			}
+			lines := strings.Split(s.Content, "\n")
+			for i, l := range lines { // a symbol's content can hold a minified line too
+				lines[i] = capLine(l)
+			}
+			c := SymbolContext{QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine, EndLine: s.EndLine,
+				Signature: clip(s.Signature, maxSigBytes), Doc: s.Doc, Content: strings.Join(lines, "\n"), Metadata: s.Metadata}
+			for _, r := range s.Relations {
+				if rel := string(r.Kind) + " " + cmp.Or(r.TargetQualifiedName, r.TargetName); !slices.Contains(c.Relations, rel) {
+					c.Relations = append(c.Relations, rel)
+				}
+			}
+			found = append(found, c)
 		}
 		if len(found) == 0 {
 			return fail(fmt.Sprintf("no symbol %q in %s; call without symbol for the outline", in.Symbol, path))
-		}
-		for i := range found { // a symbol's content can hold a minified line too
-			lines := strings.Split(found[i].Content, "\n")
-			for j, l := range lines {
-				lines[j] = capLine(l)
-			}
-			found[i].Content = strings.Join(lines, "\n")
-			found[i].Signature = clip(found[i].Signature, maxSigBytes)
 		}
 		data["symbols"] = found
 		return answer("ok", fmt.Sprintf("%d symbols named %q", len(found), in.Symbol), data, w, false)

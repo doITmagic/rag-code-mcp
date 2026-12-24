@@ -76,6 +76,24 @@ func (s *SQLite) DeleteByFile(ctx context.Context, collection, filePath string) 
 	return mapErr(s.db.Delete(ctx, collection, vecdb.Cond{{Field: "file_path", Values: []string{filePath}}}))
 }
 
+func (s *SQLite) ByFile(ctx context.Context, collection, filePath string) ([]Item, error) {
+	if filePath == "" {
+		return nil, errEmptyPath
+	}
+	ps, err := s.db.Points(ctx, collection, vecdb.Cond{{Field: "file_path", Values: []string{filePath}}})
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := make([]Item, len(ps))
+	for i, p := range ps {
+		out[i].Vector = p.Vector
+		if err := json.Unmarshal(p.Payload, &out[i].Symbol); err != nil {
+			return nil, fmt.Errorf("store: point %s: %w", p.ID, err)
+		}
+	}
+	return out, nil
+}
+
 func (s *SQLite) Search(ctx context.Context, collection string, vector []float32, f Filter, limit int) ([]Hit, error) {
 	hs, err := s.db.Search(ctx, collection, vector, cond(f), limit)
 	if err != nil {
@@ -154,31 +172,35 @@ func cond(f Filter) vecdb.Cond {
 			c = append(c, vecdb.Match{Field: field, Values: vals})
 		}
 	}
+	// From the fewest points to the most: vecdb starts from the first one.
 	addAll("id", f.IDs)
-	add("language", f.Language)
-	add("file_path", f.FilePath)
-	if f.PathPrefix != "" {
-		add("dir_parts", filepath.Clean(f.PathPrefix))
-	}
-	add("name", f.Name)
 	add("qualified_name", f.QualifiedName)
 	if f.QualifiedSuffix != "" {
 		// A suffix that normalizes to "" matches nothing (parser.MatchQualified):
 		// qn_suffixes never holds "".
 		c = append(c, vecdb.Match{Field: "qn_suffixes", Values: []string{parser.Normalize(f.QualifiedSuffix)}})
 	}
+	add("file_path", f.FilePath)
+	addAll("rel_target_id", f.TargetIDs)
+	addAll("rel_target_qualified_name", f.TargetQualifiedNames)
+	add("name", f.Name)
+	addAll("rel_target_name", f.TargetNames)
+	addAll("rel_target_owner", f.TargetOwners)
 	add("module", f.Module)
+	if f.PathPrefix != "" {
+		add("dir_parts", filepath.Clean(f.PathPrefix))
+	}
 	if len(f.Kinds) > 0 {
 		kinds := make([]string, len(f.Kinds))
 		for i, k := range f.Kinds {
 			kinds[i] = string(k)
 		}
-		c = append(c, vecdb.Match{Field: "kind", Values: kinds})
+		addAll("kind", kinds)
 	}
-	addAll("rel_target_id", f.TargetIDs)
-	addAll("rel_target_qualified_name", f.TargetQualifiedNames)
-	addAll("rel_target_name", f.TargetNames)
-	addAll("rel_target_owner", f.TargetOwners)
+	add("language", f.Language)
+	if f.AfterID != "" {
+		c = append(c, vecdb.Match{After: f.AfterID})
+	}
 	return c
 }
 

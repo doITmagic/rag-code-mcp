@@ -316,7 +316,9 @@ literal's values are not walked, its methods own their calls.
 - Re-exports are read from the imported file when an importer is parsed:
   editing a barrel (`index.ts`) does not re-parse the files that import
   through it, so their targets stay stale until they change or are
-  re-indexed (as for Python `__init__.py`). `export * as ns from './x'` is
+  re-indexed (as for Python `__init__.py`). In the same way a new `lib.ts`
+  beside an existing `lib/index.ts` takes over `./lib` only in the files
+  parsed after it. `export * as ns from './x'` is
   not followed, and CommonJS `exports.x` / `module.exports` re-exports are
   not followed.
 - Members of an exported object literal are followed one level only

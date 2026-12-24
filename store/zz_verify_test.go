@@ -129,6 +129,66 @@ func TestVerifyScrollPaging(t *testing.T) {
 	})
 }
 
+// Filter.AfterID gives the next page: together the pages hold every match
+// once, in id order, also past MaxScroll.
+func TestScrollAfterID(t *testing.T) {
+	eachStore(t, func(t *testing.T, s Store) {
+		ctx := context.Background()
+		col := newCol(t, s, 1)
+		n := 2*MaxScroll + 7
+		items := make([]Item, 0, n+1)
+		for i := range n {
+			items = append(items, Item{Vector: []float32{1}, Symbol: sym(fmt.Sprintf("s%04d", i), "q", "q", parser.KindFunction, "/f")})
+		}
+		items = append(items, Item{Vector: []float32{1}, Symbol: sym("s1500b", "other", "other", parser.KindFunction, "/f")})
+		require.NoError(t, s.Upsert(ctx, col, items))
+		var got []string
+		var sizes []int
+		f := Filter{Name: "q"}
+		for {
+			hits, err := s.Scroll(ctx, col, f, MaxScroll)
+			require.NoError(t, err)
+			sizes = append(sizes, len(hits))
+			got = append(got, ids(hits)...)
+			if len(hits) < MaxScroll {
+				break
+			}
+			f.AfterID = hits[len(hits)-1].Symbol.ID
+		}
+		assert.Equal(t, []int{MaxScroll, MaxScroll, 7}, sizes)
+		require.Len(t, got, n)
+		for i, id := range got {
+			require.Equal(t, fmt.Sprintf("s%04d", i), id)
+		}
+	})
+}
+
+// ByFile returns the points of one file, whole and with their vectors.
+func TestByFile(t *testing.T) {
+	eachStore(t, func(t *testing.T, s Store) {
+		ctx := context.Background()
+		col := newCol(t, s, 2)
+		a := sym("a", "m.A", "A", parser.KindFunction, "/w/a.go", parser.Relation{TargetName: "B", TargetID: "b"})
+		require.NoError(t, s.Upsert(ctx, col, []Item{
+			{Vector: []float32{0.25, -3}, Symbol: a},
+			{Vector: []float32{1, 2}, Symbol: sym("b", "m.B", "B", parser.KindFunction, "/w/b.go")},
+		}))
+		items, err := s.ByFile(ctx, col, "/w/a.go")
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		assert.Equal(t, []float32{0.25, -3}, items[0].Vector)
+		assert.Equal(t, a.ID, items[0].Symbol.ID)
+		assert.Equal(t, a.Relations, items[0].Symbol.Relations)
+		items, err = s.ByFile(ctx, col, "/w/none.go")
+		require.NoError(t, err)
+		assert.Empty(t, items)
+		_, err = s.ByFile(ctx, col, "")
+		assert.Error(t, err, "an empty path is not a wildcard")
+		_, err = s.ByFile(ctx, col+"-none", "/w/a.go")
+		assert.ErrorIs(t, err, ErrNotFound)
+	})
+}
+
 // Payload with awkward strings must round-trip or fail cleanly, never panic.
 func TestVerifyPayloadAwkwardStrings(t *testing.T) {
 	syms := []parser.Symbol{

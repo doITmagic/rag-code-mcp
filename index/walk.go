@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -23,7 +24,7 @@ const (
 	maxFileSize = 256 << 10
 	parseBudget = maxFileSize // source bytes parsed at once, whatever the CPU count
 	// Two workers: slower on many cores, but a parser keeps the buffers of
-	// the largest file it parsed, and a laptop needs its CPU for Ollama.
+	// the largest file it parsed, and a laptop needs its CPU for the embedding model.
 	parseWorkers = 2
 	headSize     = 8 << 10 // bytes inspected for the binary (NUL) check
 )
@@ -40,13 +41,13 @@ var lockfiles = map[string]bool{
 // directories, directories whose name is in exclude, linked git worktrees and
 // RagCode's own home (OwnHome) are pruned at any depth; files go through Skip.
 func Walk(root string, exclude []string) ([]string, error) {
-	return walk(root, exclude, nil)
+	return walk(root, exclude, nil, nil)
 }
 
 // walk is Walk; a file known reports (the state has it with this size and
 // modification time) was text on the run that indexed it and is not opened
-// for the binary check again.
-func walk(root string, exclude []string, known func(path string, info fs.FileInfo) bool) ([]string, error) {
+// for the binary check again. project gets every project file (ProjectLanguage).
+func walk(root string, exclude []string, known func(path string, info fs.FileInfo) bool, project func(path string)) ([]string, error) {
 	ex := set(exclude)
 	text := map[string]bool{}
 	home := OwnHome()
@@ -68,6 +69,9 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if project != nil && ProjectLanguage(d.Name()) != "" {
+			project(path)
 		}
 		if parser.ForFile(path) == nil {
 			return nil
@@ -93,6 +97,45 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 	out = slices.DeleteFunc(out, func(f string) bool { return !text[f] && bytes.IndexByte(readHead(f), 0) >= 0 })
 	return out, err
 }
+
+// ProjectLanguage is the language whose files below its directory are named or
+// linked through the project file name: a go.mod gives the import path of
+// every Go package, a tsconfig or jsconfig the aliases of the imports. "" for
+// any other file.
+func ProjectLanguage(name string) string {
+	switch {
+	case name == "go.mod":
+		return "go"
+	case name == "jsconfig.json", strings.HasPrefix(name, "tsconfig") && strings.HasSuffix(name, ".json"):
+		return "javascript"
+	}
+	return ""
+}
+
+// projectKey changes when a project file changes what the parsers take from
+// it: the module line of a go.mod (its requirements do not count), the whole
+// of a tsconfig.
+func projectKey(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if filepath.Base(path) == "go.mod" {
+		for line := range bytes.Lines(data) {
+			if f := strings.Fields(string(line)); len(f) > 1 && f[0] == "module" {
+				return f[1]
+			}
+		}
+		return ""
+	}
+	return contentHash(data)
+}
+
+var inSubmodule = regexp.MustCompile(`is in submodule '(.*)'`)
 
 // GitIgnored returns the files among files that git ignores, by every
 // .gitignore and the user's excludes; tracked files are never ignored. A
@@ -150,14 +193,31 @@ func GitIgnored(root string, files []string) map[string]bool {
 			}
 			continue
 		}
-		var in bytes.Buffer
-		for _, f := range fs {
-			in.WriteString(f)
-			in.WriteByte(0)
+		var out []byte
+		for {
+			cmd := exec.Command("git", "-C", r, "check-ignore", "--stdin", "-z")
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			cmd.Stdin = strings.NewReader(strings.Join(fs, "\x00"))
+			var err error
+			out, err = cmd.Output() // exit 1: nothing ignored; 128: not a repo or no git
+			// A path in a submodule whose directory lost its .git ends git
+			// there, and every path after it would count as not ignored: ask
+			// again without that submodule's files.
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				break
+			}
+			m := inSubmodule.FindSubmatch(exit.Stderr)
+			if m == nil {
+				break
+			}
+			sub := filepath.Join(r, string(m[1])) + string(filepath.Separator)
+			rest := slices.DeleteFunc(slices.Clone(fs), func(f string) bool { return strings.HasPrefix(f, sub) })
+			if len(rest) == len(fs) || len(rest) == 0 {
+				break
+			}
+			fs = rest
 		}
-		cmd := exec.Command("git", "-C", r, "check-ignore", "--stdin", "-z")
-		cmd.Stdin = &in
-		out, _ := cmd.Output() // exit 1: nothing ignored; 128: not a repo or no git
 		for _, p := range bytes.Split(out, []byte{0}) {
 			if len(p) > 0 {
 				if ign == nil {

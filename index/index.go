@@ -49,12 +49,19 @@ var (
 )
 
 const (
-	embedBatch   = 16
-	upsertBatch  = 64
-	upsertBytes  = 8 << 20 // Content bytes per upsert, so one batch never holds a huge transaction
-	maxEmbedText = 2000
-	maxLookups   = 500 // store lookups per run while finding stale referrers
-	lookupBatch  = 500 // values per lookup: ids, qualified names or names
+	embedBatch  = 16
+	upsertBatch = 64
+	upsertBytes = 8 << 20 // Content bytes per upsert, so one batch never holds a huge transaction
+	// embedMaxBytesPerToken turns the embedder's token limit into a memory
+	// bound on an embed text. It is not an estimate of density (code runs at
+	// 3 to 4 bytes a token, whitespace runs at most about 31): it is above
+	// the longest run one token can span, so a text over it cannot fit the
+	// model anyway. A symbol under it goes whole and the model decides: the
+	// embedder cuts a text the server refuses, by the token count the server
+	// reports. Walk skips files over 256 KiB, so the bound only bites for an
+	// embed_max_tokens below 4096.
+	embedMaxBytesPerToken = 64
+	lookupBatch           = 500 // values per lookup: ids, qualified names or names
 )
 
 // clock is time.Now; tests fix it.
@@ -66,13 +73,17 @@ type Options struct {
 	Collection string
 	Store      store.Store
 	Embedder   embed.Embedder
-	Exclude    []string     // directory names pruned at any depth
-	Files      []string     // nil = full walk; otherwise only these files are checked
-	Deleted    []string     // files to purge from the index
-	MaxFiles   int          // a full walk with more indexable files fails with ErrTooManyFiles; 0 = no limit
-	Recreate   bool         // drop the collection under the lock first: everything is re-embedded
-	Log        *slog.Logger // nil discards
-	Progress   func(Status) // called at most every 500 ms, from the run goroutine
+	Exclude    []string // directory names pruned at any depth
+	Files      []string // nil = full walk; otherwise only these files are checked
+	Deleted    []string // files to purge from the index
+	MaxFiles   int      // a full walk with more indexable files fails with ErrTooManyFiles; 0 = no limit
+	// EmbedTokens is the embedder's input limit in tokens; 0 means
+	// embed.DefaultTokens. A symbol's text is embedded up to it, and a change
+	// re-embeds everything.
+	EmbedTokens int
+	Recreate    bool         // drop the collection under the lock first: everything is re-embedded
+	Log         *slog.Logger // nil discards
+	Progress    func(Status) // called at most every 500 ms, from the run goroutine
 }
 
 // Status is the progress of a run, also persisted to
@@ -122,6 +133,7 @@ type run struct {
 	named        map[string][]string // ids of the name pass, which callers are resolved against
 	prev         Status              // the status of the last run, before this one wrote its own
 	touched      bool                // the run deleted or upserted points
+	embedBytes   int                 // the byte cap of an embed text
 	vanished     []string            // files parse found deleted since the scan
 	lastProgress time.Time
 	lastSave     time.Time
@@ -172,12 +184,8 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	}
 	r.writeStatus()
 
-	// Probed before the state or collection change: a model the embedder
-	// cannot serve (a typo, not pulled) must not drop the index of the old one.
-	dim, err := o.Embedder.Dimension(ctx)
-	if err != nil {
-		return r.finish(ctx, err)
-	}
+	// The comparisons that decide a re-create need no embedder: they run
+	// before anything asks it for a vector size.
 	model := o.Embedder.Model()
 	if r.state.Model != "" && r.state.Model != model {
 		// Same dimension or not, vectors of two models must not share a collection.
@@ -188,13 +196,49 @@ func Run(ctx context.Context, o Options) (Status, error) {
 		o.Log.Info("index: index format changed, re-indexing everything", "root", root, "from", r.state.Format, "to", Format)
 		o.Recreate = true
 	}
-	r.state.Model, r.state.Format = model, Format
+	tokens := EmbedTokens(o.EmbedTokens)
+	r.embedBytes = tokens * embedMaxBytesPerToken
+	if len(r.state.Files) > 0 && r.state.EmbedTokens != tokens {
+		// Same model, but a vector of the first part of a symbol is not the
+		// vector of more of it: one collection holds one kind.
+		o.Log.Info("index: embed text limit changed, re-embedding everything", "root", root, "from", r.state.EmbedTokens, "to", tokens)
+		o.Recreate = true
+	}
+
+	// The vector size is asked of the embedder, which in a fresh process starts
+	// the model, only when it protects something. Probed before the state or
+	// collection change, so a model the embedder cannot serve (a typo, not
+	// pulled) does not drop the index of the old one. An index that matches
+	// the embedder (same model, format and limit, files recorded, collection
+	// there) keeps its stored size: a restart on an unchanged workspace does not
+	// load the model, and a run with a file to embed starts it at the first Embed.
+	// That run does not go through the embedder's own model-file check either;
+	// the server runs it when it starts.
+	dim, known := 0, false
+	if !o.Recreate && r.state.Model != "" && len(r.state.Files) > 0 {
+		if exists, err := o.Store.CollectionExists(ctx, o.Collection); err == nil && exists {
+			if n, err := o.Store.VectorSize(ctx, o.Collection); err == nil && n > 0 {
+				dim, known = n, true
+			}
+		}
+	}
+	probe := func() error {
+		var err error
+		dim, err = o.Embedder.Dimension(ctx)
+		return err
+	}
+	if !known {
+		if err := probe(); err != nil {
+			return r.finish(ctx, err)
+		}
+	}
+	r.state.Model, r.state.Format, r.state.EmbedTokens = model, Format, tokens
 	if o.Recreate {
 		r.touched = true
 		// Saved before the drop: after a crash in between, a stale state.json
 		// would match every file and incremental runs would never re-embed them.
 		r.state = newState(root)
-		r.state.Model, r.state.Format = model, Format
+		r.state.Model, r.state.Format, r.state.EmbedTokens = model, Format, tokens
 		if err := r.state.Save(); err != nil {
 			return r.finish(ctx, err)
 		}
@@ -228,6 +272,16 @@ func Run(ctx context.Context, o Options) (Status, error) {
 		case err != nil:
 		case len(hits) == 0:
 			r.fresh = true
+			if known {
+				// Emptied behind the state's back: it is filled again, with the
+				// size the embedder gives, not the one the empty collection kept.
+				if err := probe(); err != nil {
+					return r.finish(ctx, err)
+				}
+				if _, err := o.Store.EnsureCollection(ctx, o.Collection, dim); err != nil {
+					return r.finish(ctx, err)
+				}
+			}
 		case len(r.state.Files) == 0:
 			// Points no state lists (a crash between a recreate's state save and
 			// its drop, an unreadable state.json): gone files would stay forever.
@@ -245,7 +299,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 		// The store is empty: everything is new, and a files-only run would
 		// leave a partial index that nothing ever completes.
 		r.state = newState(root)
-		r.state.Model, r.state.Format = model, Format
+		r.state.Model, r.state.Format, r.state.EmbedTokens = model, Format, tokens
 		r.Files = nil
 	}
 
@@ -296,6 +350,18 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	}
 	r.vanished = nil
 	extra := r.staleReferrers(ctx, files, goneIDs, changed, gone)
+	for _, f := range extra {
+		if e, ok := r.state.Files[f]; ok {
+			// Until it is stored again: a failed run's retry re-parses it.
+			e.ModTime = 0
+			r.state.Files[f] = e
+		}
+	}
+	if len(extra) > 0 {
+		// A killed run too: the deleted and the changed files are saved as done
+		// one by one, and then nothing would name their callers.
+		r.tick(true)
+	}
 	for _, f := range gone {
 		if err := purge(f); err != nil {
 			return r.finish(ctx, err)
@@ -314,11 +380,6 @@ func Run(ctx context.Context, o Options) (Status, error) {
 					return r.finish(ctx, err)
 				}
 				continue
-			}
-			if e, ok := r.state.Files[f]; ok {
-				// Until it is stored again: a failed run's retry re-parses it.
-				e.ModTime = 0
-				r.state.Files[f] = e
 			}
 			live = append(live, f)
 		}
@@ -400,7 +461,7 @@ func (r *run) finish(ctx context.Context, err error) (Status, error) {
 	// session's end), or finished with nothing to do (a run queued behind a
 	// full one): the index is still the one the last run finished, so are
 	// its counters on disk. The caller still gets this run's own status.
-	// A failed run that changed nothing (Ollama down) also keeps them, under
+	// A failed run that changed nothing (embedder unavailable) also keeps them, under
 	// its own error. A run stopped by a HEAD move changed the index like a
 	// finished one, so its counters are the last real ones.
 	last := r.prev.Phase == "done" || r.prev.Phase == "failed"
@@ -485,9 +546,11 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 			// A racy entry (with a hash) may hold other bytes: the binary check opens it.
 			return ok && e.ModTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Hash == ""
 		}
-		if files, err = walk(r.root, r.Exclude, unchanged); err != nil {
+		projects := map[string]string{}
+		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(p) }); err != nil {
 			return nil, nil, err
 		}
+		r.projectsChanged(projects)
 		if r.MaxFiles > 0 && len(files) > r.MaxFiles {
 			return nil, nil, fmt.Errorf("%w: %d indexable files under %s, more than max_files (%d). Nothing was indexed. Indexing this many files takes long: ask the user whether this is the directory they mean. A smaller project directory can be indexed as it is; to index this one, the user raises max_files in config.yaml (0 = no limit) and restarts the server",
 				ErrTooManyFiles, len(files), r.root, r.MaxFiles)
@@ -554,6 +617,35 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 	sort.Strings(changed)
 	sort.Strings(gone)
 	return changed, gone, nil
+}
+
+// projectsChanged queues every file that a changed, new or removed project file
+// names or links: with another module line in go.mod the packages keep their
+// old import path until they are parsed again, and no edited caller finds them.
+func (r *run) projectsChanged(now map[string]string) {
+	old := r.state.Projects
+	r.state.Projects = now
+	if old == nil {
+		return
+	}
+	all := maps.Clone(old)
+	maps.Copy(all, now)
+	for p := range all {
+		if old[p] == now[p] {
+			continue
+		}
+		dir, lang, n := filepath.Dir(p)+string(filepath.Separator), ProjectLanguage(filepath.Base(p)), 0
+		for f, e := range r.state.Files {
+			if a := parser.ForFile(f); a != nil && a.Language() == lang && strings.HasPrefix(f, dir) {
+				e.ModTime = 0 // until it is stored again, also by a later run
+				r.state.Files[f] = e
+				n++
+			}
+		}
+		if n > 0 {
+			r.Log.Info("index: project file changed, its files are parsed again", "file", p, "files", n)
+		}
+	}
 }
 
 // skipExplicit applies the Walk rules to a file named in Options.Files: it
@@ -696,50 +788,28 @@ func (r *run) staleReferrers(ctx context.Context, files []parsed, vanished []str
 		return nil
 	}
 	oldRoutes := slices.Clone(vanished) // where a route may have been: deleted files, then the run's PHP files
-	lookups := 0
-	scroll := func(f store.Filter) ([]store.Hit, bool) {
-		if lookups >= maxLookups {
-			if lookups == maxLookups {
-				r.Log.Warn("index: referrer lookup cap reached, remaining callers keep stale target ids", "cap", maxLookups)
-				lookups++
-			}
-			return nil, false
-		}
-		lookups++
-		hits, err := r.Store.Scroll(ctx, r.Collection, f, store.MaxScroll)
-		if err != nil {
-			if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
-				r.Log.Warn("index: referrer lookup failed", "err", err)
-			}
-			lookups = maxLookups + 1
-			return nil, false
-		}
-		return hits, true
-	}
-	// query looks vals up lookupBatch at a time, halving a batch whose hits
-	// reach MaxScroll so that no match is cut off. False: stop looking.
-	var query func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool
-	query = func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool {
-		for len(vals) > 0 {
-			n := min(len(vals), lookupBatch)
-			hits, ok := scroll(mk(vals[:n]))
-			switch {
-			case !ok:
-				return false
-			case len(hits) >= store.MaxScroll && n > 1:
-				if !query(vals[:n/2], mk, use) || !query(vals[n/2:n], mk, use) {
+	// query reads every hit of vals, lookupBatch values at a time and page by
+	// page: a referrer left out would keep a target id that no longer exists.
+	// False: the store failed, stop looking.
+	query := func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool {
+		for v := range slices.Chunk(vals, lookupBatch) {
+			f := mk(v)
+			for {
+				hits, err := r.Store.Scroll(ctx, r.Collection, f, store.MaxScroll)
+				if err != nil {
+					if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
+						r.Log.Warn("index: referrer lookup failed", "err", err)
+					}
 					return false
-				}
-			default:
-				if len(hits) >= store.MaxScroll {
-					// shortcut: one key with more hits than a Scroll returns keeps the rest stale; page the store when a repo needs it
-					r.Log.Warn("index: more referrers of one symbol than one lookup returns, the rest keep stale target ids until a recreate", "cap", store.MaxScroll)
 				}
 				for _, h := range hits {
 					use(h)
 				}
+				if len(hits) < store.MaxScroll {
+					break
+				}
+				f.AfterID = hits[len(hits)-1].Symbol.ID
 			}
-			vals = vals[n:]
 		}
 		return true
 	}
@@ -1123,13 +1193,21 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		if ids, ok := cache[key]; ok {
 			return ids
 		}
-		hits, err := r.Store.Scroll(ctx, r.Collection, f, limit)
-		if err != nil {
-			if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
-				r.Log.Warn("index: relation lookup failed, remaining targets stay unresolved", "err", err)
+		var hits []store.Hit
+		for { // a limit of MaxScroll means all: page by page
+			page, err := r.Store.Scroll(ctx, r.Collection, f, limit)
+			if err != nil {
+				if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
+					r.Log.Warn("index: relation lookup failed, remaining targets stay unresolved", "err", err)
+				}
+				failed = true
+				return nil
 			}
-			failed = true
-			return nil
+			hits = append(hits, page...)
+			if limit < store.MaxScroll || len(page) < limit {
+				break
+			}
+			f.AfterID = page[len(page)-1].Symbol.ID
 		}
 		fullPage[key] = len(hits) >= limit
 		var ids []string
@@ -1251,7 +1329,6 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 			got := fromStore(key, f, 20, match)
 			// A full page may hide the one candidate fit keeps behind those it
 			// drops and the stale points of this run's files: read them all.
-			// shortcut: more than MaxScroll symbols of one name still hide it; a store filter on callables if a repo needs it
 			if fullPage[key] && len(callable(append(slices.Clone(ids), got...))) < 2 {
 				got = fromStore(key+"\x00all", f, store.MaxScroll, match)
 			}
@@ -1316,7 +1393,6 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 					// name (metadata name) is x; its qualified name is its URI.
 					resolution, ids = parser.ResolutionExact, slices.Clone(idx.routes[name])
 					if len(collapse(ids)) < 2 {
-						// shortcut: one scroll of the named routes, more than MaxScroll of them in the store miss the rest; a store filter on the name if a repo needs it
 						for _, id := range fromStore("routes", store.Filter{Language: "php", Kinds: []parser.Kind{parser.KindRoute}}, store.MaxScroll, func(s parser.Symbol) bool {
 							return s.Metadata["name"] != ""
 						}) {
@@ -1439,6 +1515,10 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 		}
 	}
 
+	kept, err := r.keptVectors(ctx, files)
+	if err != nil {
+		return err
+	}
 	var items []store.Item
 	var itemOwner []int
 	bytes := 0 // Content bytes in items
@@ -1469,13 +1549,23 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 			return err
 		}
 		batch := syms[i:min(i+embedBatch, len(syms))]
-		texts := make([]string, len(batch))
+		vecs := make([][]float32, len(batch))
+		var texts []string
+		var at []int // index into vecs, parallel to texts
 		for j, s := range batch {
-			texts[j] = embedText(s)
+			t := embedText(s, r.embedBytes)
+			if vecs[j] = kept[sha256.Sum256([]byte(t))]; vecs[j] == nil {
+				texts, at = append(texts, t), append(at, j)
+			}
 		}
-		vecs, err := r.embed(ctx, texts)
-		if err != nil {
-			return err
+		if len(texts) > 0 {
+			fresh, err := r.embed(ctx, texts)
+			if err != nil {
+				return err
+			}
+			for k, v := range fresh {
+				vecs[at[k]] = v
+			}
 		}
 		for j, s := range batch {
 			items = append(items, store.Item{Vector: vecs[j], Symbol: *s})
@@ -1494,6 +1584,30 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 		return flush()
 	}
 	return nil
+}
+
+// keptVectors returns the stored vectors of files by the hash of the text each
+// was made from. A symbol whose text is the same, in a file that was edited
+// elsewhere or that only names a symbol the run moved, keeps its vector: the
+// model and the text limit are those of the collection, or the run recreated it.
+func (r *run) keptVectors(ctx context.Context, files []parsed) (map[[sha256.Size]byte][]float32, error) {
+	kept := map[[sha256.Size]byte][]float32{}
+	if r.fresh {
+		return kept, nil
+	}
+	for _, f := range files {
+		if len(r.state.Files[f.path].IDs) == 0 {
+			continue
+		}
+		items, err := r.Store.ByFile(ctx, r.Collection, f.path)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			kept[sha256.Sum256([]byte(embedText(&it.Symbol, r.embedBytes)))] = it.Vector
+		}
+	}
+	return kept, nil
 }
 
 // record marks a file as fully indexed in the state.
@@ -1539,20 +1653,32 @@ func (r *run) embed(ctx context.Context, texts []string) ([][]float32, error) {
 	return vecs, nil
 }
 
-func embedText(s *parser.Symbol) string {
+// EmbedTokens is the token limit a run with Options.EmbedTokens n embeds
+// up to.
+func EmbedTokens(n int) int {
+	if n <= 0 {
+		return embed.DefaultTokens
+	}
+	return n
+}
+
+// embedText is what a symbol is embedded as, cut to limit bytes. The limit is
+// the memory bound (embedMaxBytesPerToken a token), not the model's limit:
+// the embedder cuts by tokens a text the model refuses.
+func embedText(s *parser.Symbol, limit int) string {
 	t := string(s.Kind) + " " + s.QualifiedName + "\n" + s.Signature + "\n" + s.Doc + "\n"
 	// Slice Content before concatenating, or a megabyte symbol is copied
 	// whole per embed. One byte past the cap keeps the rune walk below
 	// identical to cutting the full text.
-	if n := max(maxEmbedText-len(t)+1, 0); n < len(s.Content) {
+	if n := max(limit-len(t)+1, 0); n < len(s.Content) {
 		t += s.Content[:n]
 	} else {
 		t += s.Content
 	}
-	if len(t) <= maxEmbedText {
+	if len(t) <= limit {
 		return t
 	}
-	cut := maxEmbedText
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(t[cut]) {
 		cut--
 	}

@@ -23,15 +23,17 @@ import (
 const (
 	minScore       = 0.55
 	exactLimit     = 20
+	nearLimit      = 3 // semantic neighbours of a name only the text search finds
 	maxSearchLimit = 100
 	compactAbove   = 4
-	contentCap     = 200 // lines
+	contentCap     = 200    // lines per result
+	contentBudget  = 40_000 // bytes of content per answer: clients refuse a larger one whole
 	fallbackFiles  = 200
 )
 
 // SearchInput is the input of rag_search.
 type SearchInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	Query         string   `json:"query" jsonschema:"An identifier or qualified name (exact match) or a natural-language description (semantic)."`
 	Limit         int      `json:"limit,omitempty" jsonschema:"Maximum results, default 10, at most 100."`
 	FilePath      string   `json:"file_path,omitempty" jsonschema:"File being edited; results near it rank higher."`
@@ -43,15 +45,13 @@ type SearchInput struct {
 
 // SearchHit is one rag_search result.
 type SearchHit struct {
-	ID            string  `json:"id"`
 	QualifiedName string  `json:"qualified_name"`
-	Name          string  `json:"name"`
+	Name          string  `json:"name,omitempty"` // only when qualified_name does not end with it
 	Kind          string  `json:"kind"`
-	Language      string  `json:"language"`
 	FilePath      string  `json:"file_path"`
 	StartLine     int     `json:"start_line"`
 	EndLine       int     `json:"end_line"`
-	Signature     string  `json:"signature,omitempty"`
+	Signature     string  `json:"signature,omitempty"` // not repeated when content holds it
 	Score         float32 `json:"score"`
 	Match         string  `json:"match"` // exact|name|semantic|fallback
 	Content       string  `json:"content,omitempty"`
@@ -97,13 +97,13 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 	defer func() { g.stop() }()
 	if isIdentifier(in.Query) {
 		g = t.startGrep(ctx, w.Root, f.PathPrefix, in.Query)
-		exact, err := byName(ctx, w, f, in.Query, exactLimit)
+		exact, err := byName(ctx, w, f, in.Query, max(exactLimit, in.Limit+1))
 		if err != nil {
 			return t.searchErr(ctx, w, in, f, err)
 		}
 		exact = merge(exact)
 		if len(exact) == 0 { // said plainly: the semantic hits below are not that name
-			msg = fmt.Sprintf("no symbol named %q (struct fields, locals and Go interface methods are not symbols): the results are semantic neighbours only; grep finds field uses", in.Query)
+			msg = fmt.Sprintf("no symbol named %q (struct fields and locals are not symbols): the results are semantic neighbours only; grep finds field uses", in.Query)
 			if in.Language != "" || len(ks) > 0 || f.PathPrefix != "" { // the name may exist outside the filters
 				msg = fmt.Sprintf("no symbol named %q matches the kinds, language and path_prefix given (it may exist outside them): the results are semantic neighbours only", in.Query)
 			}
@@ -121,7 +121,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 		// caller guessed the owner, so the symbols of that last name are the answer.
 		if q := parser.Normalize(in.Query); len(exact) == 0 && strings.Contains(q, ".") {
 			last := q[strings.LastIndex(q, ".")+1:]
-			if exact, err = byName(ctx, w, f, last, exactLimit); err != nil {
+			if exact, err = byName(ctx, w, f, last, max(exactLimit, in.Limit+1)); err != nil {
 				return t.searchErr(ctx, w, in, f, err)
 			}
 			if exact = merge(exact); len(exact) > 0 {
@@ -132,6 +132,9 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 		if len(exact) > 0 { // the index knows the name: no text search needed
 			g.stop()
 			g = nil
+		}
+		if len(exact) > in.Limit {
+			msg = strings.TrimPrefix(msg+fmt.Sprintf("; more symbols have this name than the %d listed: raise limit (at most %d) or narrow with path_prefix or kinds", in.Limit, maxSearchLimit), "; ")
 		}
 		for _, h := range exact {
 			seen[twinOf(&h.Symbol)] = true
@@ -148,7 +151,10 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 			hits = append(hits, toHit(h.Symbol, h.Score, "semantic"))
 		}
 	}
-	hits = rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
+	if g.found() {
+		in.Limit = min(in.Limit, nearLimit) // the text lines are the answer
+	}
+	hits, left := rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
 	// A recreate (or a model change) refills the collection from empty: no
 	// hit yet means "not indexed so far", not "does not exist". A run over an
 	// index that has symbols (the start-up catch-up) is not that case.
@@ -163,8 +169,12 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 	}
 	if len(hits) == 0 && (len(ks) > 0 || in.Language != "" || in.PathPrefix != "") {
 		msg = emptyFilterMsg
+		if some, err := w.Scroll(ctx, store.Filter{PathPrefix: f.PathPrefix}, 1); f.PathPrefix != "" && err == nil && len(some) == 0 {
+			msg = fmt.Sprintf("no file under %s is indexed: they are ignored, excluded or of a type RagCode does not parse; use grep there", in.PathPrefix)
+		}
 	}
-	data := map[string]any{"query": in.Query, "results": hits, "count": len(hits)}
+	msg = contentLeftOut(msg, left)
+	data := map[string]any{"results": hits}
 	return reply("ok", g.add(msg, data), data, w)
 }
 
@@ -174,13 +184,12 @@ func (t *tools) searchErr(ctx context.Context, w *engine.Workspace, in SearchInp
 	if !errors.Is(err, engine.ErrNotIndexed) {
 		return storeErr(ctx, w, err)
 	}
-	hits := t.fallback(ctx, w.Root, in, f)
-	hits = rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
+	hits, left := rank(t.fallback(ctx, w.Root, in, f), w.Root, in.FilePath, in.Limit, in.Full)
 	status, msg := "not_indexed", "no index yet: results come from a bounded on-the-fly parse of up to 200 files; run rag_index_workspace"
 	if s := w.Status(); s.Running || s.Queued {
 		status, msg = "indexing", "index in progress: results come from a bounded on-the-fly parse of up to 200 files; retry when the index is done"
 	}
-	return reply(status, msg, map[string]any{"query": in.Query, "results": hits, "count": len(hits)}, w)
+	return reply(status, contentLeftOut(msg, left), map[string]any{"results": hits}, w)
 }
 
 // fallback parses up to fallbackFiles files under the root (or path prefix)
@@ -199,7 +208,7 @@ func (t *tools) fallback(ctx context.Context, root string, in SearchInput, f sto
 		start = root
 	}
 	files := t.sourceFiles(ctx, root, start, exts, fallbackFiles)
-	words := strings.Fields(strings.ToLower(in.Query))
+	words := slices.DeleteFunc(strings.Fields(strings.ToLower(in.Query)), func(s string) bool { return len(s) < 3 }) // "si" is inside many names
 	var hits []SearchHit
 	for _, path := range files {
 		if ctx.Err() != nil {
@@ -306,8 +315,17 @@ func nameScore(s parser.Symbol, query string, words []string) float32 {
 	return 0.6 * float32(n) / float32(len(words))
 }
 
-// rank applies the path boost, sorts, cuts and trims the content.
-func rank(hits []SearchHit, root, current string, limit int, full bool) []SearchHit {
+// contentLeftOut adds to msg that left results came without their content.
+func contentLeftOut(msg string, left int) string {
+	if left == 0 {
+		return msg
+	}
+	return strings.TrimPrefix(fmt.Sprintf("%s; content of %d results left out, the answer would be too large: read them with rag_read_file_context or lower limit", msg, left), "; ")
+}
+
+// rank applies the path boost, sorts, cuts and trims the content; left counts
+// the results whose content did not fit contentBudget.
+func rank(hits []SearchHit, root, current string, limit int, full bool) (ranked []SearchHit, left int) {
 	if current != "" {
 		if p, err := insideRoot(root, current); err == nil {
 			current = p
@@ -328,7 +346,11 @@ func rank(hits []SearchHit, root, current string, limit int, full bool) []Search
 			}
 		}
 	}
+	named := func(h SearchHit) bool { return h.Match == "exact" || h.Match == "name" }
 	sort.SliceStable(hits, func(i, j int) bool {
+		if a, b := named(hits[i]), named(hits[j]); a != b {
+			return a // no path boost lifts a semantic neighbour over the name asked for
+		}
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
 		}
@@ -337,17 +359,25 @@ func rank(hits []SearchHit, root, current string, limit int, full bool) []Search
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
+	budget := contentBudget
 	for i := range hits {
-		if len(hits) > compactAbove && !full {
-			hits[i].Content = ""
-		} else {
-			hits[i].Content = capLines(hits[i].Content, contentCap)
+		c := ""
+		if len(hits) <= compactAbove || full {
+			if c = capLines(hits[i].Content, contentCap); len(c) > budget {
+				c = ""
+				left++
+			}
 		}
+		hits[i].Content = c
+		if strings.Contains(c, hits[i].Signature) {
+			hits[i].Signature = ""
+		}
+		budget -= len(c)
 	}
 	if hits == nil {
 		hits = []SearchHit{}
 	}
-	return hits
+	return hits, left
 }
 
 // topDir is the first path segment of path under root, "" when outside.
@@ -361,7 +391,11 @@ func topDir(root, path string) string {
 }
 
 func toHit(s parser.Symbol, score float32, match string) SearchHit {
-	return SearchHit{ID: s.ID, QualifiedName: s.QualifiedName, Name: s.Name, Kind: string(s.Kind), Language: s.Language,
+	name := s.Name
+	if strings.HasSuffix(s.QualifiedName, name) {
+		name = ""
+	}
+	return SearchHit{QualifiedName: s.QualifiedName, Name: name, Kind: string(s.Kind),
 		FilePath: s.FilePath, StartLine: s.StartLine, EndLine: s.EndLine, Signature: s.Signature, Score: score, Match: match, Content: s.Content}
 }
 

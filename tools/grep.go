@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/doITmagic/rag-code-mcp/v2/parser"
 )
 
 const (
@@ -33,6 +35,7 @@ type GrepHit struct {
 // index does not know the name (a field, a local, a file not indexed yet).
 type grepRun struct {
 	word      string
+	under     string // the directory searched, "" for the whole root
 	cancel    context.CancelFunc
 	done      chan struct{}
 	hits      []GrepHit
@@ -40,13 +43,17 @@ type grepRun struct {
 }
 
 // startGrep searches the source files under start (root when empty) for the
-// last segment of name as a whole word. It is bounded by work (grepFiles,
+// last segment of name (the whole name when that starts with no letter, _ or $) as a
+// whole word. It is bounded by work (grepFiles,
 // grepHits), not by a clock: a slow disk only takes longer, and the request's
 // own context ends it. Call stop when the index answered, or add to wait for
 // the lines.
 func (t *tools) startGrep(ctx context.Context, root, start, name string) *grepRun {
 	word := name[strings.LastIndexAny(name, ".:/\\")+1:]
-	g := &grepRun{word: word, cancel: func() {}, done: make(chan struct{})}
+	if r, _ := utf8.DecodeRuneInString(word); r != '_' && r != '$' && !unicode.IsLetter(r) {
+		word = name // "model-v3.1" is one name, not the word "1"
+	}
+	g := &grepRun{word: word, under: start, cancel: func() {}, done: make(chan struct{})}
 	if word == "" {
 		close(g.done)
 		return g
@@ -68,6 +75,15 @@ func (g *grepRun) stop() {
 	}
 }
 
+// found waits for the search and reports whether it found lines.
+func (g *grepRun) found() bool {
+	if g == nil {
+		return false
+	}
+	<-g.done
+	return len(g.hits) > 0
+}
+
 // add waits for the search and, when it found lines, puts them in data
 // (grep, grep_truncated) and says so in msg.
 func (g *grepRun) add(msg string, data map[string]any) string {
@@ -77,7 +93,11 @@ func (g *grepRun) add(msg string, data map[string]any) string {
 	<-g.done
 	g.cancel()
 	if len(g.hits) == 0 && !g.truncated {
-		return msg
+		where := ""
+		if g.under != "" {
+			where = " under " + g.under
+		}
+		return strings.TrimPrefix(msg+fmt.Sprintf("; %q is not in the text of the parsed file types%s either (%s): grep other files", g.word, where, strings.Join(parser.Languages(), ", ")), "; ")
 	}
 	data["grep"], data["grep_truncated"] = g.hits, g.truncated
 	note := fmt.Sprintf("a text search of the source files finds %q on %d lines (data.grep; not from the index)", g.word, len(g.hits))

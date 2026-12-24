@@ -617,21 +617,57 @@ func TestWalk(t *testing.T) {
 }
 
 func TestEmbedText(t *testing.T) {
+	const limit = 2000
 	s := &parser.Symbol{Kind: parser.KindFunction, QualifiedName: "m.F", Signature: "func F()", Doc: "doc", Content: "body"}
-	assert.Equal(t, "function m.F\nfunc F()\ndoc\nbody", embedText(s))
+	assert.Equal(t, "function m.F\nfunc F()\ndoc\nbody", embedText(s, limit))
 
 	s.Content = strings.Repeat("é", 2000)
-	got := embedText(s)
-	assert.LessOrEqual(t, len(got), maxEmbedText)
+	got := embedText(s, limit)
+	assert.LessOrEqual(t, len(got), limit)
 	assert.True(t, utf8.ValidString(got))
 
-	// Long Content is cut exactly as the full text used to be: the 26-byte
+	// Long Content is cut exactly as the full text would be: the 26-byte
 	// header leaves 1974 bytes, 987 two-byte runes.
 	assert.Equal(t, "function m.F\nfunc F()\ndoc\n"+strings.Repeat("é", 987), got)
 	s.Content = strings.Repeat("x", 1<<20)
-	assert.Equal(t, "function m.F\nfunc F()\ndoc\n"+strings.Repeat("x", 1974), embedText(s))
+	assert.Equal(t, "function m.F\nfunc F()\ndoc\n"+strings.Repeat("x", 1974), embedText(s, limit))
 	s.Content = strings.Repeat("é", 986) + "x" + strings.Repeat("é", 1000) // byte 1974 of Content is a continuation byte
-	assert.Equal(t, "function m.F\nfunc F()\ndoc\n"+strings.Repeat("é", 986)+"x", embedText(s))
+	assert.Equal(t, "function m.F\nfunc F()\ndoc\n"+strings.Repeat("é", 986)+"x", embedText(s, limit))
+	// A header alone over the limit is cut too.
+	assert.Equal(t, "function m.F", embedText(s, 12))
+}
+
+// A symbol over the old 32 KiB cap stays whole at the default limit: only
+// the model, through the embedder, cuts by tokens. Over the memory bound the
+// text is cut on a rune boundary.
+func TestEmbedTextDefaultBound(t *testing.T) {
+	limit := embed.DefaultTokens * embedMaxBytesPerToken
+	const head = "function m.F\nfunc F()\ndoc\n"
+	s := &parser.Symbol{Kind: parser.KindFunction, QualifiedName: "m.F", Signature: "func F()", Doc: "doc"}
+
+	s.Content = strings.Repeat("x", 40000-1) + "\n\treturn nil"
+	got := embedText(s, limit)
+	assert.Equal(t, head+s.Content, got)
+	assert.True(t, strings.HasSuffix(got, "\n\treturn nil"))
+
+	s.Content = strings.Repeat("x", limit)
+	assert.Equal(t, head+strings.Repeat("x", limit-len(head)), embedText(s, limit))
+
+	// Byte limit-len(head) of Content is the middle of an é.
+	s.Content = strings.Repeat("x", limit-len(head)-1) + strings.Repeat("é", 10)
+	got = embedText(s, limit)
+	assert.Equal(t, head+strings.Repeat("x", limit-len(head)-1), got)
+	assert.True(t, utf8.ValidString(got))
+}
+
+// The memory bound stays above the longest run one token can span (about 31
+// bytes of spaces and tabs): a whitespace-heavy symbol of the model's whole
+// context reaches the embedder uncut, so only the model decides where it ends.
+func TestEmbedTextWhitespaceSymbolIsNotCutEarly(t *testing.T) {
+	const head = "function m.F\nfunc F()\ndoc\n"
+	s := &parser.Symbol{Kind: parser.KindFunction, QualifiedName: "m.F", Signature: "func F()", Doc: "doc"}
+	s.Content = strings.Repeat(" \t", (embed.DefaultTokens*31-len(head))/2)
+	assert.Equal(t, head+s.Content, embedText(s, embed.DefaultTokens*embedMaxBytesPerToken))
 }
 
 // A path named in Options.Deleted is purged from the store even when
@@ -915,34 +951,39 @@ func TestRunRecreateSavesEmptyStateBeforeDrop(t *testing.T) {
 	assert.Equal(t, 0, ds.files, "state.json on disk when the collection is dropped")
 }
 
+// failStore fails every Upsert that holds a point of file.
+type failStore struct {
+	*store.Memory
+	file string
+}
+
+func (f *failStore) Upsert(ctx context.Context, collection string, items []store.Item) error {
+	for _, it := range items {
+		if it.Symbol.FilePath == f.file {
+			return errors.New("disk full")
+		}
+	}
+	return f.Memory.Upsert(ctx, collection, items)
+}
+
 // An unchanged caller re-resolved because its callee moved must not be
 // forgotten when the run fails after the callee's file was stored: the retry
 // still repairs the caller's edge.
-func TestRunEmbedFailureKeepsStaleCallerQueued(t *testing.T) {
+func TestRunFailureKeepsStaleCallerQueued(t *testing.T) {
 	e := newEnv(t)
 	a := e.write(t, "a.go", "func Caller -> b.Target\n")
-	b := e.write(t, "b.go", "func Target\n"+funcs(63, "P"))
+	b := e.write(t, "b.go", "func Target\n"+funcs(63, "P")) // 64 symbols fill one upsert
 	_, err := e.run(t, nil)
 	require.NoError(t, err)
 
-	// Target moves a line down: new ID. b.go's 64 symbols fill embed calls
-	// 1-4 and one upsert; call 5, the stale caller a.go, fails.
-	e.write(t, "b.go", "\nfunc Target\n"+funcs(63, "P"))
-	e.emb.calls.Store(0)
-	e.emb.before = func(_ context.Context, call int32) error {
-		if call >= 5 {
-			return errors.New("ollama down")
-		}
-		return nil
-	}
-	_, err = e.run(t, nil)
-	require.EqualError(t, err, "ollama down")
+	e.write(t, "b.go", "\nfunc Target\n"+funcs(63, "P")) // Target moves a line down: new ID
+	_, err = e.run(t, func(o *Options) { o.Store = &failStore{e.store, a} })
+	require.EqualError(t, err, "disk full")
+	target := e.symbols(t, b)["Target"]
+	require.Equal(t, 2, target.StartLine, "b.go was stored before the failure")
 
-	e.emb.before = func(context.Context, int32) error { return nil }
 	_, err = e.run(t, nil)
 	require.NoError(t, err)
-	target := e.symbols(t, b)["Target"]
-	require.Equal(t, 2, target.StartLine)
 	assert.Equal(t, target.ID, e.symbols(t, a)["Caller"].Relations[0].TargetID)
 }
 
@@ -1034,15 +1075,15 @@ func TestRunModelChangeUnavailableKeepsIndex(t *testing.T) {
 	assert.Len(t, hits, 1, "points of the old model kept")
 }
 
-// A run that fails before it changes the index (Ollama down at catch-up)
-// records its error over the last real counters, and the next run with
+// A run that fails before it changes the index (a model the embedder cannot
+// serve, at catch-up) records its error over the last real counters, and the next run with
 // nothing to do keeps them instead of showing 0/0.
 func TestRunFailedUnchangedKeepsCounters(t *testing.T) {
 	e := newEnv(t)
 	e.write(t, "a.go", "func A\n")
 	_, err := e.run(t, nil)
 	require.NoError(t, err)
-	_, err = e.run(t, func(o *Options) { o.Embedder = deadEmbedder{namedEmbedder{o.Embedder, o.Embedder.Model()}} })
+	_, err = e.run(t, func(o *Options) { o.Embedder = deadEmbedder{namedEmbedder{o.Embedder, "nosuchmodel"}} })
 	require.Error(t, err)
 	disk, ok := ReadStatus(e.root)
 	require.True(t, ok)
@@ -1078,6 +1119,61 @@ func TestRunFormatChangeRecreates(t *testing.T) {
 	assert.Equal(t, 0, last.Total, "same format: nothing to do")
 }
 
+// A symbol is embedded whole up to the memory bound of the run (64 bytes a
+// token; the model decides below it), and a run with another limit
+// re-embeds every file: one collection holds vectors of one limit.
+func TestRunEmbedTokens(t *testing.T) {
+	e := newEnv(t)
+	em := &recEmbedder{}
+	e.opts.Embedder = em
+	long := "func A " + strings.Repeat("x", 40000) + "\n"
+	e.write(t, "a.go", long)
+	e.write(t, "b.go", "func B\n")
+	longest := func() int {
+		n := 0
+		for _, s := range em.texts {
+			n = max(n, len(s))
+		}
+		em.texts = nil
+		return n
+	}
+
+	first, err := e.run(t, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, first.Total)
+	whole := longest()
+	assert.Greater(t, whole, len(long), "at the default limit the symbol goes whole, past the old 32 KiB cap")
+	assert.Less(t, whole, embed.DefaultTokens*embedMaxBytesPerToken)
+	st, err := LoadState(e.root)
+	require.NoError(t, err)
+	assert.Equal(t, embed.DefaultTokens, st.EmbedTokens)
+
+	same, err := e.run(t, func(o *Options) { o.EmbedTokens = embed.DefaultTokens })
+	require.NoError(t, err)
+	assert.Equal(t, 0, same.Total, "the default spelled out: nothing to do")
+
+	// Asked for by a files run: still everything, or the collection would mix limits.
+	lower, err := e.run(t, func(o *Options) { o.EmbedTokens = 500; o.Files = []string{filepath.Join(e.root, "b.go")} })
+	require.NoError(t, err)
+	assert.True(t, lower.Recreated)
+	assert.Equal(t, 2, lower.Total, "re-embedded with the new limit")
+	assert.Equal(t, 500*embedMaxBytesPerToken, longest(), "the bound of the lower limit")
+	st, err = LoadState(e.root)
+	require.NoError(t, err)
+	assert.Equal(t, 500, st.EmbedTokens)
+
+	last, err := e.run(t, func(o *Options) { o.EmbedTokens = 500 })
+	require.NoError(t, err)
+	assert.Equal(t, 0, last.Total, "same limit: nothing to do")
+
+	// A state written before the limit was recorded.
+	st.EmbedTokens = 0
+	require.NoError(t, st.Save())
+	old, err := e.run(t, func(o *Options) { o.EmbedTokens = 500 })
+	require.NoError(t, err)
+	assert.Equal(t, 2, old.Total)
+}
+
 // The index files live under the global home, so a project gets nothing in
 // its tree from a run.
 func TestRunKeepsStateOutOfRoot(t *testing.T) {
@@ -1099,7 +1195,7 @@ func TestRunKeepsStateOutOfRoot(t *testing.T) {
 // to the new target ids, none may dangle.
 func TestRunManyMovedTargetsKeepCallersResolved(t *testing.T) {
 	e := newEnv(t)
-	n := maxLookups + 100
+	n := 600
 	for i := 0; i < n; i++ { // three callers per target: a batch of ids hits more than MaxScroll points
 		e.write(t, fmt.Sprintf("t%d.go", i), fmt.Sprintf("func T%d\n", i))
 		e.write(t, fmt.Sprintf("c%d.go", i), fmt.Sprintf("func A%d -> t%d.T%d\nfunc B%d -> t%d.T%d\nfunc C%d -> t%d.T%d\n", i, i, i, i, i, i, i, i, i))
@@ -1124,6 +1220,86 @@ func TestRunManyMovedTargetsKeepCallersResolved(t *testing.T) {
 		}
 	}
 	assert.Zero(t, dangling, "callers left with stale target ids")
+}
+
+// One symbol with more referrers than a lookup returns: all of them follow it
+// when it moves, not only the first store.MaxScroll.
+func TestRunMovedTargetWithManyReferrers(t *testing.T) {
+	e := newEnv(t)
+	target := e.write(t, "t.go", "func T\n")
+	const n = store.MaxScroll + 200 // one caller per file: a file is re-resolved whole when any of its callers is found
+	for i := range n {
+		e.write(t, fmt.Sprintf("c%d.go", i), fmt.Sprintf("func C%d -> t.T\n", i))
+	}
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	e.write(t, "t.go", "\nfunc T\n")
+	_, err = e.run(t, func(o *Options) { o.Files = []string{target} })
+	require.NoError(t, err)
+	id := e.symbols(t, target)["T"].ID
+	stale := 0
+	for i := range n {
+		for _, s := range e.all(t, filepath.Join(e.root, fmt.Sprintf("c%d.go", i))) {
+			if len(s.Relations) != 1 || s.Relations[0].TargetID != id {
+				stale++
+			}
+		}
+	}
+	assert.Zero(t, stale, "callers left with a stale target id")
+}
+
+// textEmbedder records the texts it is asked to embed.
+type textEmbedder struct {
+	embed.Fake
+	texts []string
+}
+
+func (e *textEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.texts = append(e.texts, texts...)
+	return e.Fake.Embed(ctx, texts)
+}
+
+// Only the symbols whose text changed are embedded again; the others, also
+// those moved to other lines or re-resolved because a target moved, keep the
+// vector they had.
+func TestRunEmbedsOnlyChangedTexts(t *testing.T) {
+	e := newEnv(t)
+	emb := &textEmbedder{}
+	e.opts.Embedder = emb
+	a := e.write(t, "a.go", "func A1\nfunc A2\nfunc A3\n")
+	c := e.write(t, "c.go", "func C -> a.A3\n")
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	require.Len(t, emb.texts, 4)
+	vectors := func() map[string][]float32 {
+		out := map[string][]float32{}
+		for _, f := range []string{a, c} {
+			items, err := e.store.ByFile(context.Background(), "c", f)
+			require.NoError(t, err)
+			for _, it := range items {
+				out[it.Symbol.Name] = it.Vector
+			}
+		}
+		return out
+	}
+	before := vectors()
+
+	emb.texts = nil
+	e.write(t, "a.go", "func A1\nfunc New\nfunc A2\nfunc A3\n") // A2 and A3 move, C follows A3
+	_, err = e.run(t, nil)
+	require.NoError(t, err)
+	require.Len(t, emb.texts, 1)
+	assert.Contains(t, emb.texts[0], "New")
+	after := vectors()
+	for name, v := range before {
+		assert.Equal(t, v, after[name], name)
+	}
+	assert.Equal(t, e.symbols(t, a)["A3"].ID, e.symbols(t, c)["C"].Relations[0].TargetID)
+
+	emb.texts = nil
+	_, err = e.run(t, func(o *Options) { o.Recreate = true })
+	require.NoError(t, err)
+	assert.Len(t, emb.texts, 5, "a recreate embeds everything")
 }
 
 // A files-only run whose stale referrer was deleted from disk meanwhile (a
@@ -1200,6 +1376,33 @@ func TestDeletedCountsOnlyIndexedFiles(t *testing.T) {
 	st, err = e.run(t, func(o *Options) { o.Files = []string{}; o.Deleted = []string{a} })
 	require.NoError(t, err)
 	assert.Equal(t, 1, st.Deleted)
+}
+
+// A submodule whose directory lost its .git (a copy of a working tree, an
+// interrupted clone) makes git stop at its first file: the ignored files
+// after it stay ignored.
+func TestGitIgnoredPastABrokenSubmodule(t *testing.T) {
+	e := newEnv(t)
+	git := gitIn(t, e.root)
+	git("init", "-q")
+	e.write(t, ".gitignore", "*.gen.go\n")
+	a := e.write(t, "a.gen.go", "func A\n")
+	var subs []string
+	for _, name := range []string{"m1", "m2"} {
+		s := e.write(t, name+"/s.go", "func S\n")
+		subs = append(subs, s)
+		in := gitIn(t, filepath.Dir(s))
+		in("init", "-q")
+		in("add", ".")
+		in("commit", "-qm", "x")
+		git("add", name)
+	}
+	z := e.write(t, "z.gen.go", "func Z\n")
+	for _, s := range subs {
+		require.NoError(t, os.RemoveAll(filepath.Join(filepath.Dir(s), ".git")))
+	}
+	ign := GitIgnored(e.root, []string{a, subs[0], subs[1], z})
+	assert.Equal(t, map[string]bool{a: true, z: true}, ign)
 }
 
 func gitIn(t *testing.T, root string) func(args ...string) {
@@ -1570,4 +1773,37 @@ func TestRunReportsGitRefusedRepository(t *testing.T) {
 	assert.Empty(t, st.Warning)
 	saved, _ = ReadStatus(e.root)
 	assert.Empty(t, saved.Warning)
+}
+
+// purgeStore fails DeleteByFile of file.
+type purgeStore struct {
+	*store.Memory
+	file string
+}
+
+func (p *purgeStore) DeleteByFile(ctx context.Context, collection, file string) error {
+	if file == p.file {
+		return errors.New("disk full")
+	}
+	return p.Memory.DeleteByFile(ctx, collection, file)
+}
+
+// A run that ends between the points of two deleted files forgot the callers
+// of the first one: it was in no state any more, so the next run, done, left
+// them linked to a symbol that no longer exists.
+func TestRunFailureWhilePurgingKeepsCallersQueued(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.write(t, "a.go", "func Target\n"), e.write(t, "b.go", "func Other\n")
+	c := e.write(t, "c.go", "func Caller -> a.Target\n")
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, e.symbols(t, c)["Caller"].Relations[0].TargetID)
+
+	require.NoError(t, os.Remove(a))
+	require.NoError(t, os.Remove(b))
+	_, err = e.run(t, func(o *Options) { o.Store = &purgeStore{e.store, b} })
+	require.EqualError(t, err, "disk full")
+	_, err = e.run(t, nil)
+	require.NoError(t, err)
+	assert.Empty(t, e.symbols(t, c)["Caller"].Relations[0].TargetID, "the target is gone")
 }

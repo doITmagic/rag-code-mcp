@@ -240,7 +240,7 @@ evidence: a method named `GET` in a file that imports no router is no route.
   in another file of the package (`s.Inner.Do()`, common in listmonk), keep
   an empty target qualified name. A call on an interface-typed operand
   targets the interface's method; which implementations it reaches is
-  worked out at query time by method names only
+  worked out at query time from the method sets
   ([tools](../../tools/README.md#rag_find_usages)).
 - Function and method values: only the positions in the table count. Not
   covered: a method value on an operand of unknown type (a local from a
@@ -260,11 +260,11 @@ evidence: a method named `GET` in a file that imports no router is no route.
   receiver of the same name across the whole declaration, not only after its
   declaration (marked as a `shortcut:` in `locals`); a call on a shadowed
   receiver keeps an empty target.
-- The `go.mod` lookup is cached per root + directory and re-read when that
-  `go.mod` changes (mtime) or disappears; a `go.mod` read within 2 s of its
-  mtime is not cached (`parser.Racy`), so a rewrite in the same timestamp
-  tick is seen; a `go.mod` created later in a
-  directory that had none needs a restart to show up. A `go.mod` symlinked
+- The module line of each `go.mod` is cached per root + path and re-read when
+  its mtime changes; one read within 2 s of its mtime is not cached
+  (`parser.Racy`), so a rewrite in the same timestamp tick is seen. The index
+  parses the package files again when the module line changes
+  ([index](../../index/README.md), "3. Scan"). A `go.mod` symlinked
   out of the workspace root is ignored, so the module falls back to the
   directory path.
 - Methods whose receiver type cannot be read produce no symbol.

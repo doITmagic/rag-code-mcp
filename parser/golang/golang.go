@@ -796,15 +796,13 @@ func firstLine(s string) string {
 
 // ---- module path ----
 
-// modCache maps root+dir to a modEntry, so go.mod is read once per directory
-// and only stat-ed afterwards; a go.mod read within the racy window of its
-// mtime is not cached (parser.Racy). shortcut: a go.mod created later in a
-// directory that had none is not seen until a restart.
+// modCache maps root+go.mod path to a modEntry, so a go.mod is read once and
+// only stat-ed afterwards; one read within the racy window of its mtime is not
+// cached (parser.Racy).
 var modCache sync.Map
 
 type modEntry struct {
 	mod   string
-	gomod string // the go.mod it came from, "" when none
 	mtime time.Time
 }
 
@@ -813,35 +811,34 @@ type modEntry struct {
 // relative to root when there is no go.mod.
 func modulePath(root, dir string) string {
 	root, dir = filepath.Clean(root), filepath.Clean(dir)
-	key := root + "\x00" + dir
-	if v, ok := modCache.Load(key); ok {
-		e := v.(modEntry)
-		if e.gomod == "" {
-			return e.mod
-		}
-		if fi, err := os.Stat(e.gomod); err == nil && fi.ModTime().Equal(e.mtime) {
-			return e.mod
-		}
-	}
-	e, at := modEntry{}, time.Now()
 	for d := dir; ; {
-		p := filepath.Join(d, "go.mod")
-		fi, err := os.Stat(p)
-		if m := readModuleLine(root, p); err == nil && m != "" {
-			e = modEntry{mod: joinSlash(m, relSlash(d, dir)), gomod: p, mtime: fi.ModTime()}
-			break
+		if m := moduleLine(root, filepath.Join(d, "go.mod")); m != "" {
+			return joinSlash(m, relSlash(d, dir))
 		}
 		parent := filepath.Dir(d)
 		if d == root || parent == d {
-			e.mod = relSlash(root, dir)
-			break
+			return relSlash(root, dir)
 		}
 		d = parent
 	}
-	if e.gomod == "" || !parser.Racy(e.mtime, at) {
-		modCache.Store(key, e)
+}
+
+// moduleLine is readModuleLine through modCache.
+func moduleLine(root, path string) string {
+	at := time.Now()
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
 	}
-	return e.mod
+	key := root + "\x00" + path
+	if v, ok := modCache.Load(key); ok && v.(modEntry).mtime.Equal(fi.ModTime()) {
+		return v.(modEntry).mod
+	}
+	m := readModuleLine(root, path)
+	if !parser.Racy(fi.ModTime(), at) {
+		modCache.Store(key, modEntry{m, fi.ModTime()})
+	}
+	return m
 }
 
 // readModuleLine is the module path in the go.mod at path, "" when it has

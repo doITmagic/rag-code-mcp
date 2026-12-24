@@ -24,7 +24,7 @@ const (
 
 // ExportsInput is the input of rag_list_package_exports.
 type ExportsInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Absolute path of the top directory of the project the user is working in (required), the same on every call. Find it as the folder opened in the editor, or the nearest parent directory that holds .git (in a monorepo that is the repository root, not a package inside it); without git, the nearest parent that holds a project file (go.mod, package.json, composer.json, pyproject.toml, project.godot); with neither, the smallest directory that holds the files being worked on. Never go up to a directory that holds other projects, the home or a system directory, and never pass a subdirectory of the project."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
 	Package       string   `json:"package" jsonschema:"Full module path (github.com/x/y/pkg, App\\Models, app.models) or a short package name."`
 	Kinds         []string `json:"kinds,omitempty" jsonschema:"Only these symbol kinds."`
 }
@@ -50,7 +50,7 @@ func (t *tools) listExports(ctx context.Context, req *mcp.CallToolRequest, in Ex
 	if err != nil {
 		return fail(err.Error())
 	}
-	w, res := t.open(ctx, req, in.WorkspaceRoot)
+	w, res := t.openLookup(ctx, req, in.WorkspaceRoot)
 	if res != nil {
 		return res, nil, nil
 	}
@@ -60,7 +60,7 @@ func (t *tools) listExports(ctx context.Context, req *mcp.CallToolRequest, in Ex
 	}
 	hits, capped, file, err := moduleSymbols(ctx, w, pkg, scroll)
 	if err != nil {
-		return storeErr(ctx, w, err)
+		return lookupErr(ctx, w, err)
 	}
 	hits = mergeTwins(live(w, hits), func(h *store.Hit) *parser.Symbol { return &h.Symbol })
 	byKind := map[string][]Export{}
@@ -112,7 +112,7 @@ func (t *tools) listExports(ctx context.Context, req *mcp.CallToolRequest, in Ex
 	if len(mods) == 0 && len(ks) > 0 {
 		all, _, _, err := moduleSymbols(ctx, w, pkg, nil)
 		if err != nil {
-			return storeErr(ctx, w, err)
+			return lookupErr(ctx, w, err)
 		}
 		if slices.ContainsFunc(live(w, all), func(h store.Hit) bool { return h.Symbol.Exported }) {
 			return reply("ok", fmt.Sprintf("%q has no exported symbols of kinds %v; drop kinds to list them all", pkg, ks), map[string]any{"package": pkg, "modules": mods, "exports": byKind, "truncated": capped}, w)

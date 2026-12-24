@@ -48,6 +48,7 @@ type Filter struct {
 	TargetQualifiedNames []string // any relation with one of these target_qualified_names
 	TargetNames          []string // any relation with one of these target_names
 	TargetOwners         []string // any relation whose target owner (TargetOwner) is one of these
+	AfterID              string   // the symbol id is greater: the next page of a Scroll that returned MaxScroll hits
 }
 
 // TargetOwner is the owner part of a relation's target qualified name,
@@ -72,12 +73,14 @@ type Store interface {
 
 	Upsert(ctx context.Context, collection string, items []Item) error
 	DeleteByFile(ctx context.Context, collection, filePath string) error
+	// ByFile returns the points of one file with their vectors.
+	ByFile(ctx context.Context, collection, filePath string) ([]Item, error)
 
 	// Search returns the limit nearest symbols by cosine similarity.
 	Search(ctx context.Context, collection string, vector []float32, f Filter, limit int) ([]Hit, error)
 	// Scroll returns up to limit symbols matching f, without a vector. limit
-	// is capped by the implementation (MaxScroll); callers must not depend on
-	// seeing every point.
+	// is capped by the implementation (MaxScroll). The hits are ordered by
+	// symbol id: Filter.AfterID set to the last one's gives the next page.
 	Scroll(ctx context.Context, collection string, f Filter, limit int) ([]Hit, error)
 
 	Close() error

@@ -13,25 +13,27 @@ import (
 
 const ideRules = `# RagCode MCP
 
-This workspace is indexed by RagCode MCP. For anything about the code in it,
-query the index instead of guessing or grepping blindly:
+This workspace is indexed by RagCode MCP. Its tools know the symbols of the
+code and how they refer to each other:
 
-- rag_search: semantic + exact search by name or qualified name. Start here. Add language, path_prefix
-  or kinds to keep other languages or folders out of the results.
-- rag_find_usages: every reference to a symbol.
+- rag_search: find code by name or by what it does; language, path_prefix and
+  kinds narrow it.
+- rag_find_usages: the references to a symbol, resolved through imports and types;
+  for an interface also the types that implement it.
 - rag_call_hierarchy: callers and callees of a function.
 - rag_list_package_exports: the public surface of a package.
-- rag_read_file_context: a file with its symbols and relations.
-- rag_index_workspace: (re)index when a search comes back empty or stale, and
-  after editing files when a response's index block has "watch": such a
-  root is not watched, so edits are not picked up automatically.
+- rag_read_file_context: a symbol with its relations, a line range or a file outline.
+- rag_index_workspace: index now. Runs start on their own; call it only after
+  editing files when an answer's index block has "watch" (that workspace is not
+  watched).
 
-Always pass workspace_root: the absolute path of this project's top directory,
-the same on every call: the folder opened in the editor, or the nearest parent
-that holds .git (the repository root, also in a monorepo) or, without git, a
-project file (go.mod, package.json, composer.json, pyproject.toml,
-project.godot); with neither, the smallest directory that holds the files
-being worked on. Never a subdirectory of it, never a parent of other projects.
+Use grep for string literals, struct fields, local variables and file types
+RagCode does not parse (rag_server_info lists its languages).
+
+Pass workspace_root on every call: the absolute path of this project's top
+directory, the repository root (the directory with .git), also in a monorepo;
+without git, the directory with the project file (go.mod, package.json, ...).
+Never a subdirectory of it or a parent of several projects.
 `
 
 // IDEPointer is the line WriteIDERules adds to the PointerFiles.
@@ -69,8 +71,8 @@ func WriteIDERules(root string) error {
 	}
 	for _, rel := range instructionFiles {
 		path := filepath.Join(root, filepath.FromSlash(rel))
-		if _, err := os.Stat(path); err != nil {
-			continue // only files the project already has
+		if fi, err := os.Stat(path); err != nil || fi.IsDir() {
+			continue // only files the project already has (.clinerules may be a directory)
 		}
 		if err := appendPointer(real, path, ""); err != nil {
 			errs = append(errs, err)

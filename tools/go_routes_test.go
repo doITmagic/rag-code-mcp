@@ -191,9 +191,13 @@ func Register(r *gin.Engine) {
 
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "acme.test/app/web.ListUsers", "direction": "incoming"})
 	require.Equal(t, "ok", r.Status, r.Message)
-	var tree struct{ Text string }
+	var tree struct{ Incoming *Node }
 	data(t, r, &tree)
-	assert.Contains(t, tree.Text, qn+" (")
-	assert.Contains(t, tree.Text, "routes.go:9)", "the GET route on line 9 calls ListUsers")
-	assert.NotContains(t, tree.Text, "routes.go:10)", "the DELETE route on line 10 does not call ListUsers")
+	var routeLines []int
+	for _, c := range tree.Incoming.Children { // Register, which names the handler, is the other caller
+		if c.QualifiedName == qn {
+			routeLines = append(routeLines, c.StartLine)
+		}
+	}
+	assert.Equal(t, []int{9}, routeLines, "the GET route on line 9 calls ListUsers, the DELETE route on line 10 does not")
 }

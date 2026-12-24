@@ -94,7 +94,7 @@ func TestSearchWrongOwnerListsSymbolsOfThatName(t *testing.T) {
 	}
 	data(t, r, &out)
 	require.NotEmpty(t, out.Results)
-	assert.Equal(t, "Foo", out.Results[0].Name)
+	assert.Equal(t, "m/pkg.Foo", out.Results[0].QualifiedName)
 	assert.Equal(t, "name", out.Results[0].Match)
 	// A right qualified name stays an exact match.
 	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "pkg.Foo", "limit": 3})

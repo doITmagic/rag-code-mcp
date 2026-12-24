@@ -236,7 +236,22 @@ func (d *DB) Ensure(ctx context.Context, coll string, n int) (recreated bool, er
 	if _, err := tx.ExecContext(ctx, "INSERT INTO meta(key, value) VALUES('dim', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", strconv.Itoa(n)); err != nil {
 		return false, d.wrap(coll, err)
 	}
-	return recreated, d.wrap(coll, tx.Commit())
+	if err := tx.Commit(); err != nil {
+		return false, d.wrap(coll, err)
+	}
+	if recreated {
+		shrink(ctx, db)
+	}
+	return recreated, nil
+}
+
+// shrink gives the space of an emptied collection back to the disk: SQLite
+// keeps the pages of deleted rows in the file. Best effort: with a reader in
+// another process it fails, and the pages are reused instead.
+func shrink(ctx context.Context, db *sql.DB) {
+	if _, err := db.ExecContext(ctx, "VACUUM"); err == nil {
+		_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
 }
 
 // Exists reports whether coll exists. It never creates anything.
@@ -277,7 +292,11 @@ func (d *DB) Drop(ctx context.Context, coll string) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM fields; DELETE FROM points"); err != nil {
 		return d.wrap(coll, err)
 	}
-	return d.wrap(coll, tx.Commit())
+	if err := tx.Commit(); err != nil {
+		return d.wrap(coll, err)
+	}
+	shrink(ctx, db)
+	return nil
 }
 
 // Close closes every open collection. The DB stays usable: a later call

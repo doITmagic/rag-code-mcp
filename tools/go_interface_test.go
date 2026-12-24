@@ -195,3 +195,90 @@ func TestExportsListGoInterfaceMethodsOnTheInterface(t *testing.T) {
 	methods, _ := exports("method")
 	assert.Equal(t, []string{"example.com/app/api.Repo.Find", "example.com/app/api.Repo.Save", "example.com/app/api.Sql.Find"}, names(methods["method"]))
 }
+
+// Go has no implements clause: rag_find_usages of an interface lists the
+// types whose method set covers it, embedded interfaces and promoted methods
+// included, and says how it knows.
+func TestUsagesOfGoInterfaceListItsImplementers(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"go.mod": goMod,
+		"api/repo.go": "package api\n\ntype Finder interface{ Find(id int) string }\n\n" +
+			"type Repo interface {\n\tFinder\n\tSave()\n}\n\ntype Empty interface{}\n\nfunc Use(r Repo) { r.Save() }\n",
+		"sql/sql.go": "package sql\n\ntype base struct{}\n\nfunc (base) Find(id int) string { return \"\" }\n\n" +
+			"type Full struct{ base }\n\nfunc (*Full) Save() {}\n\ntype Half struct{}\n\nfunc (Half) Save() {}\n\ntype Other struct{}\n\nfunc (Other) Save() {}\n\nfunc (Other) Find(name string) string { return \"\" }\n\ntype Fn func()\n\nfunc (Fn) Save() {}\n\nfunc (Fn) Find(id int) string { return \"\" }\n",
+	})
+	impls := func(symbol string, limit int) (got []string, r Response) {
+		t.Helper()
+		r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol, "limit": limit})
+		require.Equal(t, "ok", r.Status, r.Message)
+		var out struct {
+			Files []FileUsages `json:"files"`
+		}
+		data(t, r, &out)
+		for _, f := range out.Files {
+			for _, u := range f.Usages {
+				if u.Kind == "implements" {
+					got = append(got, u.Caller)
+					assert.Contains(t, u.Text, "type ")
+				}
+			}
+		}
+		return got, r
+	}
+	const sql = "example.com/app/sql."
+	got, r := impls("api.Repo", 0)
+	assert.Equal(t, []string{sql + "Full", sql + "Fn"}, got)
+	assert.Contains(t, r.Message, "2 are the types that implement it")
+	got, _ = impls("api.Finder", 0)
+	assert.Equal(t, []string{sql + "base", sql + "Full", sql + "Fn"}, got)
+	got, r = impls("api.Finder", 2)
+	assert.Len(t, got, 2)
+	assert.Contains(t, r.Message, "raise limit")
+	got, _ = impls("api.Empty", 0)
+	assert.Empty(t, got, "every type satisfies an empty interface: saying so helps nobody")
+
+	v.addFiles(t, map[string]string{
+		"ast/a.go": "package ast\n\ntype Expr interface{ exprNode() }\n\ntype Lit struct{}\n\nfunc (Lit) exprNode() {}\n\nfunc Walk(e Expr) { e.exprNode() }\n",
+		"cql/b.go": "package cql\n\ntype Expr interface{ exprNode() }\n\ntype Col struct{}\n\nfunc (Col) exprNode() {}\n",
+		"cyc/c.go": "package cyc\n\ntype I interface {\n\tM()\n\tN()\n}\n\ntype A struct {\n\t*B\n\t*C\n}\n\ntype B struct{ *A }\n\nfunc (*A) N() {}\n\ntype C struct{}\n\nfunc (C) M() {}\n",
+		"net/n.go": "package net\n\nimport \"io\"\n\ntype Conn interface {\n\tio.Closer\n\tID() string\n}\n\ntype User struct{}\n\nfunc (User) ID() string { return \"\" }\n",
+	})
+	got, _ = impls("ast.Expr", 0)
+	assert.Equal(t, []string{"example.com/app/ast.Lit"}, got, "an unexported method belongs to its package")
+	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "cql.Col.exprNode"})
+	assert.Equal(t, "ok", r.Status)
+	assert.NotContains(t, r.Message, "via")
+	got, _ = impls("cyc.I", 0)
+	assert.ElementsMatch(t, []string{"example.com/app/cyc.A", "example.com/app/cyc.B"}, got, "types that embed each other")
+	got, r = impls("net.Conn", 0)
+	assert.Equal(t, []string{"example.com/app/net.User"}, got)
+	assert.Contains(t, r.Message, "the methods of io.Closer, which it embeds from outside the workspace, were not checked")
+}
+
+func TestGoShape(t *testing.T) {
+	want := "func(Context, int, int, func(string) any, ...T) (*Task, error)"
+	for _, sig := range []string{
+		"Do(ctx context.Context, a, b int, f func(k string) interface{}, r ...T) (t *Task, err error)",
+		"func (s *Srv) Do(context.Context, int, int, func(string) any, ...p.T) (*a2a.Task, error)",
+		"func (s Srv) Do(\n\tctx context.Context, // why\n\ta int, b int,\n\tf func(string) any, r ...T,\n) (*Task, error)",
+	} {
+		assert.Equal(t, want, goShape(sig), sig)
+	}
+	assert.Equal(t, "func()", goShape("Close()"))
+	assert.Equal(t, goShape("Write(p []byte, r rune)"), goShape("Write(p []uint8, r int32)"))
+	for _, sig := range []string{"", "func (s *List[T]) Get() T", "not a method", "io.Closer"} {
+		assert.Empty(t, goShape(sig), sig)
+	}
+}
+
+// A search in one directory that finds nothing says where it looked, and a
+// PHP static property is found by its $name.
+func TestGrepNoteNamesTheDirectory(t *testing.T) {
+	v := newEnv(t, true, nil)
+	v.addFiles(t, map[string]string{"q/b.fk": "func Q\n  uses onlyHere\n  self::$bar\n"})
+	r, _ := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "onlyHere", "path_prefix": "pkg"})
+	assert.Contains(t, r.Message, "under "+filepath.Join(v.root, "pkg"))
+	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Foo::$bar"})
+	assert.Contains(t, r.Message, `finds "$bar" on 1 lines`)
+}

@@ -25,7 +25,7 @@ server) and `Memory` (in memory, used by tests).
 graph LR
     APP[internal/app] -->|NewSQLite| ST[store.Store]
     ENG[engine] -->|Search / Scroll / CollectionExists / VectorSize| ST
-    IDX[index] -->|EnsureCollection / Upsert / DeleteByFile / Scroll| ST
+    IDX[index] -->|EnsureCollection / Upsert / DeleteByFile / ByFile / Scroll| ST
     TOOLS[tools] -->|Filter, Hit, MaxScroll| ST
     ST -->|SQLite| VDB[(vecdb)]
     ST -->|Memory| MEM[(map in RAM)]
@@ -59,7 +59,7 @@ Tests:
 |---|---|
 | [`store_test.go`](store_test.go) | `TestStoreContract` runs the same behaviour checks on `Memory` and `SQLite`; `qnSuffixes` and `dirParts` |
 | [`memory_test.go`](memory_test.go) | `Memory` filters, search order, collection lifecycle, delete by file, the `MaxScroll` cap and cancelled contexts |
-| [`zz_verify_test.go`](zz_verify_test.go) | verification tests that pin parity between both stores: `PathPrefix` as a directory (not a string prefix), empty `QualifiedSuffix`, delete of a missing collection, search limit edges, scroll paging past 256, awkward payload strings, large result pages, mixed-separator qualified names and route paths, an empty path never being a wildcard, overwrite and relative paths; plus `Memory` under a cancelled context and the race detector |
+| [`zz_verify_test.go`](zz_verify_test.go) | verification tests that pin parity between both stores: `PathPrefix` as a directory (not a string prefix), empty `QualifiedSuffix`, delete of a missing collection, search limit edges, scroll paging past 256, pages past `MaxScroll` with `AfterID`, `ByFile` with vectors, awkward payload strings, large result pages, mixed-separator qualified names and route paths, an empty path never being a wildcard, overwrite and relative paths; plus `Memory` under a cancelled context and the race detector |
 
 ## Key types and functions
 
@@ -74,6 +74,7 @@ type Store interface {
 
     Upsert(ctx, collection string, items []Item) error
     DeleteByFile(ctx, collection, filePath string) error
+    ByFile(ctx, collection, filePath string) ([]Item, error)
 
     Search(ctx, collection string, vector []float32, f Filter, limit int) ([]Hit, error)
     Scroll(ctx, collection string, f Filter, limit int) ([]Hit, error)
@@ -90,8 +91,9 @@ type Store interface {
 | `DeleteCollection` | removes the collection; `ErrNotFound` when it is missing |
 | `Upsert` | inserts or replaces points by `Symbol.ID`; every vector must have the collection's size |
 | `DeleteByFile` | removes every symbol whose `file_path` equals the argument. An empty path is refused with an error: it is never a wildcard |
+| `ByFile` | every symbol of one file with its vector. An empty path is refused too |
 | `Search` | the `limit` nearest symbols by cosine similarity that match `f`, best first, ties broken by id. `limit <= 0` returns no hits |
-| `Scroll` | up to `limit` symbols matching `f`, ordered by id, without scores (`Score` is 0). `limit` is capped at `MaxScroll`; a negative limit means `MaxScroll` |
+| `Scroll` | up to `limit` symbols matching `f`, ordered by id, without scores (`Score` is 0). `limit` is capped at `MaxScroll`; a negative limit means `MaxScroll`. The next page is the same filter with `AfterID` set to the last hit's id |
 
 Collection names are opaque to the store; the engine derives them from the
 root.
@@ -121,9 +123,11 @@ field must match (AND).
 | `TargetIDs` | list | any relation of the symbol has one of these `target_id`s |
 | `TargetQualifiedNames` | list | any relation has one of these `target_qualified_name`s |
 | `TargetNames` | list | any relation has one of these `target_name`s |
+| `TargetOwners` | list | the owner part (`TargetOwner`) of any relation's target is one of these |
+| `AfterID` | single | the symbol id is greater (the next page of a `Scroll`) |
 
-The four list fields `IDs`, `TargetIDs`, `TargetQualifiedNames` and
-`TargetNames` (plus `Kinds`) are "any of"; the rest are single values.
+The list fields `IDs`, `TargetIDs`, `TargetQualifiedNames`, `TargetNames`,
+`TargetOwners` and `Kinds` are "any of"; the rest are single values.
 
 ### `MaxScroll`
 
@@ -131,10 +135,9 @@ The four list fields `IDs`, `TargetIDs`, `TargetQualifiedNames` and
 const MaxScroll = 1000
 ```
 
-The hard cap on one `Scroll` call. Callers must not depend on seeing every
-point: a page of exactly `MaxScroll` hits may be incomplete. The
-[index](../index/README.md) relation pass splits its value lists when a page
-is full, and `rag_list_package_exports` in [tools](../tools/README.md) reports
+The hard cap on one `Scroll` call: a page of exactly `MaxScroll` hits may be
+incomplete. The [index](../index/README.md) relation pass then reads the next
+page (`AfterID`), and `rag_list_package_exports` in [tools](../tools/README.md) reports
 `truncated` in that case.
 
 ### `ErrNotFound`
@@ -191,7 +194,9 @@ keyword matches:
   `\w\pkg\sub` ... `\`).
 
 **Queries.** `Filter` is translated to a `vecdb.Cond` (one `Match` per set
-field, AND between them). `Search` and `Scroll` decode each payload back into
+field, AND between them, the most selective field first: ids and qualified
+names before file, name, kind and language, since `vecdb` looks up the first
+one and checks the others on what it left). `Search` and `Scroll` decode each payload back into
 a `Symbol`; a payload that does not decode is an error naming the point id.
 
 **Scroll with limit 0** still reports a missing collection (`ErrNotFound`)
@@ -211,7 +216,7 @@ index and tools tests, and by `internal/app` tests through `app.Options`.
 - `Filter.matches` applies the same rules as the SQLite fields:
   `PathPrefix` goes through the same `dirParts` list, `QualifiedSuffix`
   through `parser.MatchQualified`.
-- `DeleteByFile` refuses an empty path, as `SQLite` does.
+- `DeleteByFile` and `ByFile` refuse an empty path, as `SQLite` does.
 
 The parity between the two is what `TestStoreContract` and the
 `zz_verify_test.go` probes check.

@@ -80,7 +80,7 @@ graph TD
 | `watch_linux_test.go` | All roots share one inotify instance (nested roots both see an event, `Close` releases it); a watcher that cannot start is retried; an event overflow re-walks the tree so new directories are watched again. |
 | `iderules_fifo_test.go` | Build tag `unix`. A FIFO at `CLAUDE.md` is refused by `WriteIDERules` instead of blocking it, and `AGENTS.md` still gets the pointer. |
 | `prefix_test.go` | `Search` adds the model's query prefix. |
-| `missing_root_test.go` | Known roots that are not on disk: one log line, index and `roots.json` entry deleted after 30 days, kept when the root is back. |
+| `missing_root_test.go` | Known roots that are not on disk: one log line, index and `roots.json` entry deleted after 30 days, kept when the root is back; a root in use loses its `missing` mark (`TestUsedRootIsNotMissing`). |
 | `roots_bom_test.go` | A `roots.json` with a UTF-8 BOM is read and kept; an invalid one is moved to `roots.json.bad` before the new list is written. |
 | `unsure_root_test.go` | A subdirectory of a repository, a directory holding several projects and a subdirectory of a known root are refused with candidates; a confirmed or known root is not asked again. |
 | `windows_root_test.go` | Windows system directories refused as roots: `windowsSystemDir`, `wslWindowsSystemDir` and `wslBroadDir` (`/mnt`, a drive mount, the Windows user home seen from WSL) and `diskCase` (the on-disk spelling, on a temp dir) as pure functions on every OS, and through `validateRoot` on Windows only. |
@@ -229,7 +229,7 @@ A known root that is not on disk at start-up is marked by an empty file
 (`forgetAfter`), `Resume` deletes that index directory and drops the root from
 `roots.json`; the index is a cache, a later visit rebuilds it. A root that is
 back in between (a drive that was not mounted) loses the mark and keeps its
-index. A missing root without an index leaves `roots.json` at once. All
+index; the mark also goes the moment a tool is called on the root. A missing root without an index leaves `roots.json` at once. All
 missing roots share one log line per start.
 
 ---
@@ -526,7 +526,7 @@ Keys from [internal/config](../internal/config/README.md):
 | Path | Writer |
 |------|--------|
 | `~/.ragcode/roots.json`, `~/.ragcode/roots.json.lock`, `~/.ragcode/roots.json.bad` (an unreadable `roots.json`, moved aside) | `registerRoot`; `Resume` when it forgets a missing root |
-| `~/.ragcode/index/<collection>/missing` | `Resume`, while the root is not on disk |
+| `~/.ragcode/index/<collection>/missing` | `Resume`, while the root is not on disk; removed by `Workspace` |
 | `<root>/.ragcode/RAGCODE.md`, `<root>/.ragcode/.gitignore` | `WriteIDERules` |
 | pointer line in the instruction files above | `WriteIDERules` |
 | `~/.ragcode/index/<collection>/watch.lock` | `startWatcher` (the watching leader holds it) |

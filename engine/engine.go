@@ -199,6 +199,7 @@ func (e *Engine) Workspace(root string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	os.Remove(missingMark(real)) // in use, so not missing: a drive mounted after the server started
 	e.mu.Lock()
 	_, seen := e.ws[real]
 	e.mu.Unlock()
@@ -575,7 +576,6 @@ func (e *Engine) Resume(ctx context.Context) {
 			}
 			continue
 		}
-		os.Remove(missingMark(root))
 		w, err := e.Workspace(root)
 		if errors.Is(err, ErrClosed) {
 			return

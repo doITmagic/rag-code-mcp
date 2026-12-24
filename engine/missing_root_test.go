@@ -62,3 +62,20 @@ func TestMissingRootsAreForgotten(t *testing.T) {
 	assert.FileExists(t, filepath.Join(index.Dir(recent), "index.db"))
 	assert.NoFileExists(t, missingMark(recent), "back: the time starts again when it goes missing next")
 }
+
+// A server that starts before a drive is mounted marks its root missing; the
+// root used later that day is not missing since then.
+func TestUsedRootIsNotMissing(t *testing.T) {
+	t.Setenv("RAGCODE_HOME", t.TempDir())
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module x\n"), 0o644))
+	require.NoError(t, os.MkdirAll(index.Dir(root), 0o755))
+	require.NoError(t, os.WriteFile(missingMark(root), nil, 0o644))
+	cfg := config.Default()
+	cfg.AutoIndex = false
+	e := New(cfg, store.NewMemory(), &embed.Fake{}, slog.New(slog.DiscardHandler))
+	defer e.Close()
+	_, err := e.Workspace(root)
+	require.NoError(t, err)
+	assert.NoFileExists(t, missingMark(root))
+}

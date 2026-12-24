@@ -93,7 +93,7 @@ func TestUsagesOfGoMethodThroughInterface(t *testing.T) {
 }
 
 // A method promoted from an embedded struct counts in the embedding type's
-// method set (barou's agent tasks): SessionTask implements Task with the
+// method set: SessionTask implements Task with the
 // Name of BaseTask, so the interface's callers are usages of both methods.
 func TestGoPromotedMethodImplementsInterface(t *testing.T) {
 	v := newEnv(t, false, nil)

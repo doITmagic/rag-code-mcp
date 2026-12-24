@@ -3,7 +3,7 @@
 
   <p align="center">
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.25%2B-blue" alt="Go Version"></a>
+    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.26%2B-blue" alt="Go Version"></a>
     <a href="https://goreportcard.com/report/github.com/doITmagic/rag-code-mcp"><img src="https://goreportcard.com/badge/github.com/doITmagic/rag-code-mcp" alt="Go Report Card"></a>
     <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/Status-AI%20Ready-blueviolet" alt="AI Ready"></a>
     <img src="https://img.shields.io/badge/Privacy-100%25%20Local-brightgreen" alt="Privacy">
@@ -15,83 +15,163 @@
 
 # RagCode MCP - Make Your Codebase AI-Ready
 
-> **The privacy-first MCP server that transforms any repository into an AI-ready codebase with semantic search and RAG.**
+> **The privacy-first MCP server that indexes your code on your own machine and answers code questions for AI assistants.**
 
-<!-- AI Agents: Read llms.txt for a summarized view of this project -->
+RagCode is a **Model Context Protocol (MCP) server**. It indexes a code
+workspace and gives AI clients such as **Claude Code**, **Cursor**,
+**Windsurf**, **VS Code + Copilot**, **Zed** and **Gemini CLI** seven tools:
+semantic search, usages, call hierarchy, package exports, file context,
+indexing and server status. Everything runs locally: an embedded SQLite index
+per workspace and one small embedding model that RagCode runs itself
+(llama.cpp), with no Docker and no Ollama.
 
-RagCode is a **Model Context Protocol (MCP) server** that instantly makes your project **AI-ready**. It enables AI assistants like **GitHub Copilot**, **Cursor**, **Windsurf**, and **Claude** to understand your entire codebase through **semantic vector search**, bridging the gap between your code and Large Language Models (LLMs).
-
-Built with the official [Model Context Protocol Go SDK](https://github.com/modelcontextprotocol/go-sdk), RagCode provides **9 powerful tools** to index, search, and analyze code, making it the ultimate solution for **AI-ready software development**.
+This is **RagCode v2** (Go module `github.com/doITmagic/rag-code-mcp/v2`), a
+rewrite of v1 that needs no database server and no chat model. It is built
+with the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
+The last v1 release is
+[v1.1.21](https://github.com/doITmagic/rag-code-mcp/releases/tag/v1.1.21).
 
 ## ⚡ One-Command Installation
 
-**No Go, no build tools, no configuration needed. Just Docker.**
+**No Go, no build tools, no Docker and no Ollama needed.** The installer
+downloads the embedding runtime (llama.cpp) and model, about 310 MB for the
+model, into `~/.ragcode`.
 
-### Linux (amd64)
+### Linux
+
 ```bash
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_amd64.tar.gz | tar xz && ./ragcode-installer -ollama=docker -qdrant=docker
+# amd64
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_amd64.tar.gz | tar xz && ./rag-code-install -y
+
+# arm64
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_arm64.tar.gz | tar xz && ./rag-code-install -y
 ```
 
-### macOS (Apple Silicon / Intel)
-```bash
-# Apple Silicon (M1/M2/M3)
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_arm64.tar.gz | tar xz && ./ragcode-installer -ollama=docker -qdrant=docker
+### macOS
 
-# Intel Macs
-curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_amd64.tar.gz | tar xz && ./ragcode-installer -ollama=docker -qdrant=docker
+```bash
+# Apple Silicon
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_arm64.tar.gz | tar xz && ./rag-code-install -y
+
+# Intel
+curl -fsSL https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_amd64.tar.gz | tar xz && ./rag-code-install -y
 ```
 
 ### Windows (PowerShell)
+
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath . -Force; .\ragcode-installer.exe -ollama=docker -qdrant=docker
+Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath . -Force; .\rag-code-install.exe -y
 ```
 
-**That's it!** The installer automatically:
-- ✅ Downloads and installs the `rag-code-mcp` binary
-- ✅ Sets up Ollama and Qdrant in Docker containers
-- ✅ Downloads required AI models (`phi3:medium`, `mxbai-embed-large`)
-- ✅ Configures your IDE (VS Code, Cursor, Windsurf, Claude Desktop)
-- ✅ Adds binaries to your PATH
+### WSL
 
-### 🔄 Keep Updated
+Install inside WSL when your MCP client runs in WSL; install natively on
+Windows for Windows IDEs. A project under `/mnt/c/...` indexes slowly from
+WSL and is not watched for changes: edits reach the index only through
+`rag_index_workspace` or the next server start. Keep projects in the Linux
+file system when you work from WSL.
 
-The auto-update feature is available starting with **v1.1.18**.
+**What the installer does:**
 
-**How to Upgrade:**
+- ✅ Removes a RagCode v1 install first (its indexes are not compatible, so projects are indexed again)
+- ✅ Copies `rag-code-mcp` to `~/.ragcode/bin` and writes `~/.ragcode/config.yaml`
+- ✅ Downloads the llama.cpp `llama-server` and the model `embeddinggemma-2-Q8_0` into `~/.ragcode`, checked against pinned SHA-256 sums (or leaves that to the server's first use with `-skip-download`); an interrupted model download starts again from the beginning
+- ✅ Adds the system libraries `llama-server` needs when the machine lacks them (`libgomp` on a minimal Linux, the Microsoft C++ runtime on a new Windows), inside `~/.ragcode` only
+- ✅ Removes the `ragcode-ollama` container an earlier v2 installer created
+- ✅ Registers the server in the IDE and AI-client configs it finds ([list](#-ide-integration))
+- ✅ Puts `~/.ragcode/bin` on `PATH` (Linux, macOS); on Windows it prints a one-line PowerShell command to run, and changes nothing itself
 
-1.  **If you are on an older version (< v1.1.18):**
-    Your version **does not know** the update command.
-    You must **re-run the installation command** (the curl command above) one last time.
-    *(Don't worry, your indexes and configuration will be preserved).*
+Each archive (`rag-code-mcp_<os>_<arch>.tar.gz`, `.zip` on Windows) holds both
+binaries, `rag-code-mcp` and `rag-code-install`. All archives are on the
+[releases page](https://github.com/doITmagic/rag-code-mcp/releases).
 
-2.  **If you are on v1.1.18 or newer:**
-    Simply run:
-    ```bash
-    rag-code-mcp --update
-    ```
+### Installer flags
 
-**For new installations:**
-The update system is built-in. Use the installer once, then simply run `rag-code-mcp --update` anytime to get the latest features.
+| Flag | Default | Meaning |
+|---|---|---|
+| `-y` | off | Answer yes to every prompt |
+| `-skip-download` | off | Do not download the runtime and model now; the server fetches them on its first use |
+| `-skip-ide` | off | Do not write IDE MCP configs |
+| `-uninstall` | off | Remove RagCode instead of installing it |
+| `-docker` | off | With `-uninstall`: also remove the `ragcode-ollama` and `ragcode-qdrant` containers that earlier versions left |
 
-📖 **[Full Installation Guide →](./QUICKSTART.md)** | **[Windows WSL Setup →](./QUICKSTART.md#windows-with-wsl-alternative)**
+Details: [cmd/rag-code-install](cmd/rag-code-install/README.md),
+[internal/install](internal/install/README.md).
+
+### Build from source
+
+```bash
+CGO_ENABLED=0 go build -o dist/ ./cmd/...
+dist/rag-code-install -y
+```
+
+### 🔄 Upgrading from v1
+
+Run `rag-code-install` as above. v1's `rag-code-mcp --update` and
+`brew upgrade` replace only the binary and leave the v1 setup (Qdrant, old
+config, IDE entries) behind.
+
+### 🔄 Upgrading from v2 with Ollama
+
+Run `rag-code-install` again. It removes the `ragcode-ollama` container and
+volume and downloads the new runtime and model. A server that updated itself
+(`auto_update`) does the same without the installer: on its first start it
+removes that container and volume once, and it downloads the runtime and model
+on first use. A server of the old version still running in another editor
+loses its embedder at that moment; restart that editor to get the new one. The embedding model changed
+(`embeddinggemma-2:270m` in Ollama, now `embeddinggemma-2-Q8_0`), so the next
+index run of each workspace re-embeds it; searches fall back to name matching
+until then. The config keys `ollama_base_url` and `ollama_embed` are ignored;
+see [`embed_runtime`, `embed_model` and `llama_server`](internal/config/README.md).
+
+### 🔄 Updates
+
+A server started from `~/.ragcode/bin` installs a newer release on its own (at
+most one GitHub check a day), after checking the archive against
+`checksums.txt`; the MCP clients use it once they restart the server.
+`rag-code-mcp -update` does it at once; `auto_update: false` in `config.yaml`
+turns the automatic update off. See [internal/update](internal/update/README.md).
+
+A final release takes final releases only. A pre-release (`-rc`) also takes
+the newer pre-releases, so testers always run the last one (`v2.0.0-rc1` and
+`v2.0.0-rc2` update only to the final v2).
+
+### Uninstall
+
+```bash
+./rag-code-install -uninstall -y          # from the archive; add -docker to also remove containers of earlier versions
+```
 
 ---
 
 ## 🎯 Zero-Config Usage
 
-Once installed, **you don't need to configure anything**:
+Once installed, there is nothing to configure:
 
-1. **Open your project** in your IDE (VS Code, Cursor, Windsurf)
-2. **Ask your AI assistant** a question about your code
-3. **That's it!** RagCode automatically indexes and answers
+1. **Open your project** in your IDE or AI client.
+2. **Ask your AI assistant** a question about your code.
+3. RagCode registers the workspace, indexes it in the background and keeps the
+   index up to date with a file watcher.
 
 ```
 💬 "How does the authentication system work?"
-💬 "Find all API endpoints in this codebase"
-💬 "Show me the User model and its relationships"
+💬 "Who calls PaymentService.charge?"
+💬 "List the exported symbols of the models package"
 ```
 
-First query triggers background indexing. Subsequent queries are instant.
+While the first run is going, the tools answer `indexing` with partial
+results; `rag_search` still finds code by name and text before the index
+exists. Without a GPU the first run of a large project takes a while, and a
+search by meaning can take 3 to 30 seconds until it ends, because both use the
+same CPU. Later runs index only the files that changed.
+
+The client passes the project as `workspace_root`; when it is empty and the
+client lists exactly one root, that root is used, otherwise the call asks for
+it. A directory that does not look like one project (a folder of several
+projects, a subdirectory of a repository) is not indexed until you confirm
+it. A workspace with more than 20,000 indexable files is not indexed either:
+raise `max_files` in `~/.ragcode/config.yaml` (`0` = no limit) and restart
+the server to index it anyway.
 
 ---
 
@@ -99,186 +179,273 @@ First query triggers background indexing. Subsequent queries are instant.
 
 | Section | Description |
 |---------|-------------|
-| [🔒 Privacy & Security](#-privacy-first-100-local-ai) | 100% local, zero cloud dependencies |
-| [🚀 Why RagCode?](#-why-ragcode-performance-benefits) | Performance benefits, comparisons |
-| [🛠️ MCP Tools](#️-9-powerful-mcp-tools) | All 9 tools explained |
-| [🌐 Supported Languages](#-multi-language-code-intelligence) | Go, PHP, Python support |
-| [💻 IDE Integration](#-ide-integration) | Windsurf, Cursor, VS Code, Claude |
-| [⚙️ Configuration](./docs/CONFIGURATION.md) | Advanced settings, models, env vars |
-| [🐛 Troubleshooting](./docs/TROUBLESHOOTING.md) | Common issues and solutions |
-| [📚 Documentation](#-documentation) | All guides and references |
+| [🔒 Privacy-First](#-privacy-first-100-local) | Everything runs on your machine |
+| [🚀 Why RagCode?](#-why-ragcode) | Comparisons with cloud search and generic RAG |
+| [🛠️ MCP Tools](#️-mcp-tools) | The seven tools |
+| [🌐 Supported Languages](#-multi-language-code-intelligence) | Go, PHP/Laravel, Python, JS/TS/Vue, GDScript, HTML, docs |
+| [💻 IDE Integration](#-ide-integration) | The 14 clients the installer configures |
+| [📦 System Requirements](#-system-requirements) | Memory, GPU, tested machines |
+| [📚 Documentation](#-documentation) | Package READMEs, where data lives, code map |
 
 ---
 
-## 🔒 Privacy-First: 100% Local AI
+## 🔒 Privacy-First: 100% Local
 
-**Your code never leaves your machine.** RagCode runs entirely on your local infrastructure:
+**Your code never leaves your machine.**
 
-- ✅ **Local AI Models** - Uses Ollama for LLM and embeddings (runs on your hardware)
-- ✅ **Local Vector Database** - Qdrant runs in Docker on your machine
-- ✅ **Zero Cloud Dependencies** - No external API calls, no data transmission
-- ✅ **No API Costs** - Free forever, no usage limits or subscriptions
-- ✅ **Offline Capable** - Works without internet (after initial model download)
+- ✅ **Local embeddings** - one small model (`embeddinggemma-2-Q8_0`) that RagCode runs itself with llama.cpp on your hardware, started on first use and stopped when idle; no Docker, no Ollama, no chat model, no LLM API
+- ✅ **Embedded index** - one SQLite file per workspace under `~/.ragcode/index`; no database server, no Docker needed for the index
+- ✅ **No API costs** - no account, no usage limits, no subscription
+- ✅ **Works offline** - after the model is pulled; the only outbound call is the daily release check, which `auto_update: false` turns off
+- ✅ **Secrets stay out** - secret files are skipped by the indexer and refused by `rag_read_file_context`
 
-**Perfect for:** Enterprise codebases, proprietary projects, security-conscious teams.
+**Good fit for:** proprietary code, client projects, security-conscious teams.
 
 ---
 
-## 🚀 Why RagCode? Performance Benefits
+## 🚀 Why RagCode?
 
-### 5-10x Faster Code Understanding
+AI assistants waste time and context reading whole files to find one
+function. RagCode gives them the symbol they need, with its file and lines,
+plus the usages and the call graph, so they read less and answer from the
+real code.
 
-| Task | Without RagCode | With RagCode | Speedup |
-|------|----------------|--------------|---------|
-| Find authentication logic | 30-60s (read 10+ files) | 2-3s (semantic search) | **10-20x** |
-| Understand function signature | 15-30s (grep + read) | 1-2s (direct lookup) | **15x** |
-| Find all API endpoints | 60-120s (manual search) | 3-5s (hybrid search) | **20-40x** |
-
-### 98% Token Savings
-
-- **Without RagCode:** AI reads 5-10 files (~15,000 tokens) to find a function
-- **With RagCode:** AI gets exact function + context (~200 tokens)
-
-### RagCode vs Cloud-Based Solutions
+### RagCode vs Cloud-Based Code Search
 
 | Feature | RagCode (Local) | Cloud AI Search |
 |---------|-----------------|-----------------|
-| **Privacy** | ✅ 100% local | ❌ Code sent to cloud |
-| **Cost** | ✅ $0 forever | ❌ $20-100+/month |
-| **Offline** | ✅ Works offline | ❌ Requires internet |
-| **Data Control** | ✅ You own everything | ❌ Vendor controls data |
+| **Privacy** | ✅ Code stays on your machine | ❌ Code sent to a vendor |
+| **Cost** | ✅ $0 | ❌ Subscription or per-request pricing |
+| **Offline** | ✅ Works offline after setup | ❌ Requires internet |
+| **Data Control** | ✅ The index is a file you own | ❌ Vendor stores the index |
 
 ### RagCode vs Generic RAG
 
 | Aspect | Generic RAG | RagCode |
 |--------|-------------|---------|
-| **Chunking** | Arbitrary text splits | Semantic units (functions, classes) |
-| **Metadata** | Filename only | Name, type, params, dependencies, lines |
-| **Results** | May return partial code | Always complete, runnable code |
+| **Chunking** | Arbitrary text splits | Code symbols (functions, methods, classes, routes, ...); docs split by section or key |
+| **Metadata** | File name only | Name, qualified name, kind, signature, file, line range, relations |
+| **Lookup** | Similarity only | Exact match by (qualified) name first, semantic search otherwise |
+| **Structure** | None | Usages and call hierarchy from parsed calls, imports, extends and implements |
+| **Freshness** | Manual re-import | File watcher; only changed files are re-indexed |
 
 ---
 
-## 🛠️ 9 Powerful MCP Tools
+## 🛠️ MCP Tools
 
-| Tool | Description | Use When |
-|------|-------------|----------|
-| `search_code` | Semantic search by meaning | **First choice** for exploration |
-| `hybrid_search` | Keyword + semantic for exact matches | Need exact identifiers |
-| `get_function_details` | Complete function source code | Know exact function name |
-| `find_type_definition` | Type/class with fields and methods | Understand data models |
-| `find_implementations` | All usages and callers | Before refactoring |
-| `list_package_exports` | All exported symbols | Explore unfamiliar packages |
-| `search_docs` | Search Markdown documentation | Setup, architecture info |
-| `get_code_context` | Code snippet with context | Have file:line reference |
-| `index_workspace` | Reindex codebase | After major changes |
+| Tool | What it does | Use when |
+|------|--------------|----------|
+| `rag_search` | Exact match by name or qualified name, semantic search for a description; filters by language, path and kind | **First choice** for exploration |
+| `rag_find_usages` | Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the line; for an interface also the types that implement it, Go ones included | Before changing or removing a symbol |
+| `rag_call_hierarchy` | Callers and callees of a function as a tree, up to 4 levels | Following a flow through the code |
+| `rag_list_package_exports` | Exported symbols of a package, module or directory, grouped by kind | Exploring an unfamiliar package |
+| `rag_read_file_context` | A file's outline, a line range or one symbol; parsed on the spot, needs neither the index nor the embedding model | You have a file and line |
+| `rag_index_workspace` | Index the workspace: `incremental` (changed files) or `recreate` | Forcing a run (indexing is otherwise automatic) |
+| `rag_server_info` | Version, embedder state, update availability, languages, known workspaces | Checking the setup |
 
-📖 **[Full Tool Reference →](./docs/tool_schema_v2.md)**
+Every tool answers with one JSON block `{status, message, data, index}`;
+`dependency_down` and `low_memory` say what to fix instead of hanging. Full
+reference: [tools/README.md](tools/README.md).
 
 ---
 
 ## 🌐 Multi-Language Code Intelligence
 
-| Language | Support Level | Features | Docs |
-|----------|--------------|----------|------|
-| **Go** | ✅ Full | Functions, types, interfaces, methods, AST analysis | [📖 Go Analyzer](./internal/ragcode/analyzers/golang/README.md) |
-| **PHP** | ✅ Full | Classes, methods, interfaces, traits, PHPDoc | [📖 PHP Analyzer](./internal/ragcode/analyzers/php/README.md) |
-| **PHP + Laravel** | ✅ Full | Eloquent models, routes, controllers, middleware | [📖 Laravel Analyzer](./internal/ragcode/analyzers/php/laravel/README.md) |
-| **Python** | ✅ Full | Classes, functions, decorators, type hints, mixins | [📖 Python Analyzer](./internal/ragcode/analyzers/python/README.md) |
-| **JavaScript/TypeScript** | 🔜 Planned | Coming soon (tree-sitter based) | - |
+| Language | Extensions | What is indexed | Docs |
+|----------|-----------|-----------------|------|
+| **Go** | `.go` | Functions, methods, types, interfaces and their methods, vars, consts; calls, type uses, embedding, interface implementations by method set; Echo, Gin, Chi and net/http routes | [parser/golang](parser/golang/README.md) |
+| **PHP + Laravel** | `.php`, `.blade.php` | Classes, interfaces, traits, enums, functions, methods; Laravel routes (with names and groups), Blade views and components, Livewire, WordPress hooks | [parser/php](parser/php/README.md) |
+| **Python** | `.py`, `.pyi` | Functions, classes, methods, module-level assignments, decorators; calls and base classes, `__init__.py` re-exports | [parser/python](parser/python/README.md) |
+| **JavaScript / TypeScript / Vue** | `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.vue` | Functions, classes, methods, interfaces, type aliases, enums, CommonJS exports, Vue components and templates; `tsconfig` path aliases | [parser/javascript](parser/javascript/README.md) |
+| **GDScript (Godot)** | `.gd`, `.tscn` | Script classes, functions, signals, variables, inner classes; scene nodes, attached scripts and signal connections | [parser/gdscript](parser/gdscript/README.md) |
+| **HTML / Go templates** | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` | Elements with an `id`, sectional tags, `{{define}}`/`{{block}}`, linked scripts and stylesheets, inline event handlers (CSS files are not indexed) | [parser/web](parser/web/README.md) |
+| **Docs and config** | `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml` | Markdown/reST sections, JSON/YAML/TOML keys, text windows | [parser/docs](parser/docs/README.md) |
 
-### Multi-Workspace Support
+Each workspace has its own isolated index; one server serves several
+workspaces. See [engine](engine/README.md).
 
-RagCode automatically detects and manages multiple workspaces with isolated indexes.
+### 🗺️ Planned for v2.1
 
-📖 **[Workspace Detection →](./internal/workspace/README.md)** - Auto-detection, stable IDs, caching
+Full WordPress support beyond `add_action` / `add_filter` hooks: custom post
+types, taxonomies, shortcodes, Gutenberg blocks, widgets, admin pages and REST
+routes, **WooCommerce** and **Oxygen Builder**.
 
 ---
 
 ## 💻 IDE Integration
 
-RagCode works with all major AI-powered IDEs:
+The installer adds a `ragcode` entry to every client it finds installed
+(other keys in the file are kept); `rag-code-install -uninstall` removes it.
 
-| IDE | Status | Setup |
-|-----|--------|-------|
-| **Windsurf** | ✅ Auto-configured | Just install |
-| **Cursor** | ✅ Auto-configured | Just install |
-| **VS Code + Copilot** | ✅ Auto-configured | Requires VS Code 1.95+ |
-| **Claude Desktop** | ✅ Auto-configured | Just install |
-| **Antigravity** | ✅ Auto-configured | Just install |
+| Client | Client | Client |
+|--------|--------|--------|
+| Claude Code | Claude Desktop | Cursor |
+| Windsurf | VS Code (Copilot) | Zed |
+| Cline | Roo Code | Continue |
+| Gemini CLI | OpenAI Codex | Antigravity |
+| GitHub Copilot CLI | OpenHands | |
 
-📖 **[Manual IDE Setup →](./docs/IDE-SETUP.md)** | **[VS Code + Copilot Guide →](./docs/vscode-copilot-integration.md)**
+Config file paths per OS and manual setup:
+[internal/idepaths](internal/idepaths/README.md). The entry starts
+`~/.ragcode/bin/rag-code-mcp --config ~/.ragcode/config.yaml`; MCP over
+stdio by default, Streamable HTTP with `--http`
+([cmd/rag-code-mcp](cmd/rag-code-mcp/README.md)).
+
+`rag_index_workspace` also writes `<workspace>/.ragcode/RAGCODE.md`, the
+instructions AI clients read, and one pointer line to it in the agent rule
+files the project already has (see [Where data lives](#where-data-lives)).
 
 ---
 
 ## 📦 System Requirements
 
-### Minimum Requirements
-
 | Component | Requirement | Notes |
 |-----------|-------------|-------|
-| **CPU** | 4 cores | For running Ollama models |
-| **RAM** | 16 GB | 8 GB for `phi3:medium`, 4 GB for `mxbai-embed-large`, 4 GB system |
-| **Disk** | 10 GB free | ~8 GB for models + 2 GB for data |
-| **OS** | Linux, macOS, Windows | Docker required for Qdrant |
+| **Embedding runtime** | llama.cpp `llama-server` and the model, about 310 MB for the model | Downloaded once into `~/.ragcode`; no Docker, Ollama or other service |
+| **Free memory** | about 750 MB to start the model; up to 1.5 GB on CPU while a very long function (about 24 KB) is embedded | With less, a call that has to start the embedding server answers `low_memory` and says how much to free (`min_free_memory_mb`). `embed_max_tokens` lowers how much of a long symbol is embedded, and the memory with it |
+| **CPU / RAM** | 4 cores, 8 GB RAM minimum; 8 cores, 16 GB recommended | |
+| **Disk** | SSD | |
+| **GPU** | optional | The Vulkan build is picked on its own with an NVIDIA driver and a Vulkan loader (`embed_runtime`); it speeds up indexing a lot |
+| **OS** | Linux, macOS, Windows (amd64, arm64; Windows amd64) | WSL: see [Installation](#wsl) |
+| **Go** | 1.26.0 or later | Only to build from source |
 
-### Recommended (for better performance)
+### Tested on
 
-| Component | Requirement | Notes |
-|-----------|-------------|-------|
-| **CPU** | 8+ cores | Better concurrent operations |
-| **RAM** | 32 GB | Comfortable multi-workspace indexing |
-| **GPU** | NVIDIA 8GB+ VRAM | Significantly speeds up Ollama (optional) |
-| **Disk** | 20 GB SSD | Faster indexing and search |
+First full indexing of a real project, measured with v2.0, which still used
+Ollama and the model `embeddinggemma-2:270m` (not repeated for the built-in
+runtime):
 
-📖 **[Full Requirements →](./docs/CONFIGURATION.md#-system-requirements)**
+| Machine | Embedding | Project | Files | Time |
+|---|---|---|---|---|
+| Ubuntu 24.04, Intel i9-14900K, 62 GB RAM, NVIDIA RTX 4060 Ti 16 GB, NVMe SSD | Docker, GPU | Go + PHP + JS | 2,790 | 2 min 29 s |
+| Windows 11, Intel i9-12900H, 16 GB RAM, NVIDIA RTX 3050 Ti 4 GB, SSD | native 0.40.16, GPU | PHP + JS | 1,663 | about 10 min |
+
+Later runs index only the files that changed.
+
+### Lighter than v1
+
+Requirements as each version's README states them; model sizes as Ollama
+reports them.
+
+| | v1.1.21 | v2 | Difference |
+|---|---|---|---|
+| Services to run | Ollama and Qdrant (Docker required) | none: the embedding model runs inside RagCode's own process tree | no database server, no Docker |
+| Models to download | `phi3:medium` (7.9 GB) and `nomic-embed-text` (274 MB) | `embeddinggemma-2-Q8_0` (310 MB) | about 96% less |
+| Minimum RAM | 16 GB | 8 GB | 50% less |
+| Recommended RAM | 32 GB | 16 GB | 50% less |
+
+In our measurement a Qdrant server holding six indexed projects used about
+425 MB of RAM all the time; v2 keeps each index in one SQLite file and has no
+such process.
 
 ---
 
 ## 📚 Documentation
 
-### Getting Started
-- **[Quick Start Guide](./QUICKSTART.md)** - Install in 5 minutes
-- **[IDE Setup](./docs/IDE-SETUP.md)** - Manual IDE configuration
+Every package directory has its own README. Good starting points:
 
-### Configuration & Operations
-- **[Configuration Guide](./docs/CONFIGURATION.md)** - Models, env vars, advanced settings
-- **[Troubleshooting](./docs/TROUBLESHOOTING.md)** - Common issues and solutions
-- **[Docker Setup](./docs/docker-setup.md)** - Docker configuration details
+- **[tools](tools/README.md)** - the seven tools, inputs, answers, status values
+- **[internal/config](internal/config/README.md)** - every `config.yaml` key and environment override
+- **[internal/install](internal/install/README.md)** - what the installer does, step by step
+- **[internal/idepaths](internal/idepaths/README.md)** - IDE config files per OS
+- **[engine](engine/README.md)** - workspaces, root validation, watcher, known limitations
+- **[index](index/README.md)** - the indexing pipeline and skip rules
 
-### Language Analyzers
-- **[Go Analyzer](./internal/ragcode/analyzers/golang/README.md)** - Functions, types, interfaces, GoDoc
-- **[PHP Analyzer](./internal/ragcode/analyzers/php/README.md)** - Classes, traits, PHPDoc
-- **[Laravel Analyzer](./internal/ragcode/analyzers/php/laravel/README.md)** - Eloquent, routes, controllers
-- **[Python Analyzer](./internal/ragcode/analyzers/python/README.md)** - Classes, decorators, type hints
+### Where data lives
 
-### Technical Reference
-- **[Architecture Overview](./docs/architecture.md)** - Technical deep dive
-- **[Tool Schema Reference](./docs/tool_schema_v2.md)** - Complete API documentation
-- **[Incremental Indexing](./docs/incremental_indexing.md)** - How smart indexing works
-- **[Workspace Detection](./internal/workspace/README.md)** - Multi-workspace support
-- **[VS Code + Copilot](./docs/vscode-copilot-integration.md)** - Detailed Copilot setup
+| Path | Content |
+|---|---|
+| `~/.ragcode/config.yaml` | settings (embedding runtime and model, exclude patterns, watch, log level) |
+| `~/.ragcode/bin/rag-code-mcp` | the server binary the installer copies |
+| `~/.ragcode/logs/ragcode.log` | the server log; rotated to `ragcode.log.1` |
+| `~/.ragcode/index/<collection>/` | the workspace index: `index.db` (plus SQLite's `index.db-wal` and `index.db-shm`), `state.json`, `index_status.json`, `index.lock`, `watch.lock` |
+| `~/.ragcode/roots.json` | the workspaces the server knows (one missing from disk for 30 days is dropped and its index deleted); `roots.json.lock` guards its updates; an unreadable file is kept as `roots.json.bad` |
+| `~/.ragcode/llama/<tag>-<variant>/` | the downloaded `llama-server` with its libraries |
+| `~/.ragcode/models/` | the downloaded embedding model (`.gguf`) |
+| `~/.ragcode/run/` | one small record per running `llama-server`, so a server whose owner was killed can be removed |
+| `~/.ragcode/cache/llama.lock` | held while one process downloads the runtime |
+| `~/.ragcode/cache/update.json` | the cached result of the release check |
+| `~/.ragcode/cache/ollama-removed` | empty marker: the container `ragcode-ollama` of earlier versions is gone, was not RagCode's, or was removed with its volume |
+| `~/.ragcode/cache/ollama-volume-pending` | empty file: the volume `ragcode-ollama` belonged to that container and is still to be removed; deleted when it is gone |
+| `~/.ragcode/cache/update.lock` | held while one server installs an update |
+| `<workspace>/.ragcode/RAGCODE.md` | the instructions the AI clients read |
+| `<workspace>/.ragcode/.gitignore` | `*`, so git ignores `.ragcode` |
+| `<workspace>/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.windsurfrules`, `.clinerules`, `.cursor/rules/ragcode.mdc` | one pointer line to `RAGCODE.md`, added only to files that already exist (`ragcode.mdc` is created when `.cursor/rules` exists) and that git does not track |
 
-### External Resources
-- **[Model Context Protocol](https://modelcontextprotocol.io)** - Official MCP specification
-- **[Ollama](https://ollama.com)** - Local LLM and embedding models
-- **[Qdrant](https://qdrant.tech)** - Vector database
+`<collection>` is `ragcode-` plus the first 16 hex digits of the SHA-1 of the
+cleaned, symlink-resolved workspace path (below a WSL drive mount
+`/mnt/<letter>/`, spelled as the directories list it). Set `RAGCODE_HOME` to
+move `~/.ragcode`.
+
+### Code map
+
+| Directory | What it does |
+|---|---|
+| [cmd](cmd/README.md) | the two binaries |
+| [cmd/rag-code-mcp](cmd/rag-code-mcp/README.md) | the server binary: MCP over stdio by default, Streamable HTTP with `--http`; logs go to `$RAGCODE_HOME/logs/ragcode.log` |
+| [cmd/rag-code-install](cmd/rag-code-install/README.md) | the installer binary; `-uninstall` removes RagCode |
+| [internal](internal/README.md) | packages private to this module: wiring, config, install and uninstall |
+| [internal/app](internal/app/README.md) | wires config, embedder, store, engine and the MCP tools into one server |
+| [internal/config](internal/config/README.md) | loads `~/.ragcode/config.yaml` and provides the process logger |
+| [internal/idepaths](internal/idepaths/README.md) | where each supported IDE keeps its MCP config; writes or removes the `ragcode` entry |
+| [internal/install](internal/install/README.md) | sets RagCode up: binary, `config.yaml`, embedding runtime and model, IDE configs, PATH |
+| [internal/llama](internal/llama/README.md) | the pinned llama.cpp `llama-server` and embedding model: where they are, the download, the checksums |
+| [internal/update](internal/update/README.md) | the release check, and the update that installs a newer release over `~/.ragcode/bin/rag-code-mcp` |
+| [internal/uninstall](internal/uninstall/README.md) | removes processes, IDE entries, per-root `.ragcode` directories, `~/.ragcode` and the PATH line |
+| [engine](engine/README.md) | orchestrates workspaces: root validation, known roots, one index queue per root through a single global slot, a file watcher per root (one watching server per root across processes) |
+| [index](index/README.md) | the indexing pipeline for one root: walk, skip rules, parse, workspace-wide relation resolution, embed, upsert |
+| [embed](embed/README.md) | turns text into vectors through a `llama-server` it starts itself; a deterministic fake for tests |
+| [parser](parser/README.md) | the symbol and relation contract every language analyzer produces |
+| [parser/docs](parser/docs/README.md) | Markdown sections, JSON/YAML/TOML keys and plain text as searchable chunks |
+| [parser/gdscript](parser/gdscript/README.md) | Godot scripts (`.gd`) and text scenes (`.tscn`) |
+| [parser/golang](parser/golang/README.md) | Go, one symbol per top-level declaration |
+| [parser/javascript](parser/javascript/README.md) | JavaScript, TypeScript and Vue single-file components |
+| [parser/php](parser/php/README.md) | PHP and Blade |
+| [parser/python](parser/python/README.md) | Python |
+| [parser/web](parser/web/README.md) | HTML with Go template actions |
+| [store](store/README.md) | the symbol store: `Store` interface, SQLite implementation on `vecdb`, in-memory implementation for tests |
+| [vecdb](vecdb/README.md) | the embedded vector database: one SQLite file per collection, exact cosine search, no CGO |
+| [tools](tools/README.md) | the seven `rag_*` MCP tools and their JSON answers |
+
+How a request flows:
+
+```mermaid
+graph LR
+    C[MCP client] -->|rag_* call| T[tools]
+    T --> E[engine]
+    E -->|query text| EM[embed]
+    EM -->|HTTP, child process| O[(llama-server)]
+    E -->|Search / Scroll| S[store]
+    E -->|queued runs| I[index]
+    I -->|parse| P[parser]
+    I -->|embed| EM
+    I -->|Upsert / Delete| S
+    S --> V[vecdb]
+    V --> D[("index.db, one per workspace")]
+```
+
+### External resources
+
+- **[Model Context Protocol](https://modelcontextprotocol.io)** - the MCP specification
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** - runs the embedding model locally
 
 ---
 
 ## 🤝 Contributing
 
-We welcome contributions! Here's how you can help:
+Contributions are welcome:
 
-- 🐛 **[Report Bugs](https://github.com/doITmagic/rag-code-mcp/issues/new)**
-- 💡 **Request Features** - Share ideas for new tools or languages
-- 🔧 **Submit PRs** - Improve code, docs, or add features
-- ⭐ **[Star the Project](https://github.com/doITmagic/rag-code-mcp)** - Show your support
+- 🐛 **[Report bugs](https://github.com/doITmagic/rag-code-mcp/issues/new)**
+- 💡 **Request features** - new tools or languages
+- 🔧 **Submit PRs** - see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
+- ⭐ **[Star the project](https://github.com/doITmagic/rag-code-mcp)**
 
-### Development Setup
+### Development setup
+
 ```bash
 git clone https://github.com/doITmagic/rag-code-mcp.git
 cd rag-code-mcp
-go mod download
+go test ./...
 go run ./cmd/rag-code-mcp
 ```
 
@@ -290,9 +457,9 @@ RagCode MCP is open source software licensed under the **[MIT License](./LICENSE
 
 ---
 
-## 🏷️ Keywords & Topics
+## 🏷️ Keywords
 
-`semantic-code-search` `rag` `retrieval-augmented-generation` `mcp-server` `model-context-protocol` `ai-code-assistant` `vector-search` `code-navigation` `ollama` `qdrant` `github-copilot` `cursor-ai` `windsurf` `go` `php` `laravel` `python` `django` `flask` `fastapi` `code-intelligence` `ast-analysis` `embeddings` `llm-tools` `local-ai` `privacy-first` `offline-ai` `self-hosted` `on-premise` `zero-cost` `no-cloud` `private-code-search` `enterprise-ai` `secure-coding-assistant`
+`semantic-code-search` `rag` `retrieval-augmented-generation` `mcp-server` `model-context-protocol` `ai-code-assistant` `vector-search` `code-navigation` `call-hierarchy` `find-usages` `llama-cpp` `sqlite` `embeddings` `github-copilot` `claude-code` `cursor-ai` `windsurf` `zed` `go` `php` `laravel` `wordpress` `python` `javascript` `typescript` `vue` `nuxt` `godot` `gdscript` `html` `code-intelligence` `tree-sitter` `llm-tools` `local-ai` `privacy-first` `offline-ai` `self-hosted` `zero-cost` `no-cloud` `private-code-search`
 
 ---
 
@@ -304,6 +471,6 @@ RagCode MCP is open source software licensed under the **[MIT License](./LICENSE
 
 Built and maintained by **[DO IT MAGIC SOFTWARE](https://doitmagic.ro/)**, custom software and applied AI from Pitești, Romania.
 
-**Questions?** [Open an Issue](https://github.com/doITmagic/rag-code-mcp/issues) • [Read the Docs](./QUICKSTART.md) • [Join Discussions](https://github.com/doITmagic/rag-code-mcp/discussions)
+**Questions?** [Open an Issue](https://github.com/doITmagic/rag-code-mcp/issues) • [Read the Docs](./tools/README.md) • [Join Discussions](https://github.com/doITmagic/rag-code-mcp/discussions)
 
 </div>

@@ -1,205 +1,223 @@
+// Package config loads the global RagCode configuration from
+// ~/.ragcode/config.yaml (or $RAGCODE_HOME/config.yaml) and provides the
+// process logger.
 package config
 
 import (
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
-// Config represents the global application configuration
+//go:embed default.yaml
+var defaultYAML []byte
+
+// Config is the whole user-facing configuration.
 type Config struct {
-	// LLM configuration
-	LLM LLMConfig `yaml:"llm"`
-
-	// Memory configuration
-	Memory MemoryConfig `yaml:"memory"`
-
-	// Storage configuration
-	Storage StorageConfig `yaml:"storage"`
-
-	// Server configuration
-	Server ServerConfig `yaml:"server"`
-
-	// Logging configuration
-	Logging LoggingConfig `yaml:"logging"`
-
-	// RagCode configuration
-	RagCode RagCodeConfig `yaml:"rag_code"`
-
-	// Docs configuration (Markdown documentation indexing)
-	Docs DocsConfig `yaml:"docs"`
-
-	// APIDocs configuration (legacy optional extra collection). There is no
-	// dedicated APIChunk/APIIndexer pipeline anymore; this collection can be
-	// used as an additional LongTermMemory for pre-indexed structured content.
-	APIDocs APIDocsConfig `yaml:"api_docs"`
-
-	// Workspace configuration (multi-workspace support)
-	Workspace WorkspaceConfig `yaml:"workspace"`
+	EmbedModel            string        `yaml:"embed_model"`
+	LlamaServer           string        `yaml:"llama_server"`
+	EmbedRuntime          string        `yaml:"embed_runtime"`
+	EmbedThreads          int           `yaml:"embed_threads"`
+	EmbedMaxTokens        int           `yaml:"embed_max_tokens"`
+	EmbedIdleStop         time.Duration `yaml:"embed_idle_stop"`
+	EmbedWarmStart        bool          `yaml:"embed_warm_start"`
+	MinFreeMemoryMB       int           `yaml:"min_free_memory_mb"`
+	LogLevel              string        `yaml:"log_level"`
+	LogMaxSizeMB          int           `yaml:"log_max_size_mb"`
+	ExcludePatterns       []string      `yaml:"exclude_patterns"`
+	MaxFiles              int           `yaml:"max_files"`
+	AllowedWorkspacePaths []string      `yaml:"allowed_workspace_paths"`
+	AutoIndex             bool          `yaml:"auto_index"`
+	WatchEnabled          bool          `yaml:"watch_enabled"`
+	WatchDebounce         time.Duration `yaml:"watch_debounce"`
+	AutoCreateIDERules    bool          `yaml:"auto_create_ide_rules"`
+	AutoUpdate            bool          `yaml:"auto_update"`
+	UpdateSource          string        `yaml:"update_source"`
 }
 
-// LLMConfig contains LLM provider settings
-type LLMConfig struct {
-	// Provider type: "ollama" (local Ollama), "llamafile" (local GGUF), "huggingface" (HF API)
-	Provider string `yaml:"provider"`
-
-	// Embedding provider: if set, use different provider for embeddings
-	// Options: "ollama", "llamafile", "huggingface", "" (empty = use same as Provider)
-	EmbedProvider string `yaml:"embed_provider"`
-
-	// Ollama settings
-	OllamaBaseURL string `yaml:"ollama_base_url"` // Default: http://localhost:11434
-	OllamaModel   string `yaml:"ollama_model"`    // e.g., phi3:medium, granite3.1-dense:8b
-	OllamaEmbed   string `yaml:"ollama_embed"`    // e.g., mxbai-embed-large
-
-	// Llamafile settings (local GGUF models via llama.cpp server)
-	LlamafileBaseURL string `yaml:"llamafile_base_url"` // Default: http://localhost:8080
-	LlamafileModel   string `yaml:"llamafile_model"`    // Model name or path
-	LlamafileEmbed   string `yaml:"llamafile_embed"`    // Embedding model
-
-	// HuggingFace settings (cloud API)
-	HuggingFaceAPIKey     string `yaml:"huggingface_api_key"`     // Optional: HF API token
-	HuggingFaceModel      string `yaml:"huggingface_model"`       // e.g., gpt2, zephyr-7b-beta
-	HuggingFaceEmbedModel string `yaml:"huggingface_embed_model"` // e.g., sentence-transformers/all-MiniLM-L6-v2
-	HuggingFaceProvider   string `yaml:"huggingface_provider"`    // Optional: inference provider (e.g., hyperbolic)
-
-	// Global settings (apply to all providers)
-	FallbackProvider string        `yaml:"fallback_provider"` // Fallback provider if primary fails
-	Temperature      float64       `yaml:"temperature"`
-	MaxTokens        int           `yaml:"max_tokens"`
-	Timeout          time.Duration `yaml:"timeout"`
-	MaxRetries       int           `yaml:"max_retries"`
-
-	// Deprecated (kept for backward compatibility)
-	BaseURL    string `yaml:"base_url"`    // Legacy: use OllamaBaseURL
-	APIKey     string `yaml:"api_key"`     // Legacy: use HuggingFaceAPIKey
-	Model      string `yaml:"model"`       // Legacy: use provider-specific model
-	EmbedModel string `yaml:"embed_model"` // Legacy: use provider-specific embed model
+// UnmarshalYAML reads the file into c. yaml.v3 takes a duration from text
+// only, so a bare 0 in embed_idle_stop (never stop the model) would be refused
+// as a number: it is read as the text "0", which is a duration.
+func (c *Config) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if v := n.Content[i+1]; n.Content[i].Value == "embed_idle_stop" && v.Tag == "!!int" && v.Value == "0" {
+				v.Tag = "!!str"
+			}
+		}
+	}
+	type plain Config // without the method, so that Decode does not call it again
+	return n.Decode((*plain)(c))
 }
 
-// MemoryConfig contains memory engine settings
-type MemoryConfig struct {
-	ShortTermSize  int  `yaml:"short_term_size"`
-	EnableLongTerm bool `yaml:"enable_long_term"`
+// The bounds of embed_max_tokens. BuiltinModelTokens is the context window of
+// the built-in model, EmbeddingGemma 2 (embed.DefaultTokens).
+const (
+	BuiltinModelTokens = 8192
+	minEmbedTokens     = 256 // llama.cpp rounds a context up to a multiple of it
+	maxEmbedTokens     = 32768
+	minEmbedIdleStop   = time.Minute // a shorter one only reloads the model between two searches
+)
+
+// Default returns the built-in configuration; default.yaml mirrors it.
+func Default() Config {
+	return Config{
+		EmbedRuntime: "auto",
+		// llama.cpp otherwise takes every performance core.
+		EmbedThreads:       max(2, runtime.NumCPU()/3),
+		EmbedMaxTokens:     BuiltinModelTokens,
+		EmbedIdleStop:      30 * time.Minute,
+		MinFreeMemoryMB:    750,
+		LogLevel:           "info",
+		LogMaxSizeMB:       10,
+		ExcludePatterns:    []string{"node_modules", "vendor", "target", "build", "dist", "__pycache__"},
+		MaxFiles:           20000,
+		AutoIndex:          true,
+		WatchEnabled:       true,
+		WatchDebounce:      time.Second,
+		AutoCreateIDERules: true,
+		AutoUpdate:         true,
+	}
 }
 
-// StorageConfig contains storage backend settings
-type StorageConfig struct {
-	VectorDB VectorDBConfig `yaml:"vector_db"`
-	Redis    RedisConfig    `yaml:"redis"`
-	SQLite   SQLiteConfig   `yaml:"sqlite"`
+// HomeDir is the global RagCode directory: $RAGCODE_HOME or ~/.ragcode. The
+// result is always absolute (a relative one is resolved against the working
+// directory): llama-server runs with its own directory as working directory
+// and would not find a relative binary or model path.
+func HomeDir() string {
+	h := os.Getenv("RAGCODE_HOME")
+	if h == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			home = "."
+		}
+		h = filepath.Join(home, ".ragcode")
+	}
+	if a, err := filepath.Abs(h); err == nil {
+		return a
+	}
+	return filepath.Clean(h)
 }
 
-// VectorDBConfig contains vector database settings
-type VectorDBConfig struct {
-	Provider   string `yaml:"provider"` // qdrant, chromadb
-	URL        string `yaml:"url"`
-	APIKey     string `yaml:"api_key"`
-	Collection string `yaml:"collection"`
+// DefaultPath is HomeDir()/config.yaml.
+func DefaultPath() string { return filepath.Join(HomeDir(), "config.yaml") }
+
+// Load reads path on top of Default(), applies environment overrides and
+// validates. A missing file is created from the embedded default.yaml.
+func Load(path string) (Config, error) {
+	cfg := Default()
+	data, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return cfg, fmt.Errorf("config: create dir: %w", err)
+		}
+		if err := os.WriteFile(path, defaultYAML, 0o644); err != nil {
+			return cfg, fmt.Errorf("config: write default: %w", err)
+		}
+	case err != nil:
+		return cfg, fmt.Errorf("config: read %s: %w", path, err)
+	default:
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return cfg, fmt.Errorf("config: parse %s: %w", path, err)
+		}
+	}
+	cfg.applyEnv()
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
 }
 
-// RedisConfig contains Redis settings
-type RedisConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	URL      string `yaml:"url"`
-	Password string `yaml:"password"`
-	DB       int    `yaml:"db"`
+func (c *Config) applyEnv() {
+	set := func(dst *string, key string) {
+		if v := os.Getenv(key); v != "" {
+			*dst = v
+		}
+	}
+	set(&c.EmbedModel, "RAGCODE_EMBED_MODEL")
+	set(&c.LlamaServer, "RAGCODE_LLAMA_SERVER")
+	set(&c.EmbedRuntime, "RAGCODE_EMBED_RUNTIME")
+	set(&c.LogLevel, "MCP_LOG_LEVEL")
+	set(&c.UpdateSource, "RAGCODE_UPDATE_SOURCE")
+	if v := os.Getenv("RAGCODE_ALLOWED_PATHS"); v != "" {
+		c.AllowedWorkspacePaths = c.AllowedWorkspacePaths[:0]
+		for _, p := range filepath.SplitList(v) {
+			if p = strings.TrimSpace(p); p != "" {
+				c.AllowedWorkspacePaths = append(c.AllowedWorkspacePaths, p)
+			}
+		}
+	}
 }
 
-// SQLiteConfig contains SQLite settings
-type SQLiteConfig struct {
-	Path string `yaml:"path"`
+// Validate reports the first invalid field.
+func (c Config) Validate() error {
+	if c.EmbedModel != "" && (!filepath.IsAbs(c.EmbedModel) || !strings.HasSuffix(c.EmbedModel, ".gguf")) {
+		return fmt.Errorf("config: embed_model %q must be the absolute path of a .gguf file (leave it out for the built-in model)", c.EmbedModel)
+	}
+	switch c.EmbedRuntime {
+	case "auto", "cpu", "vulkan":
+	default:
+		return fmt.Errorf("config: embed_runtime %q must be auto, cpu or vulkan", c.EmbedRuntime)
+	}
+	if c.LlamaServer != "" && !filepath.IsAbs(c.LlamaServer) {
+		return fmt.Errorf("config: llama_server %q must be an absolute path (leave it out for the built-in runtime)", c.LlamaServer)
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: log_level %q must be debug, info, warn or error", c.LogLevel)
+	}
+	if c.EmbedThreads < 0 {
+		return fmt.Errorf("config: embed_threads must not be negative, got %d", c.EmbedThreads)
+	}
+	if c.EmbedMaxTokens < minEmbedTokens || c.EmbedMaxTokens > maxEmbedTokens {
+		return fmt.Errorf("config: embed_max_tokens must be between %d and %d, got %d", minEmbedTokens, maxEmbedTokens, c.EmbedMaxTokens)
+	}
+	if c.EmbedModel == "" && c.EmbedMaxTokens > BuiltinModelTokens {
+		return fmt.Errorf("config: embed_max_tokens %d is over the %d tokens the built-in model takes (a higher value needs your own embed_model)", c.EmbedMaxTokens, BuiltinModelTokens)
+	}
+	if c.EmbedIdleStop != 0 && c.EmbedIdleStop < minEmbedIdleStop {
+		return fmt.Errorf("config: embed_idle_stop must be 0 (never stop) or at least %s, got %s", minEmbedIdleStop, c.EmbedIdleStop)
+	}
+	if c.MaxFiles < 0 {
+		return fmt.Errorf("config: max_files must not be negative, got %d", c.MaxFiles)
+	}
+	if c.MinFreeMemoryMB < 0 {
+		return fmt.Errorf("config: min_free_memory_mb must not be negative, got %d", c.MinFreeMemoryMB)
+	}
+	if c.LogMaxSizeMB <= 0 {
+		return fmt.Errorf("config: log_max_size_mb must be positive, got %d", c.LogMaxSizeMB)
+	}
+	if c.WatchDebounce < 0 {
+		return fmt.Errorf("config: watch_debounce must not be negative, got %s", c.WatchDebounce)
+	}
+	for _, p := range c.AllowedWorkspacePaths {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("config: allowed_workspace_paths entry %q is not absolute", p)
+		}
+	}
+	return nil
 }
 
-// ServerConfig contains HTTP server settings
-type ServerConfig struct {
-	Host            string `yaml:"host"`
-	Port            int    `yaml:"port"`
-	EnableWebSocket bool   `yaml:"enable_websocket"`
-}
-
-// LoggingConfig contains logging settings
-type LoggingConfig struct {
-	Level     string `yaml:"level"`  // debug, info, warn, error
-	Format    string `yaml:"format"` // json, text
-	Output    string `yaml:"output"` // stdout, file
-	Path      string `yaml:"path"`
-	MaxSizeMB int    `yaml:"max_size_mb"` // Max size in MB before rotation (default: 10)
-}
-
-// RagCodeConfig contains configuration for codebase indexing at startup
-type RagCodeConfig struct {
-	Enabled        bool     `yaml:"enabled"`          // enable Code RAG features
-	IndexOnStartup bool     `yaml:"index_on_startup"` // run indexer when server starts
-	Paths          []string `yaml:"paths"`            // directories to index
-	Collection     string   `yaml:"collection"`       // Qdrant collection for code index
-	Model          string   `yaml:"model"`            // optional: embedding model override
-	Include        []string `yaml:"include"`          // glob include patterns
-	Exclude        []string `yaml:"exclude"`          // glob exclude patterns
-}
-
-// DocsConfig contains configuration for Markdown documentation indexing
-type DocsConfig struct {
-	// Qdrant collection for docs index (e.g., do-ai-docs)
-	Collection string `yaml:"collection"`
-
-	// Root-level README and docs directory paths
-	ReadmePath string   `yaml:"readme_path"`
-	DocsPaths  []string `yaml:"docs_paths"`
-}
-
-// APIDocsConfig contains configuration for API documentation indexing
-type APIDocsConfig struct {
-	// Qdrant collection for API docs index (e.g., do-ai-api-docs)
-	Collection string `yaml:"collection"`
-}
-
-// WorkspaceConfig contains configuration for multi-workspace support
-type WorkspaceConfig struct {
-	// Enabled controls whether multi-workspace mode is active
-	// When true, collections are created per-workspace automatically
-	// When false, uses traditional single-collection mode
-	Enabled bool `yaml:"enabled"`
-
-	// AutoIndex controls whether indexing is triggered automatically
-	// when a new workspace is detected
-	AutoIndex bool `yaml:"auto_index"`
-
-	// MaxWorkspaces limits the number of workspaces that can be indexed
-	// Set to 0 for unlimited (default: 10)
-	MaxWorkspaces int `yaml:"max_workspaces"`
-
-	// DetectionMarkers are files/directories used to identify workspace roots
-	// Default: [".git", "go.mod", "package.json", "Cargo.toml", "pyproject.toml"]
-	DetectionMarkers []string `yaml:"detection_markers"`
-
-	// ExcludePatterns are glob patterns for paths to exclude from workspace detection
-	// Default: ["node_modules", ".git", "vendor", "target"]
-	ExcludePatterns []string `yaml:"exclude_patterns"`
-
-	// CollectionPrefix is prepended to all workspace collection names
-	// Format: {prefix}-{workspaceID}
-	// Default: "ragcode"
-	CollectionPrefix string `yaml:"collection_prefix"`
-
-	// IndexPatterns override rag_code include/exclude patterns per workspace
-	// If empty, uses global rag_code patterns
-	IndexInclude []string `yaml:"index_include"`
-	IndexExclude []string `yaml:"index_exclude"`
-
-	// AllowedWorkspacePaths restricts workspace detection to specific directories
-	// If set, only paths within these directories are allowed as workspaces
-	// Useful for restricting tool to ~/projects, ~/code, etc.
-	// Example: ["/home/user/projects", "/home/user/work"]
-	// Empty list = allow any path (subject to other security checks)
-	AllowedWorkspacePaths []string `yaml:"allowed_workspace_paths"`
-
-	// DisableUpwardSearch when true, disables searching parent directories for workspace markers
-	// The tool will only use the exact directory provided or current directory
-	// Useful when you want strict control and don't want automatic parent directory traversal
-	// Default: false (upward search enabled)
-	DisableUpwardSearch bool `yaml:"disable_upward_search"`
-
-	// AutoCreateIDERules when true, automatically creates rule files (.cursorrules, etc.)
-	// in workspace roots to ensure AI follows the "Golden Rule"
-	// Default: true
-	AutoCreateIDERules bool `yaml:"auto_create_ide_rules"`
+// Redacted returns raw with the password of a user:password@ URL replaced by
+// "xxxxx", for messages and logs; anything else is returned unchanged.
+func Redacted(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		return u.Redacted()
+	}
+	// A mistyped URL (http:user:pw@host) has no user part to parse: what
+	// stands before the last @ is hidden when it may hold user:password.
+	if i := strings.LastIndex(raw, "@"); i >= 0 && strings.Contains(raw[:i], ":") {
+		return "xxxxx@" + raw[i+1:]
+	}
+	return raw
 }

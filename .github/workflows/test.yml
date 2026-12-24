@@ -1,64 +1,71 @@
-  name: Test
+name: Test
 
-  on:
-    push:
-      branches: [ main, dev, 'feat/**' ]
-    pull_request:
-      branches: [ main, dev, 'feat/**' ]
+on:
+  push:
+    branches: [ main, 'release/**' ]
+  pull_request:
+    branches: [ main, 'release/**' ]
 
-  jobs:
-    test:
-      name: Test
-      runs-on: ubuntu-latest
-      
-      steps:
-        - name: Checkout code
-          uses: actions/checkout@v4
-        
-        - name: Set up Go
-          uses: actions/setup-go@v5
-          with:
-            go-version: '1.22'
-            cache: true
-        
-        - name: Download dependencies
-          run: go mod download
-        
-        - name: Verify dependencies
-          run: go mod verify
-        
-        - name: Run go vet
-          run: go vet ./...
-        
-        - name: Run tests
-          run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
-        
-        - name: Upload coverage to Codecov
-          uses: codecov/codecov-action@v4
-          with:
-            files: ./coverage.txt
-            flags: unittests
-            fail_ci_if_error: false
-        
-        - name: Build
-          run: go build -v ./cmd/rag-code-mcp
+permissions:
+  contents: read
 
-    lint:
-      name: Lint
-      runs-on: ubuntu-latest
-      
-      steps:
-        - name: Checkout code
-          uses: actions/checkout@v4
-        
-        - name: Set up Go
-          uses: actions/setup-go@v5
-          with:
-            go-version: '1.22'
-            cache: true
-        
-        - name: golangci-lint
-          uses: golangci/golangci-lint-action@v4
-          with:
-            version: latest
-            args: --timeout=5m
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./cmd/...
+
+  # The branch rule of main asks for a check named exactly "Test". always(): a
+  # skipped job counts as passed there, so a failed matrix must fail this one.
+  all:
+    name: Test
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          # shortcut: latest, because the release must be built with Go >= the go.mod version; pin once a run passes.
+          version: latest
+          args: --timeout=5m

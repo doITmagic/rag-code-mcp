@@ -1,110 +1,102 @@
 {
   "name": "ragcode",
-  "version": "1.1.17",
-  "description": "Semantic code navigation using RAG (Retrieval-Augmented Generation) with multi-language support (Go, PHP, Python, JavaScript). Compatible with Windsurf, Cursor, Antigravity, Claude Desktop, and VS Code + GitHub Copilot (agent mode).",
+  "version": "2.0.0",
+  "description": "Local semantic code intelligence over MCP: semantic and exact search, usages, call hierarchy, package exports and file context. Indexes Go, PHP (and Blade), Python, JavaScript/TypeScript (and Vue), GDScript, HTML with Go templates, and Markdown/JSON/YAML/TOML docs into an embedded SQLite index per workspace; embeddings from a small model that RagCode runs itself (llama.cpp), with no Docker or Ollama.",
   "homepage": "https://github.com/doITmagic/rag-code-mcp",
   "license": "MIT",
   "runtime": "binary",
   "command": "rag-code-mcp",
+  "transports": {
+    "stdio": {
+      "description": "Standard input/output (default)"
+    },
+    "http": {
+      "endpoint": "POST /mcp",
+      "description": "Streamable HTTP. Start with -http 127.0.0.1:39000 and configure the IDE with url: http://127.0.0.1:39000/mcp"
+    }
+  },
   "capabilities": {
     "tools": true,
-    "resources": true,
+    "resources": false,
     "prompts": false,
     "sampling": false
   },
-  "dependencies": {
-    "ollama": {
-      "required": true,
-      "url": "https://ollama.ai",
-      "description": "Local LLM for embeddings and chat"
-    },
-    "qdrant": {
-      "required": true,
-      "url": "https://qdrant.tech",
-      "description": "Vector database for code indexing"
-    }
-  },
   "tools": [
     {
-      "name": "search_code",
-      "description": "Semantic search across indexed codebase"
+      "name": "rag_search",
+      "description": "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."
     },
     {
-      "name": "hybrid_search",
-      "description": "Combined semantic and lexical search"
+      "name": "rag_find_usages",
+      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included."
     },
     {
-      "name": "get_function_details",
-      "description": "Get detailed information about a function or method"
+      "name": "rag_call_hierarchy",
+      "description": "Callers (incoming) and callees (outgoing) of a function as a tree, up to depth 4."
     },
     {
-      "name": "find_type_definition",
-      "description": "Find the definition of a struct or interface"
+      "name": "rag_list_package_exports",
+      "description": "The exported symbols of a package or module, grouped by kind."
     },
     {
-      "name": "get_code_context",
-      "description": "Extract code context for specific line ranges"
+      "name": "rag_read_file_context",
+      "description": "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."
     },
     {
-      "name": "list_package_exports",
-      "description": "List exported symbols from a package"
+      "name": "rag_index_workspace",
+      "description": "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."
     },
     {
-      "name": "find_implementations",
-      "description": "Find implementations and usages of a symbol"
-    },
-    {
-      "name": "search_docs",
-      "description": "Search indexed documentation"
-    },
-    {
-      "name": "index_workspace",
-      "description": "Manually trigger indexing of a workspace (auto-indexing is enabled by default)"
-    }
-  ],
-  "resources": [
-    {
-      "name": "project-readme",
-      "description": "Project README file"
-    },
-    {
-      "name": "ragcode-readme",
-      "description": "MCP RagCode guide"
-    },
-    {
-      "name": "config",
-      "description": "Server configuration file"
+      "name": "rag_server_info",
+      "description": "Server version, uptime, embedder state, update availability, registered languages and known workspaces."
     }
   ],
   "configuration": {
+    "flags": {
+      "-config": {
+        "description": "Configuration file",
+        "default": "~/.ragcode/config.yaml"
+      },
+      "-http": {
+        "description": "Serve Streamable HTTP on this address instead of stdio"
+      },
+      "-log-level": {
+        "description": "debug, info, warn or error (overrides the config)"
+      },
+      "-version": {
+        "description": "Print the version and exit"
+      },
+      "-uninstall": {
+        "description": "Remove RagCode MCP from this machine and exit"
+      },
+      "-update": {
+        "description": "Install a newer release over the installed binary and exit"
+      }
+    },
     "env": {
-      "OLLAMA_BASE_URL": {
-        "description": "Ollama server URL",
-        "default": "http://localhost:11434"
+      "RAGCODE_EMBED_RUNTIME": {
+        "description": "Which llama.cpp build runs the embedding model: auto, cpu or vulkan",
+        "default": "auto"
       },
-      "OLLAMA_MODEL": {
-        "description": "Ollama chat model",
-        "default": "phi3:medium"
+      "RAGCODE_EMBED_MODEL": {
+        "description": "Absolute path of a .gguf embedding model to use instead of the downloaded one"
       },
-      "OLLAMA_EMBED": {
-        "description": "Ollama embedding model",
-        "default": "mxbai-embed-large"
-      },
-      "QDRANT_URL": {
-        "description": "Qdrant server URL",
-        "default": "http://localhost:6333"
-      },
-      "QDRANT_COLLECTION": {
-        "description": "Qdrant collection name for code index",
-        "default": "do-ai-code"
+      "RAGCODE_LLAMA_SERVER": {
+        "description": "Absolute path of a llama-server binary to use instead of the downloaded one"
       },
       "MCP_LOG_LEVEL": {
         "description": "Logging level (debug, info, warn, error)",
         "default": "info"
       },
-      "MCP_LOG_FILE": {
-        "description": "Path to log file for debugging (optional)",
-        "default": ""
+      "RAGCODE_ALLOWED_PATHS": {
+        "description": "Allowed workspace paths, as an OS path list"
+      },
+      "RAGCODE_UPDATE_SOURCE": {
+        "description": "Release source for updates: a directory with the release archive and checksums.txt, or a URL like the GitHub latest-release API (testing)"
+      },
+      "RAGCODE_HOME": {
+        "description": "Moves the global directory",
+        "default": "~/.ragcode"
       }
     }
   }

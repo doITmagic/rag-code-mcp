@@ -8,7 +8,6 @@ project_name: rag-code-mcp
 before:
   hooks:
     # Ensure dependencies are up to date
-    - go mod tidy
     - go mod download
 
 builds:
@@ -35,14 +34,11 @@ builds:
     
     ldflags:
       - -s -w
-      - -X main.Version={{.Version}}
-      - -X main.Commit={{.Commit}}
-      - -X main.Date={{.Date}}
-      - -X main.BuiltBy=goreleaser
+      - -X main.Version={{.Tag}}
 
-  - id: ragcode-installer
-    main: ./cmd/install
-    binary: ragcode-installer
+  - id: rag-code-install
+    main: ./cmd/rag-code-install
+    binary: rag-code-install
     
     env:
       - CGO_ENABLED=0
@@ -62,14 +58,11 @@ builds:
     
     ldflags:
       - -s -w
-      - -X main.Version={{.Version}}
-      - -X main.Commit={{.Commit}}
-      - -X main.Date={{.Date}}
-      - -X main.BuiltBy=goreleaser
+
 
 archives:
   - id: default
-    format: tar.gz
+    formats: [ tar.gz ]
     name_template: >-
       {{ .ProjectName }}_
       {{- .Os }}_
@@ -78,13 +71,11 @@ archives:
     # Use zip for Windows
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [ zip ]
     
     files:
       - LICENSE
       - README.md
-      - config.yaml
-      - .env.example
 
 checksum:
   name_template: 'checksums.txt'
@@ -93,27 +84,9 @@ snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
 changelog:
-  sort: asc
-  use: github
-  filters:
-    exclude:
-      - '^docs:'
-      - '^test:'
-      - '^ci:'
-      - Merge pull request
-      - Merge branch
-  groups:
-    - title: 'New Features'
-      regexp: "^.*feat[(\\w)]*:+.*$"
-      order: 0
-    - title: 'Bug Fixes'
-      regexp: "^.*fix[(\\w)]*:+.*$"
-      order: 1
-    - title: 'Performance Improvements'
-      regexp: "^.*perf[(\\w)]*:+.*$"
-      order: 2
-    - title: 'Other Changes'
-      order: 999
+  # v2 rewrites v1: notes generated from the last v1 tag would list the abandoned
+  # dev line, so the release text is the header and footer only.
+  disable: true
 
 release:
   github:
@@ -127,39 +100,58 @@ release:
   
   header: |
     ## RagCode MCP Server v{{.Version}}
+
+    **Upgrading from v1:** run `./rag-code-install` from the archive. Do not use v1's `rag-code-mcp --update` or `brew upgrade`: they replace only the binary and leave the v1 setup (Qdrant, old config, IDE entries) behind.
     
-    Semantic code navigation using RAG (Retrieval-Augmented Generation).
+    Local semantic code navigation for AI clients over MCP: an embedded SQLite index per workspace and one small embedding model that RagCode runs itself (llama.cpp), with no Docker or Ollama.
     
     ### Installation
     
     **Linux (amd64):**
     ```bash
-    curl -L https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_linux_amd64.tar.gz | tar xz
-    ./ragcode-installer -ollama=docker -qdrant=docker
+    curl -L https://github.com/doITmagic/rag-code-mcp/releases/download/{{.Tag}}/rag-code-mcp_linux_amd64.tar.gz | tar xz
+    ./rag-code-install -y
     ```
     
     **macOS (Apple Silicon):**
     ```bash
-    curl -L https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_darwin_arm64.tar.gz | tar xz
-    ./ragcode-installer -ollama=docker -qdrant=docker
+    curl -L https://github.com/doITmagic/rag-code-mcp/releases/download/{{.Tag}}/rag-code-mcp_darwin_arm64.tar.gz | tar xz
+    ./rag-code-install -y
     ```
+
+    **Windows (PowerShell):**
+    ```powershell
+    Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/download/{{.Tag}}/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath ragcode -Force; .\ragcode\rag-code-install.exe -y
+    ```
+
+    **WSL:** install inside WSL (Linux archive) when your MCP client runs in WSL; install natively on Windows for Windows IDEs.
     
     **Or download the archive for your platform below.**
   
   footer: |
-    ### What's Next?
-    
-    1. Install dependencies: Ollama and Qdrant
-    2. Configure your environment (see README.md)
-    3. Start the server: `rag-code-mcp`
-    
+    The installer copies the server to `~/.ragcode/bin`, downloads the embedding runtime (llama.cpp) and model (`-skip-download` leaves that to the server's first use) and registers the server in the IDEs it finds. A RagCode v1 install is removed first and projects are indexed again. From an earlier v2 that used Ollama, the installer also removes the `ragcode-ollama` container, and each project is re-embedded on its next index run because the embedding model changed.
+
     **Full documentation:** https://github.com/doITmagic/rag-code-mcp
 
-# Homebrew tap (optional, can be enabled later)
-# brews:
-#   - repository:
-#       owner: doITmagic
-#       name: homebrew-tap
-#     homepage: https://github.com/doITmagic/rag-code-mcp
-#     description: Semantic code navigation for Go codebases using RAG
-#     license: MIT
+# Homebrew tap configuration
+brews:
+  - repository:
+      owner: doITmagic
+      name: homebrew-tap
+      # REQUIRED: A dedicated token (HOMEBREW_TAP_TOKEN) with write access to the tap repository.
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    
+    directory: Formula
+    # A pre-release (v2.0.0-rc1) never reaches the tap: brew users stay on the last final release.
+    skip_upload: auto
+    homepage: "https://github.com/doITmagic/rag-code-mcp"
+    description: "Local semantic code search for AI assistants over MCP (Go, PHP, Python, JS/TS, GDScript, HTML, docs)."
+    license: "MIT"
+    
+    # Custom install script to handle multiple binaries
+    install: |
+      bin.install "rag-code-mcp"
+      bin.install "rag-code-install"
+    
+    test: |
+      system "#{bin}/rag-code-mcp --version"

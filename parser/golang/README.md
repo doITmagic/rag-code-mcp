@@ -240,7 +240,7 @@ evidence: a method named `GET` in a file that imports no router is no route.
   in another file of the package (`s.Inner.Do()`, common in listmonk), keep
   an empty target qualified name. A call on an interface-typed operand
   targets the interface's method; which implementations it reaches is
-  worked out at query time by method names only
+  worked out at query time from the method sets
   ([tools](../../tools/README.md#rag_find_usages)).
 - Function and method values: only the positions in the table count. Not
   covered: a method value on an operand of unknown type (a local from a

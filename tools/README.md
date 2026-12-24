@@ -59,7 +59,7 @@ Tests:
 |---|---|
 | [`grep_walk_test.go`](grep_walk_test.go) | the grep file cap counts only files git keeps; an unreadable directory does not end the walk; a word without diacritics finds the text written with them, and the reverse; a file with a NUL byte past its first 8 KiB is searched; a qualified name with a wrong owner lists the symbols of its last name (`match: "name"`). |
 | [`grep_marks_test.go`](grep_marks_test.go) | a symbol made only of combining marks finds no line. |
-| [`go_interface_test.go`](go_interface_test.go) | with the real Go analyzer, `sqlRepo.Find` lists `UseParam`'s `r.Find()` (`r Repo`) via `Repo` in `rag_find_usages` and the incoming hierarchy, also after a files run of the implementation alone; `Repo.Find` lists it without via; a type missing one of the interface's methods gets nothing; two implementations of `Store` both list `Run` via `Store`, with no unresolved relations, and `Run`'s outgoing hierarchy shows `Store.Save`; a method promoted from an embedded struct completes the method set (`BaseTask.Name` and `SessionTask.Execute` via `Task`); an embedded method overridden by the embedder gets no via; a call matched by name alone stays `by_name` without via; gotify's `a.DB.CreateApplication()` through a field typed `ApplicationDatabase` is a via usage of `GormDatabase.CreateApplication` (another package), with no unresolved relations although a handler and a test fake share the name.; `rag_list_package_exports` lists a Go interface's methods as signatures in the `methods` of the interface row, not as rows, also with `kinds: ["interface"]`, and as `method` rows with `kinds: ["method"]` (`TestExportsListGoInterfaceMethodsOnTheInterface`). |
+| [`go_interface_test.go`](go_interface_test.go) | with the real Go analyzer, `sqlRepo.Find` lists `UseParam`'s `r.Find()` (`r Repo`) via `Repo` in `rag_find_usages` and the incoming hierarchy, also after a files run of the implementation alone; `Repo.Find` lists it without via; a type missing one of the interface's methods gets nothing; two implementations of `Store` both list `Run` via `Store`, with no unresolved relations, and `Run`'s outgoing hierarchy shows `Store.Save`; a method promoted from an embedded struct completes the method set (`BaseTask.Name` and `SessionTask.Execute` via `Task`); an embedded method overridden by the embedder gets no via; a call matched by name alone stays `by_name` without via; gotify's `a.DB.CreateApplication()` through a field typed `ApplicationDatabase` is a via usage of `GormDatabase.CreateApplication` (another package), with no unresolved relations although a handler and a test fake share the name.; `rag_list_package_exports` lists a Go interface's methods as signatures in the `methods` of the interface row, not as rows, also with `kinds: ["interface"]`, and as `method` rows with `kinds: ["method"]` (`TestExportsListGoInterfaceMethodsOnTheInterface`); `rag_find_usages` of a Go interface lists the types that implement it, promoted and embedded methods included, not one with another signature (`TestUsagesOfGoInterfaceListItsImplementers`, `TestGoShape`); the "not in the text" note names the directory searched (`TestGrepNoteNamesTheDirectory`). |
 | [`go_routes_test.go`](go_routes_test.go) | with the real Go analyzer, an Echo route is found by `rag_search` with `kinds: ["route"]` and is a usage of its handler; the function registering the route `/` (`routes.Load./`) is the one symbol named `routes.Load` in `rag_find_usages`, `rag_call_hierarchy` and `rag_search` (one `exact` hit), a function `users` is not confused with the route `/users`, and `/users` is still found by its path; `GET /users` and `DELETE /users` of one function are two exports and two search hits, an `ambiguous` lookup without the `file_path` advice, and only the GET route calls `ListUsers`. |
 | [`go_value_use_test.go`](go_value_use_test.go) | with the real Go analyzer, `rag_find_usages firmaJSON` counts `mux.HandleFunc(p, s.firmaJSON)` in `main.go` for a method declared in another file of the package; `s.T()` of `struct{ suite.Suite }` is no usage of a workspace `CustomTime.T`, after a full run and after a files run of the caller alone. |
 | [`js_browser_test.go`](js_browser_test.go) | with the real JavaScript and HTML analyzers, `rag_find_usages resolveError` of a function declared inside an IIFE lists the call from another script's ready callback and the `onclick` handler of a template; a helper inside the `describe` of a Jest file without imports is no symbol; `onclick="save()"` is no usage of a class method `Cart.save` nor of an ES module function; after `window.resolveError = handleResolve`, `onclick="resolveError(1)"` is a usage of the global `resolveError`, which is one of `handleResolve`; `<StatusCard />` is a usage of `src/StatusCard.default` of a `<script setup>` without top-level statements; `onclick` calls of a global two scripts declare are in `ambiguous_by_name` of each, not of a module function of that name. |
@@ -161,7 +161,7 @@ antivirus scan or a sync client during the run, retried by the engine).
 `rag_search` (for an identifier query), `rag_find_usages` and
 `rag_call_hierarchy` start a text search of the source files beside the index
 lookup (`grep.go`, `startGrep`). It looks for the last segment of the name
-(`pkg.Foo` -> `Foo`; the whole name when that segment does not start with a letter or `_`: `model-v3.1`) as a whole word, case-sensitive and without regard to diacritics on
+(`pkg.Foo` -> `Foo`, `Foo::$bar` -> `$bar`; the whole name when that segment does not start with a letter, `_` or `$`: `model-v3.1`) as a whole word, case-sensitive and without regard to diacritics on
 either side (`Salveaza` finds `Salvează` and the reverse; Latin letters only, `unaccent`),
 in the files an analyzer handles (not one with a NUL byte in its first 8 KiB, binary to the index too), by the
 index skip rules (`sourceFiles`, shared with the not-indexed fallback: no hidden,
@@ -180,7 +180,7 @@ of that name, or a symbol with zero usages) `data` gains
 and that they do not come from the index. When it stopped early with
 no line yet (a cancelled request, a tree over the file cap), `grep` is empty, `grep_truncated` is
 true and the message says the search was cut short, not that the name is absent. When it read all of them and found nothing, the message
-says the name is not in the parsed file types either and lists the languages, so the agent greps the other files. This covers what the index has no
+says the name is not in the parsed file types either (naming the directory when `path_prefix` limited the search) and lists the languages, so the agent greps the other files. This covers what the index has no
 symbol for: struct fields, locals, object members used by name, files not
 indexed yet.
 
@@ -350,7 +350,8 @@ there only when `qualified_name` does not end with it, `signature` only when
 ### `rag_find_usages`
 
 Every indexed reference to a symbol (calls, extends, implements, uses),
-grouped by file, with the referencing symbol and the line. It needs the index
+grouped by file, with the referencing symbol and the line; for a Go interface
+also the types that implement it. It needs the index
 but not the embedder.
 
 | Input | Type | Description |
@@ -457,13 +458,15 @@ and an interface outside the workspace adds nothing.
 
 A Go method gets the same `via` usages from method sets, worked out at query
 time: for each workspace interface declaring a method of its name (metadata
-`interface`; none, the common case, costs one scroll), the interface's method
-names plus those of the workspace interfaces it embeds must all be methods of
+`interface`; none, the common case, costs one scroll), the interface's methods
+plus those of the workspace interfaces it embeds must all be methods of
 the method's type, declared or promoted from a type it embeds, or of a type
 embedding it that does not declare its own method of that name
 (`SessionTask{BaseTask}` makes `BaseTask.Name` reach `Task.Name`'s callers).
-Matching is by names, not signatures, so a small interface with a common name
-(`Close`) may give a false `via`; a call on an operand typed with an
+A method matches by name and by its parameter and result types (`goShape`:
+written without parameter names and package qualifiers, so `a.Task` and
+`b.Task` are one type); a method of a generic interface or type, and a
+signature that does not parse, match by name only. A call on an operand typed with an
 interface that embeds another (`s Store`, `s.Find()` with `Find` declared in
 the embedded `Finder`) is a `via` usage of every type that satisfies `Finder`,
 also one that is no `Store`; the methods of an embedded external
@@ -472,6 +475,19 @@ name are read. Other languages are not
 walked; `limit` counts the direct and the via referencing symbols together
 (direct ones first, a symbol calling both ways counted once), and a cut through the via ones is reported like any
 other (`truncated`, raise `limit`).
+
+A Go interface lists the types that implement it (`goImplementers`), since Go
+has no `implements` clause the index could hold: the same method sets are
+asked which workspace types have every method the interface and the workspace
+interfaces it embeds declare, starting from the needed method the fewest
+types have. Each is a usage of kind `implements` on the line the type is
+declared; the message counts them and says they were worked out, not
+declared. A type that has the methods only with a pointer receiver counts; an
+interface that embeds it is an `extends` usage instead, and an empty
+interface lists none. They come first within `limit`. Checked against the Go
+type checker on two repositories (187 interfaces): precision 0.99, recall
+0.99; the wrong ones come from what `via` does not know either (methods of
+embedded external interfaces, equal type names of two packages).
 
 ```json
 {"name": "rag_find_usages", "arguments": {
@@ -715,7 +731,7 @@ server shares this cache.
 
 No clock decides how long a probe may take. `rag_server_info` never waits for
 GitHub: it answers from the cache (`update.Cached`), and a missing or old
-cache is refreshed in the background for the next answer, so the first
+cache, or one another release source wrote, is refreshed in the background for the next answer, so the first
 answer after a day says the old tag, or `unknown` when there is none. The
 embedder state needs no wait at all.
 

@@ -236,7 +236,7 @@ real code.
 | Tool | What it does | Use when |
 |------|--------------|----------|
 | `rag_search` | Exact match by name or qualified name, semantic search for a description; filters by language, path and kind | **First choice** for exploration |
-| `rag_find_usages` | Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the line | Before changing or removing a symbol |
+| `rag_find_usages` | Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the line; for an interface also the types that implement it, Go ones included | Before changing or removing a symbol |
 | `rag_call_hierarchy` | Callers and callees of a function as a tree, up to 4 levels | Following a flow through the code |
 | `rag_list_package_exports` | Exported symbols of a package, module or directory, grouped by kind | Exploring an unfamiliar package |
 | `rag_read_file_context` | A file's outline, a line range or one symbol; parsed on the spot, needs neither the index nor the embedding model | You have a file and line |

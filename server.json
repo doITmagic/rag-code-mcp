@@ -28,7 +28,7 @@
     },
     {
       "name": "rag_find_usages",
-      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line."
+      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included."
     },
     {
       "name": "rag_call_hierarchy",

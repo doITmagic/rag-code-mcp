@@ -18,7 +18,8 @@ code and how they refer to each other:
 
 - rag_search: find code by name or by what it does; language, path_prefix and
   kinds narrow it.
-- rag_find_usages: the references to a symbol, resolved through imports and types.
+- rag_find_usages: the references to a symbol, resolved through imports and types;
+  for an interface also the types that implement it.
 - rag_call_hierarchy: callers and callees of a function.
 - rag_list_package_exports: the public surface of a package.
 - rag_read_file_context: a symbol with its relations, a line range or a file outline.

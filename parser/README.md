@@ -252,12 +252,21 @@ numbers below 1 and ends before the start, and computes the IDs.
 that `Node.Type` needs. Parsers are pooled per grammar, so concurrent calls
 never share one. `ReleaseParsers()` drops the pools to give memory back.
 
+`ParseImported` does the same for a module that the analyzer of another file reads,
+for example to follow a re-export. The indexer limits the source it parses at once,
+but it does not know about these modules. `ParseImported` therefore has a limit of
+its own: 256 KiB of source at once, and a larger module is parsed with no other
+imported module next to it. `MaxSource`, 1 MiB, is the largest file the index takes
+and the largest module read this way.
+
 The parse has limits, because error recovery on broken input can be quadratic:
 
 - After 3 seconds it fails with `parse stopped: timeout`, for a source over
   256 KiB after 12 seconds. The file counts as failed instead of being indexed as
-  empty. The limit is not exact: 100 KB of `(` in a `.js` file stopped only after
-  10.5 s (2026-12-24, Linux, i9-14900K).
+  empty. The limit is not exact, because error recovery does not check it
+  everywhere: 100 KB of `(` in a `.js` file stopped only after 10.5 s, and a broken
+  `.js` file of 1 MB, 400 unclosed `(` before 37,000 functions, after 20 s
+  (2026-12-24, Linux, i9-14900K).
 - At 512 MiB it stops and keeps the tree built so far, without an error. The
   library counts only part of what it allocates, so the heap can reach 0.9 GB. Do
   not lower the limit: when its first engine runs out of budget the library parses
@@ -265,6 +274,8 @@ The parse has limits, because error recovery on broken input can be quadratic:
   early stop. At 128 MiB a Go test file of 251 KB kept 19 of its 86 functions.
 - A code file over 256 KiB with brackets nested more than 10,000 deep is refused
   before the parse, because recovery then runs on for minutes after the timeout.
+  The limit is not lower because brackets in strings count: a valid Go test of
+  149 KB with terminal escapes such as `\x1b[31m` reaches 2381.
 - A code file with syntax errors and brackets nested more than 1000 deep fails
   with `not parsed: syntax errors and brackets nested N deep`. Recovery would
   return a tree without the file's declarations. The count includes brackets

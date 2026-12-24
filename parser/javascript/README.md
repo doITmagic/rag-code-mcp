@@ -195,8 +195,9 @@ Limits of the search:
 - When nothing declares the name, the target stays `<module>.<name>`. A named
   re-export whose source cannot be read still maps to that source.
 - Cycles are safe. The search for one name stops after 4096 modules.
-- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 4 MiB are read. The
-  file itself may not be a symlink.
+- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 1 MiB
+  (`parser.MaxSource`) are read. The file itself may not be a symlink. They are
+  parsed with `parser.ParseImported`, which limits how many are parsed at once.
 - The cache is keyed by root and path and checked against mtime and size. A file
   read within 2 seconds of its mtime is not cached (`parser.Racy`), because a
   second write could leave the mtime unchanged.

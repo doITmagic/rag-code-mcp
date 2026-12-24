@@ -3,6 +3,7 @@ package javascript
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,4 +112,17 @@ func TestBarrelRacyRewriteSeen(t *testing.T) {
 	assert.Equal(t, "impl.aaa", callTarget(t, ws, "app.ts", call, "app.run"))
 	write("export { bbb as pub } from './impl';\n")
 	assert.Equal(t, "impl.bbb", callTarget(t, ws, "app.ts", call, "app.run"))
+}
+
+// A module over the size the index takes is a bundle: it is not parsed for its
+// re-exports, one just under it is.
+func TestHugeBarrelNotRead(t *testing.T) {
+	ws := t.TempDir()
+	call := "import { pub } from './barrel';\nexport function run() { pub(); }\n"
+	src := "export { aaa as pub } from './impl';\n"
+	for size, want := range map[int]string{parser.MaxSource + 1: "barrel.pub", parser.MaxSource: "impl.aaa"} {
+		pad := "/*" + strings.Repeat("x", size-len(src)-4) + "*/"
+		require.NoError(t, os.WriteFile(filepath.Join(ws, "barrel.ts"), []byte(src+pad), 0o644))
+		assert.Equal(t, want, callTarget(t, ws, "app.ts", call, "app.run"), size)
+	}
 }

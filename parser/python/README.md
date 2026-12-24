@@ -154,7 +154,7 @@ middle step serves monorepo subprojects. The last one serves `tests/` and
 `examples/`, which import a `src/` package from outside `src/`. Up to nine
 re-exports in a row are followed.
 
-Only a regular file of at most 4 MiB whose real path is inside the root is read.
+Only a regular file of at most 1 MiB (`parser.MaxSource`) whose real path is inside the root is read.
 An `__init__.py` that is a symlink, or that sits behind a symlinked directory
 leading out of the workspace, counts as absent.
 

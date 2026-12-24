@@ -68,7 +68,9 @@ const (
 	minEmbedIdleStop   = time.Minute // a shorter one only reloads the model between two searches
 )
 
-// Default returns the built-in configuration; default.yaml mirrors it.
+// Default returns the value of every key a config.yaml leaves out. default.yaml,
+// the file a new install gets, mirrors it but for embed_max_tokens: a file
+// without that key keeps 8192, since another value re-embeds its workspaces.
 func Default() Config {
 	return Config{
 		EmbedRuntime: "auto",
@@ -124,12 +126,12 @@ func Load(path string) (Config, error) {
 		if err := os.WriteFile(path, defaultYAML, 0o644); err != nil {
 			return cfg, fmt.Errorf("config: write default: %w", err)
 		}
+		data = defaultYAML
 	case err != nil:
 		return cfg, fmt.Errorf("config: read %s: %w", path, err)
-	default:
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			return cfg, fmt.Errorf("config: parse %s: %w", path, err)
-		}
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	if err := cfg.applyEnv(); err != nil {
 		return cfg, err

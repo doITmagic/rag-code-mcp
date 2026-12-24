@@ -362,7 +362,8 @@ were seen. The GPU driver caches that work afterwards.
 Memory grows with the longest input seen, not with the configured context. On
 the CPU the server peaked at 0.9 GB after the 12000-byte input and at 1.5 GB
 after the 24000-byte one. With Vulkan it was 0.6 GB and 0.85 GB, plus video
-memory. A lower `embed_max_tokens` limits both time and memory.
+memory. `embed_max_tokens` limits both time and memory, which is why a new install
+reads [at most 2048 tokens](../internal/config/README.md#embed_max_tokens) of a text.
 
 Code and Markdown came to about 3 bytes a token, so 8192 tokens are roughly
 24 KB of source.

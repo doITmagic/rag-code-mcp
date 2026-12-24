@@ -17,6 +17,8 @@ import (
 func TestDefaultMatchesEmbeddedYAML(t *testing.T) {
 	fromFile := Config{EmbedThreads: Default().EmbedThreads} // machine-dependent: commented out in default.yaml
 	require.NoError(t, yaml.Unmarshal(defaultYAML, &fromFile))
+	assert.Equal(t, 2048, fromFile.EmbedMaxTokens)
+	fromFile.EmbedMaxTokens = Default().EmbedMaxTokens // the one key that differs, see Default
 	assert.Equal(t, Default(), fromFile)
 	assert.NoError(t, Default().Validate())
 }
@@ -33,6 +35,7 @@ exclude_patterns: [foo]
 	require.NoError(t, err)
 	assert.Equal(t, "cpu", cfg.EmbedRuntime)
 	assert.Empty(t, cfg.EmbedModel, "untouched keys keep defaults")
+	assert.Equal(t, 8192, cfg.EmbedMaxTokens, "a file from before the key keeps its index")
 	assert.Equal(t, Default().MinFreeMemoryMB, cfg.MinFreeMemoryMB)
 	assert.Equal(t, "debug", cfg.LogLevel)
 	assert.Equal(t, 250*time.Millisecond, cfg.WatchDebounce)
@@ -43,10 +46,15 @@ func TestLoadMissingFileWritesDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "dir", "config.yaml")
 	cfg, err := Load(path)
 	require.NoError(t, err)
-	assert.Equal(t, Default(), cfg)
+	want := Default()
+	want.EmbedMaxTokens = 2048
+	assert.Equal(t, want, cfg)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, defaultYAML, data)
+	again, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, cfg, again, "the second start reads what the first one used, or it would re-embed everything")
 }
 
 func TestLoadInvalidYAML(t *testing.T) {

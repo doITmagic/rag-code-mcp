@@ -22,12 +22,12 @@ embed_runtime: auto
 # embed_threads: 4
 # How much of a function, class or section the model reads, in tokens (about
 # 3 to 4 bytes of code each). Longer symbols are found by their first part
-# only. 8192 is all the built-in model takes; a lower value indexes faster on
-# a machine without a GPU, and with less memory (a symbol at the limit takes
-# about 1.5 GB there). With your own embed_model, set it to that model's
-# context length. Changing it makes the next index run re-embed every
-# workspace.
-embed_max_tokens: 8192
+# only; about one in a hundred is longer than 2048. The most the built-in model
+# takes is 8192, but on a machine without a GPU one symbol of that size keeps it
+# busy for a minute and takes 1.5 GB of memory, against 0.6 GB at 2048. With your
+# own embed_model, at most that model's context length. Changing it makes the
+# next index run re-embed every workspace.
+embed_max_tokens: 2048
 
 # How long the loaded model stays in memory after the last search. After an
 # index run that read long functions it stays 2 minutes at most, because it then

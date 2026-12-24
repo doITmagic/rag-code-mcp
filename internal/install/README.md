@@ -18,7 +18,7 @@ graph LR
     CMD[cmd/rag-code-install] -->|Run| IN[install]
     IN -->|HomeDir, DefaultPath, Load| CFG[internal/config]
     IN -->|Targets, Write, Remove| IDE[internal/idepaths]
-    IN -->|Binary, StopProcess, FindOllama,<br/>DropOllamaContainer, RemoveOllamaVolume| UN[internal/uninstall]
+    IN -->|Ask, Mark, Binary, StopProcess, FindOllama,<br/>DropOllamaContainer, RemoveOllamaVolume| UN[internal/uninstall]
     IN -->|FromConfig, ServerPaths, Ensure| LL[internal/llama]
     IN -->|Replace| UPD[internal/update]
     IN -->|removal of v1| DOCKER[docker CLI]
@@ -47,14 +47,15 @@ replaces the download.
 
 - the installer cannot find its own executable, or `rag-code-mcp` is not next
   to it;
-- the user declines to replace an existing install;
+- the user declines to replace an existing install, or presses Ctrl+C at that
+  question;
 - copying the binary fails;
 - `config.yaml` cannot be written, read or validated.
 
 Every later problem is printed as a warning and the install goes on. A failed
 download, for example, is tried again by the server on first use. This also
-holds for a cancelled context: the download stops, the remaining steps still
-run and `Run` can return nil.
+holds for a context cancelled after the question: the download stops, the
+remaining steps still run and `Run` can return nil.
 
 ## The steps in detail
 
@@ -79,7 +80,8 @@ flowchart TD
 ### Binary
 
 When a server is already installed, the user is asked `Replace it? [Y/n]`. An
-empty answer means yes, and so does a closed stdin.
+empty answer means yes, and so does a closed stdin. Ctrl+C (a cancelled context)
+ends the run with nothing changed.
 
 Servers running from the installed path are stopped before the copy. The new
 file is written next to the old one and renamed over it, because writing into a
@@ -219,8 +221,8 @@ go test ./internal/install/
 
 The tests use a temporary `HOME`, a fake `docker` script on `PATH` and a stub
 instead of the download, so nothing is fetched. The ones that need shell scripts
-skip on Windows. `zz_verify_test.go` covers a cancelled context and a reinstall
-under zsh.
+skip on Windows. `prompt_test.go` covers Ctrl+C and a closed stdin at the
+question, `zz_verify_test.go` a cancelled context and a reinstall under zsh.
 
 ## See also
 

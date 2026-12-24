@@ -69,9 +69,9 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("install: %s must sit next to the installer: %w", filepath.Base(binary), err)
 	}
 	if _, err := os.Stat(binary); err == nil && !o.Yes {
-		fmt.Fprintf(o.Out, "%s is already installed. Replace it? [Y/n]: ", binary)
-		line, _ := bufio.NewReader(o.In).ReadString('\n')
-		if a := strings.ToLower(strings.TrimSpace(line)); a != "" && a != "y" && a != "yes" {
+		// A closed stdin means yes, so of the errors only a cancelled ctx (Ctrl+C) counts.
+		a, _ := uninstall.Ask(ctx, bufio.NewReader(o.In), o.Out, binary+" is already installed. Replace it? [Y/n]: ")
+		if ctx.Err() != nil || a != "" && a != "y" && a != "yes" {
 			return errors.New("install: cancelled")
 		}
 	}
@@ -279,6 +279,6 @@ func addPath(binDir string) (rc string, added bool, err error) {
 	return rc, err == nil, err
 }
 
-func step(w io.Writer, s string) { fmt.Fprintf(w, "\033[0;34m==>\033[0m %s\n", s) }
-func ok(w io.Writer, s string)   { fmt.Fprintf(w, "\033[0;32m✓\033[0m %s\n", s) }
-func warn(w io.Writer, s string) { fmt.Fprintf(w, "\033[1;33m!\033[0m %s\n", s) }
+func step(w io.Writer, s string) { fmt.Fprintf(w, "%s %s\n", uninstall.Mark(w, "0;34", "==>"), s) }
+func ok(w io.Writer, s string)   { fmt.Fprintf(w, "%s %s\n", uninstall.Mark(w, "0;32", "✓"), s) }
+func warn(w io.Writer, s string) { fmt.Fprintf(w, "%s %s\n", uninstall.Mark(w, "1;33", "!"), s) }

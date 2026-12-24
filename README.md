@@ -98,6 +98,10 @@ With `auto_update: false` in `config.yaml` nothing is installed on its own, and
 `rag_server_info` still tells you when there is a newer version. More in
 [internal/update](internal/update/README.md).
 
+Files that did not change keep the symbols the older version found. If a release
+note says that a language is read better, ask your assistant to index the project
+from scratch (`rag_index_workspace` with `mode: "recreate"`).
+
 ### Uninstall
 
 ```bash

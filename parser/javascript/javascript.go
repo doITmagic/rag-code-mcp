@@ -213,11 +213,64 @@ func (c *fileCtx) hidden(n *gotreesitter.Node, inErr bool) bool {
 	return false
 }
 
+// Valid forms the grammars refuse.
+var (
+	// reParenDecorator is the start of a parenthesised decorator: `@(task(...).drop()) save;`.
+	// shortcut: one with no space or tab before it (a member at column 0) is not found.
+	reParenDecorator = regexp.MustCompile(`[ \t]@\(`)
+	// reParenClass is one at column 0 with its class on the same line: `@(x()) class A {}`.
+	// shortcut: a second decorator on that line keeps it refused.
+	reParenClass = regexp.MustCompile(`(?m)^(@\(.*\))[ \t]((?:export|class)\b)`)
+	// reCondFraction is a conditional and a number, `a?.5:1`, which the lexer reads as the operator `?.`.
+	reCondFraction = regexp.MustCompile(`\?\.([0-9])`)
+)
+
+// parse is parser.ParseTree for a script. The javascript grammar refuses every
+// `@(...)` on a class member, the typescript ones a call chain inside it, so a
+// file they refuse is parsed again with " @(" read as the call "@_(", "?.5" as
+// the name "?_5" (as "? 5" it could take no ".toFixed()") and, for javascript, "@(x()) class"
+// as "@(x());class", which it reads like a class on the next line. Lengths stay, so offsets do, and the grammar finds the closing
+// parenthesis; the same bytes in a string or a comment stay inside it. Names and
+// Content come from the real source, where that callee reads "@". The second
+// tree counts only when it is not refused.
+func parse(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
+	tree, lang, err := parser.ParseTree(grammar, src)
+	if err != nil || !refused(tree, lang) {
+		return tree, lang, err
+	}
+	alt := reParenDecorator.ReplaceAllLiteral(src, []byte("@_("))
+	alt = reCondFraction.ReplaceAll(alt, []byte("?_$1"))
+	if grammar == "javascript" {
+		alt = reParenClass.ReplaceAll(alt, []byte("$1;$2"))
+	}
+	if bytes.Equal(alt, src) {
+		return tree, lang, nil
+	}
+	again, _, err := parser.ParseTree(grammar, alt)
+	if err != nil {
+		return tree, lang, nil
+	}
+	if refused(again, lang) {
+		again.Release()
+		return tree, lang, nil
+	}
+	tree.Release()
+	return again, lang, nil
+}
+
+// refused reports a tree with syntax errors. The javascript grammar flags none
+// on `@(x()) class A {}`, but leaves a bare "expression" at the top level, which
+// valid code never has there.
+func refused(tree *gotreesitter.Tree, lang *gotreesitter.Language) bool {
+	root := tree.RootNode()
+	return root.HasError() || child(root, lang, "expression") != nil
+}
+
 // scanScript parses one script and runs pass 1: imports, top-level names and
 // export lists, so calls resolve forward references. The caller releases
 // the tree.
 func scanScript(grammar string, src []byte, shared *sync.Map, wsRoot, module, dir, component string, sfc bool) (*fileCtx, *gotreesitter.Tree, error) {
-	tree, lang, err := parser.ParseTree(grammar, src)
+	tree, lang, err := parse(grammar, src)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1007,7 +1060,7 @@ func (c *fileCtx) symbol(n, decl *gotreesitter.Node, owner, name string, kind pa
 		Name: name, Kind: kind, Module: c.module, Owner: owner, QualifiedName: qn,
 		Signature: c.header(decl, parser.Field(n, c.lang, "body")),
 		Doc:       c.doc(decl),
-		Content:   parser.Text(decl, c.src),
+		Content:   strings.TrimLeft(parser.Text(decl, c.src), " \t"), // parse moves the start of `@(` one byte left
 		StartLine: start, EndLine: end,
 		Exported: exported || c.exported[name],
 	}
@@ -1032,16 +1085,68 @@ func (c *fileCtx) class(n, decl *gotreesitter.Node, name string, exported bool, 
 	}
 	*out = append(*out, s)
 	body := parser.Field(n, c.lang, "body")
+	var decs []*gotreesitter.Node // the `@(...)` decorators of the member that follows
 	for _, m := range parser.NamedChildren(body) {
+		var fn *gotreesitter.Node
 		switch m.Type(c.lang) {
+		case "comment":
+			continue
+		case "decorator": // typescript: a method's decorators are its siblings
+			decs = append(decs, c.parenDecorator(m)...)
+			continue
 		case "method_definition", "abstract_method_signature":
-			c.method(m, m, name, s.Exported, out)
+			fn = m
 		case "public_field_definition", "field_definition": // typescript, javascript
 			if v := parser.Field(m, c.lang, "value"); v != nil && isFunc(v.Type(c.lang)) {
-				c.method(m, v, name, s.Exported, out)
+				fn = v
 			}
 		}
+		for _, ch := range parser.NamedChildren(m) {
+			decs = append(decs, c.parenDecorator(ch)...)
+		}
+		task := fn == nil
+		if task { // @(task(function* () {...}).drop()) save; the function is the body of save
+			fn = c.firstFunc(decs)
+		}
+		if fn != nil {
+			c.method(m, fn, name, s.Exported, out)
+			s := &(*out)[len(*out)-1]
+			if b := parser.Field(fn, c.lang, "body"); task && b != nil {
+				s.Signature = strings.Join(strings.Fields(string(c.src[m.StartByte():b.StartByte()])+"{...}"+string(c.src[b.EndByte():m.EndByte()])), " ")
+				s.Relations = nil // the decorator's, added below, include them
+			}
+			for _, d := range decs {
+				s.Relations = append(s.Relations, c.relsUnder(d, c.locals(d), name)...)
+			}
+		}
+		decs = nil
 	}
+}
+
+// parenDecorator is the content of n when n is a `@(...)` decorator that parse
+// made readable, whose callee reads "@" in the source.
+// shortcut: `@name(...)` gives nothing, as in every index made so far.
+func (c *fileCtx) parenDecorator(n *gotreesitter.Node) []*gotreesitter.Node {
+	if n.Type(c.lang) != "decorator" || n.NamedChildCount() == 0 {
+		return nil
+	}
+	if call := n.NamedChild(0); parser.Text(parser.Field(call, c.lang, "function"), c.src) == "@" {
+		return []*gotreesitter.Node{parser.Field(call, c.lang, "arguments")}
+	}
+	return nil
+}
+
+// firstFunc is the first function written under nodes, or nil.
+func (c *fileCtx) firstFunc(nodes []*gotreesitter.Node) (fn *gotreesitter.Node) {
+	for _, d := range nodes {
+		parser.Walk(d, func(n *gotreesitter.Node) bool {
+			if fn == nil && isFunc(n.Type(c.lang)) {
+				fn = n
+			}
+			return fn == nil
+		})
+	}
+	return fn
 }
 
 // method emits one method; fn carries the body (the member itself or the
@@ -1277,7 +1382,7 @@ func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals locals, owner string
 			switch callee.Type(c.lang) {
 			case "identifier":
 				name := parser.Text(callee, c.src)
-				if locals.decls[name] {
+				if locals.decls[name] || name == "@" { // "@": see parse
 					return true // no symbol; its own calls are here too
 				}
 				qn := c.resolveDotted(name)
@@ -1403,6 +1508,8 @@ func (c *fileCtx) typeRel(kind parser.RelationKind, text string, line int) parse
 func (c *fileCtx) resolveDotted(text string) string {
 	first, rest, _ := strings.Cut(text, ".")
 	switch {
+	case first == "" && rest != "": // `.5.toFixed`, a number that parse read as a name
+		return ""
 	case c.imports[first] != "":
 		if t := c.imports[first]; c.picked[first] && rest != "" && !strings.Contains(rest, ".") {
 			// Jwt.getToken() of `export default { getToken }`: the member's own declaration.

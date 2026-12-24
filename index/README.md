@@ -143,6 +143,11 @@ it when a change must also reach files that did not change, and add a line to th
 history in the comment above the constant. A bump makes every user re-embed
 every workspace, because a state with an older `Format` is indexed from scratch.
 
+Without a bump, an improved parser reaches only the files that change and those
+that failed, which every run tries again. A file that an older parser read in
+part counts as indexed and keeps its missing symbols until it changes or the
+index is recreated (`rag_index_workspace` with `mode: "recreate"`).
+
 A state with a higher `Format` is refused with `ErrNewerFormat`. This happens
 when an old server keeps running after an update. If it rebuilt the index in its
 own format, the old and the new server would undo each other's work at every

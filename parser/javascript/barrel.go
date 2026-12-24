@@ -121,7 +121,7 @@ func readBarrel(shared *sync.Map, root, m, p, ext string) *barrel {
 		return b
 	}
 	grammar := map[string]string{".ts": "typescript", ".tsx": "tsx"}[ext]
-	tree, lang, err := parser.ParseTree(or(grammar, "javascript"), src)
+	tree, lang, err := parse(or(grammar, "javascript"), src)
 	if err != nil {
 		return b
 	}

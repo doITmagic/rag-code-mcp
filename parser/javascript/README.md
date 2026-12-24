@@ -49,7 +49,7 @@ graph TD
     B --> T[template symbol named<br/>after the component]
     B --> S
     V -->|no| S[scanScript]
-    S --> P[ParseTree]
+    S --> P[parse: ParseTree, once more<br/>for valid code it refuses]
     P --> U{syntax errors and more than<br/>256 brackets still open at the end?}
     U -->|yes| X[error: no symbols]
     U -->|no| C[Pass 1 scan: imports, require,<br/>top-level names, export lists]
@@ -61,6 +61,21 @@ graph TD
 Pass 1 collects the imports, the top-level names and the exports. Pass 2 emits
 the symbols. Two passes are needed because a call may name something declared
 further down.
+
+### Valid code the grammars refuse
+
+When the grammar refuses a file, `parse` looks for the valid forms below and
+parses once more with them rewritten. A file is refused when its tree has errors
+or a bare `expression` at the top level, which is all the `javascript` grammar
+leaves of `@(x()) class A {}`. The rewrite keeps the length, so lines and offsets
+stay, and names and `Content` still come from the real source. The second tree
+is used only when it is not refused.
+
+| In the source | Read as | Why |
+|---------------|---------|-----|
+| `@(task(function* () {...}).drop()) save;` | `@_(task(...).drop()) save;` | The `javascript` grammar refuses every `@(...)` on a class member, the other two refuse a call chain inside it. |
+| `@(x()) class A {}` at column 0, in a file read with the `javascript` grammar | `@(x());class A {}` | That grammar loses a class on the line of its `@(...)`. The class then starts after the decorator, as when it stands on the next line. |
+| `t<.5?.5:1` | `t<.5?_5:1` | The lexer reads `?.` as optional chaining. A name, unlike `? 5`, can go on as in `?.5.toFixed(1)`. |
 
 ### Broken files
 
@@ -246,6 +261,7 @@ Limits of the search:
 | `class A`, `abstract class A`, `enum E` | `class` | |
 | Class methods, accessors, abstract signatures | `method` | the class |
 | Class fields that hold a function | `method` | the class |
+| `@(task(function* () {...}).drop()) save;` in a file [parsed twice](#valid-code-the-grammars-refuse) | `method` named `save`; the function is its body | the class |
 | `interface I` | `interface` | |
 | `type T = ...` | `type` | |
 | `export default {...}`, `export default defineComponent({...})` | `method` for each method and function-valued key, also inside `methods`, `computed` and `watch` | the component |
@@ -333,6 +349,9 @@ Types are read in parameters, return types and function bodies, in generic
 arguments of calls (`useState<Plant[]>`), in the annotations of top-level
 variables, and in the bodies of interfaces and type aliases.
 
+In a file [parsed twice](#valid-code-the-grammars-refuse), the calls inside a
+`@(...)` decorator belong to the method that follows it.
+
 Calls in nested callbacks count toward the enclosing top-level function or
 method. Calls in a top-level initializer (`const at = useTime(x)`) belong to
 that constant. The values of an object literal are not walked, because its
@@ -391,7 +410,9 @@ components (`<router-view>`) and of Nuxt auto-imports.
   function.
 - Types in class field annotations, type parameter constraints
   (`<X extends T>`) and the type arguments of `extends Base<T>`.
-- A function passed as a value (`computed(getDefault)`), and decorators.
+- A function passed as a value (`computed(getDefault)`), and decorators,
+  except `@(...)` in a file parsed twice. `@task(function* () {...}) save;` gives
+  neither a symbol for `save` nor the calls in the function.
 - `super.m()` is recorded with an empty target. It is not resolved to the base
   class.
 
@@ -442,6 +463,13 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 ### Broken and very large files
 
+- A `@(...)` decorator on a class member is not rewritten when no space or tab
+  is before it, as at column 0.
+- In a `.js` file, a class at column 0 with two `@(...)` on its own line,
+  `@(x()) @(y()) class A {}`, is lost without an error. With the class on the
+  next line it is found.
+- A file with a `@(...)` decorator and a syntax error elsewhere keeps the first
+  parse, with its losses.
 - A broken file that keeps at least one symbol is indexed without an error, and
   the damaged declarations are missing. `class A { b() { if (x { } }` followed
   by a complete `function z() {}` gives only `z`.
@@ -461,7 +489,7 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 | File | Contents |
 |------|----------|
-| `javascript.go` | The analyzer: grammar choice, the bracket check, Vue blocks and templates, wrappers, the two passes, specifier and name resolution. |
+| `javascript.go` | The analyzer: grammar choice, the second parse, the bracket check, Vue blocks and templates, wrappers, the two passes, specifier and name resolution. |
 | `barrel.go` | Re-exports: reads an imported module with pass 1 only and maps a name to the module that declares it. |
 | `alias.go` | Aliases: finds and reads the config, applies `paths` and the conventions. |
 | `packages.go` | Packages of a monorepo: reads the workspace globs and the `package.json` files, maps a package name to its source. |
@@ -473,6 +501,7 @@ components (`<router-view>`) and of Nuxt auto-imports.
 | `javascript_test.go` | Imports, exports, TypeScript, Vue scripts, aliases, re-exports |
 | `packages_test.go` | Packages of a monorepo |
 | `vue_template_test.go` | Relations of a Vue `<template>` |
+| `decorator_test.go` | Parenthesised decorators on members and classes, `?.` before a digit |
 | `browser_test.go` | Classic scripts, wrappers, `window.f` |
 | `zz_verify_test.go` | Mixed cases: JSX, CommonJS, `defineComponent`, broken input, concurrency |
 | `nul_test.go` | A raw NUL byte in the source |

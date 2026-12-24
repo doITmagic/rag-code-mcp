@@ -67,11 +67,11 @@ func (r *receivers) eval(u *unit, n *node) typ {
 	if n == nil || r.ctx.Err() != nil {
 		return typ{}
 	}
-	t, ok := r.memo[n]
+	t, ok := u.memo[n]
 	if !ok {
-		r.memo[n] = typ{}
+		u.memo[n] = typ{}
 		t = r.expr(u, n)
-		r.memo[n] = t
+		u.memo[n] = t
 	}
 	return t
 }
@@ -127,7 +127,14 @@ func (r *receivers) expr(u *unit, n *node) typ {
 		if s := r.imported(u, n, obj); s != nil {
 			return r.value(u, s)
 		}
-		return r.memberType(r.eval(u, obj), name)
+		ts := []typ{r.memberType(r.eval(u, obj), name)}
+		if x := u.text(obj); !u.static() && x != "self" && x != "this" && x != "$this" { // box.item = other() in this function
+			u.assignments()
+			for _, a := range u.store[u.text(n)] {
+				ts = append(ts, r.eval(u, u.field(a, "right")))
+			}
+		}
+		return join(ts...)
 	case "composite_literal", "type_assertion_expression":
 		return r.written(u, u.text(u.field(n, "type")), typ{})
 	case "type_conversion_expression": // F[int](x) and T(x) look the same
@@ -206,6 +213,11 @@ func (r *receivers) expr(u *unit, n *node) typ {
 		}
 		return listOf(join(ts...))
 	case "list_comprehension", "generator_expression":
+		for _, c := range named(n) {
+			if t := u.text(c); c.kind == "if_clause" && (strings.Contains(t, "isinstance(") || strings.Contains(t, "type(")) {
+				return listOf(typ{})
+			}
+		}
 		return listOf(r.eval(u, u.field(n, "body")))
 	case "call_expression", "call", "member_call_expression", "nullsafe_member_call_expression", "scoped_call_expression", "function_call_expression":
 		return r.called(u, n)
@@ -250,12 +262,17 @@ func (r *receivers) value(u *unit, s *parser.Symbol) typ {
 	case parser.KindClass, parser.KindInterface:
 		return typ{kind: tClass, qn: classKey(s), cls: []parser.Symbol{*s}}
 	case parser.KindVariable, parser.KindConstant:
-		d := r.unit(s)
-		if d == nil || !r.enter(s) {
-			return typ{}
+		var ts []typ
+		for _, v := range r.variants(s) {
+			d := r.unit(&v)
+			if d == nil || !r.enter(&v) {
+				return typ{}
+			}
+			defer r.leave(&v)
+			t, _ := r.lookup(d, s.Name, nil)
+			ts = append(ts, t)
 		}
-		defer r.leave(s)
-		t, _ := r.lookup(d, s.Name, nil)
+		t := join(ts...)
 		if t.kind == tUnknown && s.Language == "javascript" { // const api = { list() {} }: its methods are owned by it
 			return typ{kind: tClass, qn: classKey(s), cls: []parser.Symbol{*s}}
 		}
@@ -379,12 +396,16 @@ func (r *receivers) called(u *unit, n *node) typ {
 		if s.Kind == "" { // a library function gives a library type, unless it is generic
 			pkg := s.QualifiedName[:strings.LastIndex(s.QualifiedName, ".")]
 			first, _, _ := strings.Cut(pkg, "/")
-			if goGeneric[pkg] || strings.Contains(first, ".") && slices.ContainsFunc(args, func(a *node) bool { return !r.eval(u, a).foreign() }) {
+			if goGeneric[pkg] || strings.Contains(first, ".") && slices.ContainsFunc(args, func(a *node) bool { return !r.eval(u, a).foreign() }) ||
+				slices.ContainsFunc(named(u.field(n, "type_arguments")), func(a *node) bool { return !r.written(u, u.text(a), typ{}).foreign() }) {
 				return typ{}
 			}
 			return r.value(u, s)
 		}
 		return r.invoke(u, u.text(u.field(n, "function")), false)
+	}
+	if (fn == "filter" || fn == "find" || fn == "findLast" || fn == "first") && lang != "python" && len(args) > 0 && r.narrows(u, args[0]) {
+		return typ{}
 	}
 	t := r.eval(u, recv)
 	switch t.kind {
@@ -468,7 +489,7 @@ func (r *receivers) invoke(u *unit, name string, php bool) typ {
 // top level of u: the declaration that is u's symbol.
 func (r *receivers) lookup(u *unit, name string, at *node) (typ, bool) {
 	if at == nil {
-		return r.assigned(u, name, u.root, nil)
+		return r.assigned(u, name, u.root)
 	}
 	lang := u.sym.Language
 	for n := at.parent(); n != nil; n = n.parent() {
@@ -477,13 +498,13 @@ func (r *receivers) lookup(u *unit, name string, at *node) (typ, bool) {
 		case "function_definition", "function_declaration", "method_declaration", "method_definition", "lambda", "func_literal", "arrow_function", "function_expression", "generator_function", "generator_function_declaration", "anonymous_function":
 			p, ok := r.param(u, name, n)
 			if lang == "python" || lang == "php" { // one scope per function
-				if doc := r.varDoc(u, name, n); lang == "php" && doc.kind != tUnknown {
-					return doc, true
-				}
-				if a, set := r.assigned(u, name, n, at); set && ok {
+				if a, set := r.assigned(u, name, n); set && ok {
 					return join(p, a), true
 				} else if set {
 					return a, true
+				}
+				if doc := r.varDoc(u, name, n); lang == "php" && doc.kind != tUnknown {
+					return doc, true
 				}
 				if !ok && t == "anonymous_function" && !strings.Contains(u.text(childOf(u, n, "anonymous_function_use_clause")), name) {
 					return typ{}, false
@@ -492,7 +513,9 @@ func (r *receivers) lookup(u *unit, name string, at *node) (typ, bool) {
 					return p, ok
 				}
 			}
-			if ok {
+			if ok && !u.static() {
+				return r.settled(u, name, n, p), true
+			} else if ok {
 				return p, true
 			}
 			continue
@@ -511,7 +534,7 @@ func (r *receivers) lookup(u *unit, name string, at *node) (typ, bool) {
 		}
 		var last typ
 		found := false
-		for _, c := range named(n) {
+		for _, c := range u.declaring(n) {
 			if c.from <= at.from && at.to <= c.to || lang == "go" && c.from > at.from {
 				continue
 			}
@@ -529,6 +552,79 @@ func (r *receivers) lookup(u *unit, name string, at *node) (typ, bool) {
 	return typ{}, false
 }
 
+// declaring lists the statements of block n that declare names in it.
+func (u *unit) declaring(n *node) []*node {
+	out, ok := u.decls[n]
+	if !ok {
+		for _, c := range named(n) {
+			switch c.kind {
+			case "for_in_statement", "type_switch_statement", "catch_clause": // their names end with them
+				continue
+			}
+			if declarators[c.kind] || slices.ContainsFunc(named(c), func(d *node) bool { return declarators[d.kind] }) {
+				out = append(out, c)
+			}
+		}
+		u.decls[n] = out
+	}
+	return out
+}
+
+var declarators = set("short_var_declaration receive_statement var_declaration lexical_declaration variable_declaration var_spec_list const_declaration " +
+	"var_spec const_spec range_clause variable_declarator function_declaration class_declaration generator_function_declaration")
+
+// assignments of u, in order.
+func (u *unit) assignments() []*node {
+	if u.sets == nil {
+		u.sets, u.store = []*node{}, map[string][]*node{}
+		walk(u.root, func(n *node) bool {
+			switch n.kind {
+			case "assignment", "assignment_expression", "augmented_assignment_expression":
+				u.sets = append(u.sets, n)
+				if left := u.field(n, "left"); left != nil && (left.kind == "attribute" || strings.Contains(left.kind, "member")) {
+					u.store[u.text(left)] = append(u.store[u.text(left)], n)
+				}
+			case "for_in_statement":
+				if u.field(n, "kind") == nil {
+					u.sets = append(u.sets, n)
+				}
+			}
+			return true
+		})
+	}
+	return u.sets
+}
+
+// settled is t, the type JavaScript name starts with, if everything assigned
+// to it inside scope agrees.
+func (r *receivers) settled(u *unit, name string, scope *node, t typ) typ {
+	later, some := u.once(scope, name+"=", func() (typ, bool) {
+		var ts []typ
+		for _, a := range u.assignments() {
+			left := u.field(a, "left")
+			if a.from < scope.from || a.to > scope.to {
+				continue
+			}
+			if _, ok := r.bind(u, left, typ{}, name); !ok {
+				continue
+			}
+			var v typ
+			if a.kind == "for_in_statement" {
+				v = r.iterated(u, u.field(a, "right"))
+			} else {
+				v = r.eval(u, u.field(a, "right"))
+			}
+			v, _ = r.bind(u, left, v, name)
+			ts = append(ts, v)
+		}
+		return join(ts...), len(ts) > 0
+	})
+	if !some {
+		return t
+	}
+	return join(t, later)
+}
+
 func childOf(u *unit, n *node, kind string) *node {
 	for _, c := range named(n) {
 		if u.typ(c) == kind {
@@ -538,13 +634,17 @@ func childOf(u *unit, n *node, kind string) *node {
 	return nil
 }
 
-// varDoc reads /** @var T $x */ inside function fn; several must agree.
+// varDoc reads /** @var T $x */ inside function fn for a variable nothing
+// there assigns; several must agree.
 func (r *receivers) varDoc(u *unit, name string, fn *node) typ {
 	if !strings.Contains(u.text(fn), "@var") {
 		return typ{}
 	}
 	var ts []typ
 	walk(fn, func(n *node) bool {
+		if n != fn && functions[n.kind] {
+			return false
+		}
 		if u.typ(n) == "comment" && strings.Contains(u.text(n), "@var") {
 			if t := r.docText(u, u.text(n), "var", name, typ{}); t.kind != tUnknown {
 				ts = append(ts, t)
@@ -603,7 +703,8 @@ func (r *receivers) param(u *unit, name string, fn *node) (typ, bool) {
 				if a := u.field(p, "type"); a != nil {
 					t = r.written(u, u.text(a), r.selfOf(u, fn))
 				}
-				if d := r.docText(u, u.sym.Doc, "param", name, typ{}); len(t.cls) == 0 && d.kind != tUnknown && u.typ(fn) != "anonymous_function" {
+				if d := r.docText(u, u.sym.Doc, "param", name, typ{}); len(t.cls) == 0 && d.kind != tUnknown && u.text(u.field(fn, "name")) == u.sym.Name { // not a closure's
+
 					t = d
 				} else if u.typ(p) == "variadic_parameter" {
 					t = listOf(t)
@@ -767,7 +868,16 @@ func (r *receivers) declares(u *unit, name string, c, at *node) (typ, bool) {
 		}
 	case "range_clause":
 		t := r.eval(u, u.field(c, "right"))
-		return r.bind(u, u.field(c, "left"), typ{kind: tTuple, of: []typ{{kind: tObj, qn: "int"}, t.one()}}, name)
+		k, v := typ{}, t.one()
+		switch {
+		case t.kind == tMap && len(t.of) == 2: // the key, or what a channel or an iter.Seq gives
+			k = t.of[1]
+		case t.kind == tList, t.kind == tObj && scalars[t.qn]:
+			k = typ{kind: tObj, qn: "int"}
+		case t.lib:
+			k, v = t, t
+		}
+		return r.bind(u, u.field(c, "left"), typ{kind: tTuple, of: []typ{k, v}}, name)
 	case "variable_declarator":
 		id, v := u.field(c, "name"), u.field(c, "value")
 		if t := u.field(c, "type"); t != nil {
@@ -784,15 +894,7 @@ func (r *receivers) declares(u *unit, name string, c, at *node) (typ, bool) {
 		if u.typ(id) != "identifier" || c.parent() == nil || strings.HasPrefix(u.text(c.parent()), "const") {
 			return t, true
 		}
-		// let x = ...: whatever is assigned to it later has to agree
-		ts := []typ{t}
-		walk(c.parent().parent(), func(a *node) bool {
-			if u.typ(a) == "assignment_expression" && u.text(u.field(a, "left")) == name {
-				ts = append(ts, r.eval(u, u.field(a, "right")))
-			}
-			return true
-		})
-		return join(ts...), true
+		return r.settled(u, name, c.parent().parent(), t), true // let x = ...
 	case "function_declaration", "class_declaration", "generator_function_declaration":
 		return typ{}, u.text(u.field(c, "name")) == name && c.parent() != u.root
 	case "catch_clause":
@@ -861,7 +963,42 @@ func (r *receivers) pairs(u *unit, name string, left, right *node) (typ, bool) {
 
 // assigned is the type all assignments to name in function fn (Python, PHP),
 // or at the top level of a declaration, agree on.
-func (r *receivers) assigned(u *unit, name string, fn, at *node) (typ, bool) {
+func (r *receivers) assigned(u *unit, name string, fn *node) (typ, bool) {
+	return u.once(fn, name, func() (typ, bool) { return r.agreed(u, name, fn) })
+}
+
+var functions = set("function_definition lambda anonymous_function arrow_function func_literal function_expression method_declaration")
+
+// noted is the T of a comment /** @var T $name */ right above the PHP
+// statement of n.
+func (r *receivers) noted(u *unit, name string, n *node) typ {
+	for n != nil && !strings.HasSuffix(n.kind, "_statement") {
+		n = n.up
+	}
+	if u.sym.Language != "php" {
+		return typ{}
+	}
+	for c := n.prev(); u.typ(c) == "comment"; c = c.prev() {
+		if t := r.docText(u, u.text(c), "var", name, typ{}); t.kind != tUnknown {
+			return t
+		}
+	}
+	return typ{}
+}
+
+// shares: the nested function fn assigns to the name of the function around
+// it: nonlocal in Python, use (&$x) in PHP.
+func (u *unit) shares(fn *node, name string) (yes bool) {
+	walk(fn, func(n *node) bool {
+		if n.kind == "nonlocal_statement" || n.kind == "by_ref" && n.up.kind == "anonymous_function_use_clause" {
+			yes = yes || slices.ContainsFunc(named(n), func(c *node) bool { return u.text(c) == name })
+		}
+		return !yes
+	})
+	return yes
+}
+
+func (r *receivers) agreed(u *unit, name string, fn *node) (typ, bool) {
 	var ts []typ
 	add := func(t typ, ok bool) {
 		if ok {
@@ -876,7 +1013,9 @@ func (r *receivers) assigned(u *unit, name string, fn, at *node) (typ, bool) {
 				if id := u.field(n, "name"); id != nil && u.text(id) == name {
 					add(typ{}, true)
 				}
-				return
+				if !u.shares(n, name) {
+					return
+				}
 			}
 		}
 		switch u.typ(n) {
@@ -888,7 +1027,9 @@ func (r *receivers) assigned(u *unit, name string, fn, at *node) (typ, bool) {
 			if _, ok := r.bind(u, left, typ{}, name); !ok {
 				break
 			}
-			switch t := u.field(n, "type"); {
+			switch t, doc := u.field(n, "type"), r.noted(u, name, n); {
+			case doc.kind != tUnknown:
+				add(doc, true)
 			case t != nil:
 				add(r.written(u, u.text(t), typ{}), true)
 			case strings.HasPrefix(u.typ(n), "augmented") && !strings.Contains(u.text(n), "??="):
@@ -925,7 +1066,12 @@ func (r *receivers) assigned(u *unit, name string, fn, at *node) (typ, bool) {
 				}
 				v = v.child(1)
 			}
-			if _, ok := r.bind(u, v, typ{}, name); ok {
+			if _, ok := r.bind(u, v, typ{}, name); !ok {
+				break
+			}
+			if doc := r.noted(u, name, n); doc.kind != tUnknown {
+				add(doc, true)
+			} else {
 				add(r.bind(u, v, r.iterated(u, ch[0]), name))
 			}
 		case "as_pattern": // with x() as name, except E as name, case T() as name
@@ -936,10 +1082,24 @@ func (r *receivers) assigned(u *unit, name string, fn, at *node) (typ, bool) {
 				}
 				add(t, true)
 			}
-		case "catch_clause", "global_declaration", "global_statement", "static_variable_declaration", "nonlocal_statement":
+		case "catch_clause", "global_declaration", "static_variable_declaration":
 			for _, c := range named(n) {
-				if u.text(c) == name && u.typ(n) != "global_statement" && u.typ(n) != "nonlocal_statement" {
+				if u.text(c) == name {
 					add(typ{}, true)
+				}
+			}
+		case "nonlocal_statement", "anonymous_function_use_clause": // fn's own: the function around it may set it too
+			p := n.up
+			for p != nil && !functions[p.kind] {
+				p = p.up
+			}
+			if p == fn && u.shares(n, name) {
+				add(typ{}, true)
+			}
+		case "global_statement":
+			if slices.ContainsFunc(named(n), func(c *node) bool { return u.text(c) == name }) {
+				for _, s := range r.refers(u, name, false) {
+					add(r.value(u, &s), true)
 				}
 			}
 		}
@@ -959,6 +1119,9 @@ func (r *receivers) entered(t typ) typ {
 		return t.one()
 	case tObj:
 		if len(t.cls) == 0 {
+			if strings.HasSuffix(t.qn, "ContextManager") { // typing.ContextManager[T]
+				return typ{}
+			}
 			return t
 		}
 		for _, n := range []string{"__enter__", "__aenter__"} {

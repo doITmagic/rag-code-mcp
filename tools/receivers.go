@@ -26,9 +26,10 @@ import (
 // caller is worse than an open one.
 
 const (
-	maxPending   = 3000 // unresolved relations looked at per symbol
-	maxOpen      = 20   // of those left open, how many an answer lists
-	maxTypeSteps = 24   // declarations followed for one receiver
+	maxPending   = 3000    // unresolved relations looked at per symbol
+	maxOpen      = 20      // of those left open, how many an answer lists
+	maxTypeSteps = 24      // declarations followed for one receiver
+	maxHeld      = 1 << 20 // source bytes whose trees are kept: a tree takes about 100 times its source
 )
 
 // pending is a relation that names the asked symbol and links to nothing.
@@ -48,7 +49,7 @@ const (
 	tClass        // the type itself: Foo.create(), Foo::make()
 	tSuper        // super(), parent: the bases of qn
 	tList         // slice, array, query set, Laravel collection: of[0] is the element
-	tMap          // of[0] is the value
+	tMap          // of[0] is the value; for Go of[1] is the key, what a range with one variable gives
 	tTuple        // several results
 )
 
@@ -172,6 +173,53 @@ type unit struct {
 	src   []byte
 	shift int             // file line of the first row
 	param map[string]bool // its type parameters
+
+	// Worked out once however many calls the symbol holds.
+	memo  map[*node]typ
+	sites map[string]map[int][]site // called name -> file line -> its calls
+	tests map[string][]test         // expression -> the types the code asks it for
+	decls map[*node][]*node         // block -> its statements that declare something
+	binds map[binding]bound
+	sets  []*node            // assignments, and loops over a variable declared before
+	store map[string][]*node // the assignments to a member, by its text: box.item = x
+}
+
+type site struct{ recv, name *node } // recv is nil for a bare call
+
+type binding struct {
+	scope *node
+	name  string
+}
+
+type bound struct {
+	t  typ
+	ok bool
+}
+
+// test is a check of an expression's type, by type names or by a function
+// "(x): x is T".
+type test struct {
+	from  uint32
+	types []string
+	fn    string
+}
+
+// once works out a binding; one that depends on itself is unknown.
+func (u *unit) once(scope *node, name string, fn func() (typ, bool)) (typ, bool) {
+	k := binding{scope, name}
+	v, ok := u.binds[k]
+	if !ok {
+		u.binds[k] = bound{ok: true}
+		v.t, v.ok = fn()
+		u.binds[k] = v
+	}
+	return v.t, v.ok
+}
+
+// static: a variable keeps the type it is declared with.
+func (u *unit) static() bool {
+	ext := strings.ToLower(filepath.Ext(u.sym.FilePath))
+	return u.sym.Language == "go" || ext == ".ts" || ext == ".tsx"
 }
 
 func (u *unit) text(n *node) string {
@@ -206,27 +254,18 @@ func (u *unit) field(n *node, names ...string) *node {
 type receivers struct {
 	ctx     context.Context
 	w       *engine.Workspace
-	lines   map[string][]string
 	units   map[string]*unit
+	held    int              // source bytes of units
+	fields  map[string]bound // class, member and self -> declared
 	scrolls map[string][]parser.Symbol
 	names   map[string]string
 	heads   map[string][]string // the import lines of a file
-	memo    map[*node]typ
-	busy    map[string]bool // symbols whose type is being worked out: recursion ends as unknown
+	busy    map[string]bool     // symbols whose type is being worked out: recursion ends as unknown
 	steps   int
 }
 
 func newReceivers(ctx context.Context, w *engine.Workspace) *receivers {
-	return &receivers{ctx: ctx, w: w, lines: map[string][]string{}, units: map[string]*unit{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, memo: map[*node]typ{}, busy: map[string]bool{}}
-}
-
-func (r *receivers) file(p string) []string {
-	l, ok := r.lines[p]
-	if !ok {
-		l = readLines(r.w.Root, p)
-		r.lines[p] = l
-	}
-	return l
+	return &receivers{ctx: ctx, w: w, units: map[string]*unit{}, fields: map[string]bound{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, busy: map[string]bool{}}
 }
 
 func (r *receivers) scroll(key string, f store.Filter) []parser.Symbol {
@@ -261,7 +300,7 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 			if err != nil {
 				return nil, false, err
 			}
-			for _, h := range hits {
+			for _, h := range live(w, hits) {
 				nth := map[int]int{}
 				for _, rel := range h.Symbol.Relations {
 					if rel.TargetName != sym.Name {
@@ -328,7 +367,10 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 		q.owner = ownerKey(sym)
 		q.supertypes()
 	}
-	for _, p := range ps {
+	slices.SortStableFunc(ps, func(a, b pending) int { // the methods of a class together: they ask for the same fields
+		return cmp.Or(cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.caller.StartLine, b.caller.StartLine), cmp.Compare(a.caller.ID, b.caller.ID))
+	})
+	for i, p := range ps {
 		if r.ctx.Err() != nil {
 			return nil, nil // the caller reports it
 		}
@@ -337,6 +379,12 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 			yes = append(yes, p)
 		case "open":
 			open = append(open, p)
+		}
+		if id := p.caller.ID; i+1 == len(ps) || ps[i+1].caller.ID != id { // its tree is not needed any more
+			if u := r.units[id]; u != nil {
+				r.held -= len(u.src)
+			}
+			delete(r.units, id)
 		}
 	}
 	return yes, open
@@ -352,8 +400,9 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 		if _, ok := rank[f]; ok {
 			continue
 		}
+		lines := readLines(r.w.Root, f)
 		names := func(w string) bool {
-			return w != "" && slices.ContainsFunc(r.file(f), func(l string) bool { return strings.Contains(l, w) })
+			return w != "" && slices.ContainsFunc(lines, func(l string) bool { return strings.Contains(l, w) })
 		}
 		switch {
 		case f == sym.FilePath, names(owner):
@@ -372,7 +421,7 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 	})
 	var out []OpenCall
 	for _, p := range open[:min(len(open), maxOpen)] {
-		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(r.file(p.caller.FilePath), p.rel.Line)})
+		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line)})
 	}
 	return out
 }
@@ -427,14 +476,7 @@ func (q *question) answer(p *pending) (v string) {
 	if u == nil {
 		return "open"
 	}
-	var calls []*node // the receivers of the calls of that name on that line, nil for a bare call
-	var names []*node
-	walk(u.root, func(n *node) bool {
-		if recv, name, ok := u.call(n); ok && u.text(name) == q.sym.Name && name.row+u.shift == p.rel.Line {
-			calls, names = append(calls, recv), append(names, name)
-		}
-		return true
-	})
+	calls := u.calls(q.sym.Name)[p.rel.Line]
 	if len(calls) == 0 {
 		return "open"
 	}
@@ -444,12 +486,12 @@ func (q *question) answer(p *pending) (v string) {
 			return "open"
 		}
 	}
-	recv := calls[p.nth]
+	recv := calls[p.nth].recv
 	if recv == nil {
 		if q.owner == "" {
 			return "open"
 		}
-		if _, local := q.lookup(u, q.sym.Name, names[p.nth]); local && u.sym.Language != "go" {
+		if _, local := q.lookup(u, q.sym.Name, calls[p.nth].name); u.sym.Language != "go" && (local || q.unpacked(u, q.sym.Name)) {
 			return "open" // const { set } = cursor; set()
 		}
 		return "no" // a method is not called without a receiver
@@ -466,54 +508,160 @@ func (q *question) answer(p *pending) (v string) {
 	return v
 }
 
+// calls are the calls of name in u by file line.
+func (u *unit) calls(name string) map[int][]site {
+	if u.sites[name] == nil {
+		at := map[int][]site{}
+		walk(u.root, func(n *node) bool {
+			if recv, id, ok := u.call(n); ok && u.text(id) == name {
+				at[id.row+u.shift] = append(at[id.row+u.shift], site{recv, id})
+			}
+			return true
+		})
+		u.sites[name] = at
+	}
+	return u.sites[name]
+}
+
+// unpacked: the JavaScript file takes name out of an object outside of u, as
+// in const { set } = cursor. The index has no symbol for such a name.
+func (r *receivers) unpacked(u *unit, name string) bool {
+	if u.sym.Language != "javascript" {
+		return false
+	}
+	key := "{}\x00" + u.sym.FilePath + "\x00" + name
+	if _, ok := r.names[key]; !ok {
+		re := regexp.MustCompile(`\b(?:const|let|var)\s*\{[^}]*\b` + regexp.QuoteMeta(name) + `\b`)
+		r.names[key] = re.FindString(strings.Join(readLines(r.w.Root, u.sym.FilePath), "\n"))
+	}
+	return r.names[key] != ""
+}
+
 var (
 	reGuard     = regexp.MustCompile(`^\$?is[A-Z]`)
 	rePredicate = regexp.MustCompile(`\bis\s+([\w$.]+)`)
+	comprehend  = set("list_comprehension generator_expression set_comprehension dictionary_comprehension")
 )
 
 // guards are the types the code above n asks n for: isinstance(n, T),
-// n instanceof T, and a TypeScript function that returns "x is T".
+// type(n) is T, case T(), n instanceof T, n.constructor === T, and a
+// TypeScript function that returns "x is T".
 func (r *receivers) guards(u *unit, n *node) (out []typ) {
-	x := u.text(n)
-	add := func(u *unit, t string) { out = append(out, r.written(u, t, typ{})) }
-	walk(u.root, func(g *node) bool {
-		if g.from >= n.from {
-			return false
+	end := n.from
+	for p := n.parent(); p != nil; p = p.parent() {
+		if comprehend[p.kind] { // its condition follows the value
+			end = p.to
 		}
-		switch u.typ(g) {
-		case "binary_expression":
-			ch := named(g)
-			if len(ch) == 2 && u.text(ch[0]) == x && strings.TrimSpace(string(u.src[ch[0].to:ch[1].from])) == "instanceof" {
-				add(u, u.text(ch[1]))
+	}
+	if u.tests == nil {
+		u.findTests()
+	}
+	seen := map[string]bool{}
+	for _, g := range u.tests[u.text(n)] {
+		if g.from >= end {
+			break
+		}
+		for _, t := range g.types {
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, r.written(u, t, typ{}))
 			}
-		case "call", "call_expression":
+		}
+		if g.fn != "" && !seen[g.fn+"()"] {
+			seen[g.fn+"()"] = true
+			out = append(out, r.asserts(u, g.fn)...)
+		}
+	}
+	return out
+}
+
+func (u *unit) findTests() {
+	u.tests = map[string][]test{}
+	add := func(g *node, x string, types ...*node) {
+		t := test{from: g.from}
+		for _, n := range types {
+			if u.typ(n) == "tuple" {
+				for _, k := range named(n) {
+					t.types = append(t.types, u.text(k))
+				}
+			} else {
+				t.types = append(t.types, strings.TrimSuffix(u.text(n), "::class"))
+			}
+		}
+		u.tests[x] = append(u.tests[x], t)
+	}
+	walk(u.root, func(g *node) bool {
+		switch g.kind {
+		case "binary_expression", "comparison_operator":
+			ch := named(g)
+			if len(ch) != 2 {
+				break
+			}
+			x := u.text(ch[0])
+			if strings.TrimSpace(string(u.src[ch[0].to:ch[1].from])) == "instanceof" {
+				add(g, x, ch[1])
+			}
+			for _, suffix := range []string{".constructor", ".__class__", "::class"} {
+				if x, ok := strings.CutSuffix(x, suffix); ok {
+					add(g, x, ch[1])
+				}
+			}
+			if _, name, ok := u.call(ch[0]); ok && len(u.args(ch[0])) == 1 && (u.text(name) == "type" || u.text(name) == "get_class") {
+				add(g, u.text(u.args(ch[0])[0]), ch[1])
+			}
+		case "match_statement":
+			walk(u.field(g, "body"), func(c *node) bool {
+				if c.kind == "class_pattern" {
+					add(c, u.text(u.field(g, "subject")), c.child(0))
+				}
+				return c.kind != "match_statement"
+			})
+		case "call", "call_expression", "function_call_expression":
 			_, name, ok := u.call(g)
 			args := u.args(g)
-			if !ok || len(args) == 0 || u.text(args[0]) != x {
+			if !ok || len(args) == 0 {
 				break
 			}
 			switch f := u.text(name); {
-			case f == "isinstance" && len(args) == 2:
-				if u.typ(args[1]) != "tuple" {
-					add(u, u.text(args[1]))
-					break
-				}
-				for _, t := range named(args[1]) {
-					add(u, u.text(t))
-				}
+			case len(args) > 1 && (f == "isinstance" || f == "is_a" || f == "is_subclass_of"):
+				add(g, u.text(args[0]), args[1])
 			case u.sym.Language == "javascript" && reGuard.MatchString(f):
-				for _, s := range r.refers(u, u.text(u.field(g, "function")), true) {
-					if m := rePredicate.FindStringSubmatch(s.Signature[strings.LastIndex(s.Signature, ")")+1:]); m != nil {
-						if d := r.unit(&s); d != nil {
-							add(d, m[1])
-						}
-					}
-				}
+				x := u.text(args[0])
+				u.tests[x] = append(u.tests[x], test{from: g.from, fn: u.text(u.field(g, "function"))})
 			}
 		}
 		return true
 	})
+}
+
+// asserts lists the types T of a TypeScript function "(x): x is T".
+func (r *receivers) asserts(u *unit, fn string) (out []typ) {
+	for _, s := range r.refers(u, fn, true) {
+		if m := rePredicate.FindStringSubmatch(s.Signature[strings.LastIndex(s.Signature, ")")+1:]); m != nil {
+			if d := r.unit(&s); d != nil {
+				out = append(out, r.written(d, m[1], typ{}))
+			}
+		}
+	}
 	return out
+}
+
+// narrows: list.filter(fn) keeps the elements of some type only.
+func (r *receivers) narrows(u *unit, fn *node) (yes bool) {
+	if u.typ(fn) == "identifier" || u.typ(fn) == "member_expression" {
+		return len(r.asserts(u, u.text(fn))) > 0
+	}
+	walk(fn, func(n *node) bool {
+		switch n.kind {
+		case "type_predicate_annotation":
+			yes = true
+		case "call_expression":
+			f := u.text(u.field(n, "function"))
+			yes = yes || reGuard.MatchString(shortName(f)) && len(r.asserts(u, f)) > 0
+		}
+		return !yes
+	})
+	return yes || strings.Contains(u.text(fn), "instanceof") || strings.Contains(u.text(fn), ".constructor")
 }
 
 func (q *question) verdict(t typ, p *pending) string {
@@ -587,7 +735,7 @@ func (q *question) compare(t typ) string {
 		return "yes"
 	case m != nil && lang == "go" && m.Metadata["interface"] == "true": // a struct embedding an interface
 		return q.compare(typ{kind: tObj, qn: ownerKey(m), cls: q.class(ownerKey(m))})
-	case t.cls[0].Kind == parser.KindInterface && lang == "javascript", slices.Contains(outside, "typing.Protocol"):
+	case t.cls[0].Kind == parser.KindInterface && lang == "javascript", slices.ContainsFunc(outside, protocol), m != nil && lang == "python" && q.structural(ownerKey(m)):
 		return "open" // structural: the owner may satisfy it without saying so
 	case m != nil:
 		return "no"
@@ -597,13 +745,22 @@ func (q *question) compare(t typ) string {
 	return "no"
 }
 
+func protocol(qn string) bool { return qn == "typing.Protocol" || qn == "typing_extensions.Protocol" }
+
+// structural: the Python class key is a Protocol itself.
+func (r *receivers) structural(key string) bool {
+	return slices.ContainsFunc(r.class(key), func(c parser.Symbol) bool {
+		return slices.ContainsFunc(r.bases(&c), func(b typ) bool { return protocol(b.qn) })
+	})
+}
+
 // loose are the interfaces of the Go and Python standard libraries that may
 // well hold a workspace type.
 var loose = set("typing.IO typing.TextIO typing.BinaryIO " +
 	"io.Closer io.Reader io.Writer io.ReadCloser io.WriteCloser io.ReadWriter io.ReadWriteCloser io.Seeker io.ReadSeeker io.ReadSeekCloser io.ReaderAt io.WriterTo io.ReaderFrom io.StringWriter " +
-	"io/fs.FS io/fs.File io/fs.FileInfo io/fs.DirEntry io/fs.ReadDirFS io/fs.StatFS net.Conn net.Listener net.Addr net/http.Handler net/http.ResponseWriter net/http.RoundTripper net/http.Flusher net/http.FileSystem net/http.File " +
+	"io/fs.FS io/fs.File io/fs.FileInfo io/fs.DirEntry io/fs.ReadDirFS io/fs.StatFS net.Conn net.PacketConn net.Listener net.Addr net/http.Handler net/http.ResponseWriter net/http.RoundTripper net/http.Flusher net/http.FileSystem net/http.File " +
 	"fmt.Stringer sort.Interface container/heap.Interface context.Context log/slog.Handler flag.Value hash.Hash sync.Locker error " +
-	"encoding.TextMarshaler encoding.TextUnmarshaler encoding/json.Marshaler encoding/json.Unmarshaler database/sql.Scanner database/sql/driver.Valuer database/sql/driver.Conn database/sql/driver.Stmt database/sql/driver.Rows database/sql/driver.Tx database/sql/driver.Driver reflect.Type testing.TB")
+	"encoding.TextMarshaler encoding.TextUnmarshaler encoding/json.Marshaler encoding/json.Unmarshaler encoding/json/v2.Marshaler encoding/json/v2.Unmarshaler database/sql.Scanner database/sql/driver.Valuer database/sql/driver.Conn database/sql/driver.Stmt database/sql/driver.Rows database/sql/driver.Tx database/sql/driver.Driver reflect.Type testing.TB")
 
 func set(s string) map[string]bool {
 	m := map[string]bool{}
@@ -638,7 +795,7 @@ func (r *receivers) class(key string) []parser.Symbol {
 // find lists the symbols a qualified name written in code of lang leads to,
 // as the index resolves it.
 func (r *receivers) find(lang, qn string) []parser.Symbol {
-	if qn == "" {
+	if qn == "" || qn == twice {
 		return nil
 	}
 	keep := func(ss []parser.Symbol) (out []parser.Symbol) {
@@ -793,13 +950,17 @@ func (r *receivers) unit(s *parser.Symbol) *unit {
 	default:
 		return nil
 	}
-	u := &unit{sym: s, src: []byte(before + c + "\n" + after), shift: shift}
+	u := &unit{sym: s, src: []byte(before + c + "\n" + after), shift: shift, memo: map[*node]typ{}, sites: map[string]map[int][]site{}, decls: map[*node][]*node{}, binds: map[binding]bound{}}
 	tree, lang, err := parser.ParseTree(grammar, u.src)
 	if err != nil {
 		return nil
 	}
 	u.root = copyNode(tree.RootNode(), lang)
 	tree.Release()
+	if r.held += len(u.src); r.held > maxHeld { // parsing again is cheaper than hundreds of megabytes
+		clear(r.units)
+		r.held = len(u.src)
+	}
 	r.units[s.ID] = u
 	return u
 }
@@ -810,6 +971,9 @@ var reImports = map[string]*regexp.Regexp{
 	"javascript": regexp.MustCompile(`(?m)^import\b[^;'"]*['"][^'"\n]+['"]|^(?:const|let|var)\s+[^=;()]+=\s*require\(['"][^'"\n]+['"]\)`),
 	"php":        regexp.MustCompile(`(?m)^[ \t]*(?:<\?php\s+)?(?:namespace|use)\s+[\w\\][^;{(]*(?:\{[^}]*\})?[^;{(]*;`),
 }
+
+// twice is what resolve gives for a name that different imports bind.
+const twice = "?"
 
 // resolve gives the qualified name that name, as written in u, has through
 // the imports of its file, "" when they do not explain it. The language's own
@@ -833,67 +997,109 @@ func (r *receivers) resolve(u *unit, name string, call bool) string {
 	}
 	head, ok := r.heads[s.FilePath]
 	if !ok {
-		text := strings.Join(r.file(s.FilePath), "\n")
+		text := strings.Join(readLines(r.w.Root, s.FilePath), "\n")
 		if i := strings.Index(text, "<?php"); lang == "php" && i >= 0 {
 			text = text[i+5:]
 		}
-		head = reImports[lang].FindAllString(text, -1)
+		for _, at := range reImports[lang].FindAllStringIndex(text, -1) {
+			if lang != "python" || !insideDef(text[:at[0]], text[at[0]:at[1]]) {
+				head = append(head, text[at[0]:at[1]])
+			}
+		}
 		r.heads[s.FilePath] = head
-	}
-	var b strings.Builder
-	if lang == "php" {
-		b.WriteString("<?php\n")
 	}
 	root := strings.TrimLeft(name, `\`)
 	if i := strings.IndexAny(root, `.\`); i > 0 {
 		root = root[:i]
 	}
 	explained := lang == "go" || lang == "php" // the package or namespace alone names it
+	var lines, binders []string
 	for _, l := range slices.Concat(head, local) {
 		t := strings.TrimSpace(l)
 		if lang == "php" && strings.HasPrefix(t, "use ") && strings.HasPrefix(l, " ") { // an indented use is a trait
 			continue
 		}
 		if lang == "go" || strings.HasPrefix(t, "namespace") || strings.Contains(t, root) || lang == "python" && strings.Contains(t, "*") { // a short probe parses fast
-			b.WriteString(t + "\n")
 			explained = true
+			if lines = append(lines, t); lang == "python" && strings.Contains(t, root) && !slices.Contains(binders, t) {
+				binders = append(binders, t)
+			}
 		}
 	}
-	if !explained {
-		r.names[key] = ""
-		return ""
-	}
-	const probe = "ragcodeProbe"
-	switch {
-	case lang == "go":
-		b.WriteString("func " + probe + "() { var _ " + name + " }\n")
-	case lang == "python":
-		b.WriteString("def " + probe + "():\n    " + name + "()\n")
-	case lang == "javascript":
-		b.WriteString("function " + probe + "() { new " + name + "() }\n")
-	case call:
-		b.WriteString("function " + probe + "() { " + name + "(); }\n")
-	default:
-		b.WriteString("function " + probe + "(" + name + " $x) {}\n")
-	}
 	qn := ""
-	syms, err := parser.Analyze(parser.File{Path: r.probePath(s), Root: r.w.Root, Source: []byte(b.String())})
-	if err == nil {
-		for _, p := range syms {
-			if p.Name == probe && len(p.Relations) > 0 {
-				qn = p.Relations[len(p.Relations)-1].TargetQualifiedName
+	if explained {
+		qn = r.probe(s, lines, name, call)
+	}
+	if lang == "python" && qn != "" {
+		// Both branches of a try, an import inside this function, a class of
+		// the file with an imported name: which one counts is not known.
+		for i := 0; i < len(binders) && len(binders) > 1 && qn != twice; i++ {
+			if q := r.probe(s, binders[i:i+1], name, call); q != "" && q != qn {
+				qn = twice
 			}
+		}
+		own := parser.Qualify(s.Module, "", name)
+		if own != qn && len(r.scroll("q:"+own, store.Filter{QualifiedName: own})) > 0 {
+			qn = twice
 		}
 	}
 	r.names[key] = qn
 	return qn
 }
 
+// insideDef: line, which follows the Python text above, is in the body of a
+// function or class.
+func insideDef(above, line string) bool {
+	indent := func(l string) int { return len(l) - len(strings.TrimLeft(l, " \t")) }
+	for depth := indent(line); depth > 0 && above != ""; {
+		i := strings.LastIndexByte(strings.TrimSuffix(above, "\n"), '\n') + 1
+		l := above[i:]
+		above = above[:i]
+		if t := strings.TrimSpace(l); t == "" || t[0] == '#' || t[0] == ')' || indent(l) >= depth { // ")" ends a parameter list
+			continue
+		} else if depth = indent(l); strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") || strings.HasPrefix(t, "class ") {
+			return true
+		}
+	}
+	return false
+}
+
+// probe asks the analyzer of s's language what name stands for after the
+// import lines.
+func (r *receivers) probe(s *parser.Symbol, lines []string, name string, call bool) string {
+	const fn = "ragcodeProbe"
+	src := strings.Join(lines, "\n") + "\n"
+	switch {
+	case s.Language == "go":
+		src += "func " + fn + "() { var _ " + name + " }\n"
+	case s.Language == "python":
+		src += "def " + fn + "():\n    " + name + "()\n"
+	case s.Language == "javascript":
+		src += "function " + fn + "() { new " + name + "() }\n"
+	case call:
+		src = "<?php\n" + src + "function " + fn + "() { " + name + "(); }\n"
+	default:
+		src = "<?php\n" + src + "function " + fn + "(" + name + " $x) {}\n"
+	}
+	syms, err := parser.Analyze(parser.File{Path: r.probePath(s), Root: r.w.Root, Source: []byte(src)})
+	if err != nil {
+		return ""
+	}
+	qn := ""
+	for _, p := range syms {
+		if p.Name == fn && len(p.Relations) > 0 {
+			qn = p.Relations[len(p.Relations)-1].TargetQualifiedName
+		}
+	}
+	return qn
+}
+
 // refers lists the symbols name stands for in u: through its imports, else
 // those of its own module.
 func (r *receivers) refers(u *unit, name string, call bool) []parser.Symbol {
-	ss := r.find(u.sym.Language, r.resolve(u, name, call))
-	if len(ss) == 0 && u.sym.Language != "go" {
+	qn := r.resolve(u, name, call)
+	ss := r.find(u.sym.Language, qn)
+	if len(ss) == 0 && qn != twice && u.sym.Language != "go" {
 		ss = r.find(u.sym.Language, parser.Qualify(u.sym.Module, "", name))
 	}
 	return ss
@@ -967,11 +1173,12 @@ func (r *receivers) written(u *unit, s string, self typ) typ {
 			for ; i < len(rest) && depth > 0; i++ {
 				depth += strings.Count(rest[i:i+1], "[") - strings.Count(rest[i:i+1], "]")
 			}
-			return typ{kind: tMap, of: []typ{r.written(u, rest[i:], self)}}
+			return typ{kind: tMap, of: []typ{r.written(u, rest[i:], self), r.written(u, rest[:i-1], self)}}
 		case s[0] == '[':
 			return listOf(r.written(u, reGoArray.ReplaceAllString(s, ""), self))
 		case strings.HasPrefix(s, "<-chan "), strings.HasPrefix(s, "chan "), strings.HasPrefix(s, "chan<- "):
-			return listOf(r.written(u, s[strings.IndexByte(s, ' '):], self))
+			t := r.written(u, s[strings.IndexByte(s, ' '):], self)
+			return typ{kind: tMap, of: []typ{t, t}} // a range gives the element first
 		}
 	} else if parts := split(s, '|'); len(parts) > 1 {
 		var ts []typ
@@ -994,7 +1201,14 @@ func (r *receivers) written(u *unit, s string, self typ) typ {
 		base, args := s[:i], split(s[i+1:len(s)-1], ',')
 		short := shortName(base)
 		first, last := args[0], args[len(args)-1]
+		if lang != "go" && (lists[short] || maps_[short] || through[short]) {
+			if t := r.named(u, base); len(t.cls) > 0 { // the workspace's own Collection<T>
+				return t
+			}
+		}
 		switch {
+		case lang == "go" && strings.HasPrefix(r.resolve(u, base, false), "iter.Seq"):
+			return typ{kind: tMap, of: []typ{r.written(u, last, self), r.written(u, first, self)}}
 		case lang == "go": // Stack[T] has Stack's methods; Pointer[T] from outside may give a T back
 			t := r.written(u, base, self)
 			if t.kind == tObj && len(t.cls) == 0 && slices.ContainsFunc(args, func(a string) bool { return !r.written(u, a, self).foreign() }) {
@@ -1058,6 +1272,9 @@ func (r *receivers) named(u *unit, name string) typ {
 		return typ{}
 	}
 	qn := r.resolve(u, name, false)
+	if qn == twice {
+		return typ{}
+	}
 	ss := r.find(lang, qn)
 	if qn == "" || len(ss) == 0 && lang == "python" && !strings.Contains(qn, ".") {
 		if ss = r.find(lang, parser.Qualify(u.sym.Module, "", name)); len(ss) == 0 { // not of this file, not imported: a global
@@ -1109,7 +1326,7 @@ func (r *receivers) inside(lang, module string) bool {
 }
 
 func (r *receivers) starImport(u *unit) bool {
-	return u.sym.Language == "python" && slices.ContainsFunc(r.file(u.sym.FilePath), func(l string) bool {
+	return u.sym.Language == "python" && slices.ContainsFunc(r.heads[u.sym.FilePath], func(l string) bool { // resolve filled it
 		return strings.HasSuffix(strings.TrimSpace(l), "import *")
 	})
 }
@@ -1245,11 +1462,22 @@ func (r *receivers) memberType(t typ, name string) typ {
 // declared reads the type of member name from the body of class c; ok says
 // that c declares it. self is the type the member is read on.
 func (r *receivers) declared(c *parser.Symbol, name string, self typ) (out typ, ok bool) {
-	u := r.unit(c)
-	if u == nil || !strings.Contains(c.Content, name) && !strings.Contains(c.Doc, name) || !r.enter(c) {
+	if !strings.Contains(c.Content, name) && !strings.Contains(c.Doc, name) {
 		return typ{}, false
 	}
-	defer r.leave(c)
+	key := strings.Join([]string{c.ID, name, string(rune(self.kind)), self.qn}, "\x00")
+	if v, ok := r.fields[key]; ok {
+		return v.t, v.ok
+	}
+	u := r.unit(c)
+	if u == nil || !r.enter(c) {
+		return typ{}, false
+	}
+	defer func() {
+		if r.leave(c); r.steps <= maxTypeSteps { // else it gave up, another call may get further
+			r.fields[key] = bound{out, ok}
+		}
+	}()
 	var set []typ // the assignments in its methods, when nothing declares it
 	depth := 0
 	var visit func(n *node)
@@ -1293,7 +1521,11 @@ func (r *receivers) declared(c *parser.Symbol, name string, self typ) (out typ, 
 		case "public_field_definition", "field_definition", "property_signature":
 			if is("name", "property") {
 				if !typed("type") {
-					out, ok = value(), true
+					if v := value(); u.static() {
+						out, ok = v, true
+					} else if u.field(n, "value") != nil {
+						set = append(set, v)
+					}
 				}
 				return
 			}
@@ -1442,8 +1674,37 @@ func (r *receivers) returned(u *unit, fn *node, self typ) typ {
 	return join(ts...)
 }
 
+// variants are the definitions of the name of s in its file, one in each
+// branch of an if. Of overloads only the implementation counts: its result
+// covers theirs.
+func (r *receivers) variants(s *parser.Symbol) []parser.Symbol {
+	var all, bodies []parser.Symbol
+	for _, v := range r.scroll("q:"+s.QualifiedName, store.Filter{QualifiedName: s.QualifiedName}) {
+		if v.FilePath != s.FilePath || v.Kind != s.Kind {
+			continue
+		}
+		all = append(all, v)
+		first, _, _ := strings.Cut(v.Content, "\n")
+		if !(strings.HasPrefix(first, "@") && strings.HasSuffix(strings.TrimSpace(first), "overload")) && !(v.Kind == parser.KindFunction && strings.HasSuffix(v.Content, ";")) {
+			bodies = append(bodies, v)
+		}
+	}
+	if len(bodies) > 0 {
+		return bodies
+	}
+	return all
+}
+
 // result is what calling the function or method s gives.
-func (r *receivers) result(s *parser.Symbol, self typ) (out typ) {
+func (r *receivers) result(s *parser.Symbol, self typ) typ {
+	var ts []typ
+	for _, v := range r.variants(s) {
+		ts = append(ts, r.gives(&v, self))
+	}
+	return join(ts...)
+}
+
+func (r *receivers) gives(s *parser.Symbol, self typ) typ {
 	u := r.unit(s)
 	if u == nil || !r.enter(s) {
 		return typ{}

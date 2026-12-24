@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/doITmagic/rag-code-mcp/v2/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +19,56 @@ import (
 )
 
 var receiverMark = regexp.MustCompile(`(?://|#) (yes|via|stored|open|no)$`)
+
+var pythonNames = map[string]string{
+	"shop/__init__.py":   "",
+	"legacy/__init__.py": "",
+	"legacy/models.py":   "class Order:\n    def save(self):\n        pass\n",
+	"shop/models.py":     "class Order:\n    def save(self):\n        pass\n",
+	"shop/imports.py": `from shop.models import Order
+
+
+def a(
+    x,
+):
+    from legacy.models import Order
+    return Order
+
+
+def b() -> Order:
+    pass
+
+
+try:
+    from shop.models import Order as Either
+except ImportError:
+    from legacy.models import Order as Either
+
+
+def c() -> Either:
+    pass
+`,
+	"shop/views.py": `from shop.imports import b, c
+
+try:
+    from shop.models import Order
+except ImportError:
+    class Order:
+        pass
+
+
+def imports(x: Order):
+    b().save()  # yes
+    c().save()  # open
+
+
+def local(n):
+    from legacy.models import Order as Old
+
+    def inner(o: Old):
+        o.save()  # no
+`,
+}
 
 // Each call line of the sources says what the answer for the asked symbol has
 // to make of it: "yes" an inferred usage, "via" one through an interface,
@@ -393,6 +445,518 @@ class Controller
     }
 }
 `}},
+		"go iteration": {"store.DB.Close", map[string]string{
+			"go.mod": "module m\n\ngo 1.23\n",
+			"store/store.go": `package store
+
+type DB struct{ n int }
+
+func (d *DB) Close() error { return nil }
+
+type Mem struct{}
+
+func (m *Mem) Close() error { return nil }
+`,
+			"app/app.go": `package app
+
+import (
+	"encoding/json/v2"
+	"iter"
+	"net"
+	"net/url"
+
+	lru "github.com/hashicorp/golang-lru/v2"
+	"m/store"
+)
+
+type hub struct {
+	conns map[*store.DB]*store.Mem
+	ch    chan *store.DB
+	mems  chan *store.Mem
+	cache *lru.Cache[string, *store.DB]
+}
+
+func (h *hub) run(unknown any, q url.Values) {
+	for c := range h.conns {
+		c.Close() // yes
+	}
+	for c, m := range h.conns {
+		c.Close() // yes
+		m.Close() // no
+	}
+	for c := range h.ch {
+		c.Close() // yes
+	}
+	for c := range h.mems {
+		c.Close() // no
+	}
+	for c := range seq() {
+		c.Close() // yes
+	}
+	for c, m := range seq2() {
+		c.Close() // yes
+		m.Close() // no
+	}
+	for c := range lib.All() {
+		c.Close() // open
+	}
+	for i := range []*store.DB{} {
+		i.Close() // no
+	}
+	for i := range 3 {
+		i.Close() // no
+	}
+	for i := range q {
+		i.Close() // no
+	}
+	cache, _ := lru.New[string, *store.DB](10)
+	d, _ := cache.Get("x")
+	d.Close() // open
+	e, _ := h.cache.Get("x")
+	e.Close() // open
+	n, _ := lru.New[string, int](10)
+	f, _ := n.Get("x")
+	f.Close() // no
+	select {
+	case c, ok := <-h.ch:
+		_ = ok
+		c.Close() // yes
+	}
+	var a, b = store.Mem{}, &store.DB{}
+	a.Close() // no
+	b.Close() // yes
+	arr := [2]*store.DB{}
+	arr[0].Close() // yes
+	arr[0:1][0].Close() // yes
+	made := make(map[string]*store.DB)
+	made["x"].Close() // yes
+	got, ok := made["x"]
+	_ = ok
+	got.Close() // yes
+	pick := func(p *store.DB, rest ...*store.Mem) {
+		p.Close() // stored
+		rest[0].Close() // no
+	}
+	pick(nil)
+	unknown.(*store.DB).Close() // yes
+	append(h.list(), nil)[0].Close() // yes
+	var g store.DB
+	switch g := unknown.(type) {
+	case *store.Mem:
+		g.Close() // no
+	}
+	g.Close() // yes
+	switch w := unknown.(type) {
+	case json.Marshaler:
+		w.Close() // open
+	case net.PacketConn:
+		w.Close() // open
+	case url.Error:
+		w.Close() // no
+	}
+}
+
+func (h *hub) list() (all []*store.DB) { return nil }
+
+func seq() iter.Seq[*store.DB] { return nil }
+
+func seq2() iter.Seq2[*store.DB, *store.Mem] { return nil }
+`}},
+		"python names": {"shop.models.Order.save", pythonNames},
+		"python names, the other class": {"legacy.models.Order.save", map[string]string{
+			"shop/models.py": pythonNames["shop/models.py"], "legacy/models.py": pythonNames["legacy/models.py"], "shop/imports.py": pythonNames["shop/imports.py"],
+			"shop/__init__.py": "", "legacy/__init__.py": "",
+			"shop/views.py": `from shop.imports import b, c
+
+
+def imports():
+    b().save()  # no
+    c().save()  # open
+`}},
+		"python narrowing": {"shop.models.Order.save", map[string]string{
+			"shop/__init__.py": "",
+			"shop/models.py": `from contextlib import contextmanager
+from typing import Protocol, overload
+
+import typing_extensions
+from django.db import models
+
+
+class Order(models.Model):
+    def save(self):
+        pass
+
+    def __enter__(self) -> "Order":
+        return self
+
+
+class Special(Order):
+    def save(self):
+        pass
+
+
+class Item:
+    def save(self):
+        pass
+
+    def __enter__(self):
+        return Order()
+
+
+class Savable(Protocol):
+    def save(self) -> None: ...
+
+
+class Lockable(typing_extensions.Protocol):
+    def save(self) -> None: ...
+
+
+class Concrete(Savable):
+    def save(self) -> None:
+        pass
+
+
+class Box:
+    def __init__(self):
+        self.held = Order()
+
+
+@overload
+def pick(n: int) -> Item: ...
+@overload
+def pick(n: str) -> Order: ...
+def pick(n) -> Order | Item:
+    return n
+
+
+def either(n):
+    return n
+
+
+def make():
+    return Order()
+
+
+def orders() -> list[Order]:
+    return []
+
+
+if make:
+    def branch() -> Order:
+        return Order()
+else:
+    def branch() -> Item:
+        return Item()
+
+
+current = Order()
+`,
+			"shop/views.py": `from typing import ContextManager
+
+from shop.models import Box, Concrete, Item, Lockable, Order, Savable, Special, branch, current, make, orders, pick
+
+
+def protocols(a: Savable, b: Lockable, c: Concrete):
+    a.save()  # open
+    b.save()  # open
+    c.save()  # no
+
+
+def matched(o: Order, e: Order, f: Order, g: Order):
+    match o:
+        case Special():
+            o.save()  # open
+    if type(e) is Special:
+        e.save()  # open
+    if f.__class__ == Special:
+        f.save()  # open
+    if type(g) is Order:
+        g.save()  # yes
+    [o.save() for o in orders() if isinstance(o, Special)]  # open
+    for s in [o for o in orders() if isinstance(o, Special)]:
+        s.save()  # open
+
+
+def nonloc():
+    x = make()
+
+    def change():
+        nonlocal x
+        x = Item()
+        x.save()  # open
+
+    change()
+    x.save()  # open
+
+
+def own():
+    x = make()
+
+    def change():
+        x = Item()
+        x.save()  # no
+
+    change()
+    x.save()  # yes
+
+
+def outside():
+    box = Box()
+    box.held.save()  # open
+    box.held = Item()
+
+
+def held(box: Box):
+    box.held.save()  # yes
+    pick(1).save()  # open
+    branch().save()  # open
+
+
+def reset():
+    global current
+    current = Item()
+    c = current
+    c.save()  # open
+
+
+def entered(item: Item, m: ContextManager[Order]):
+    with m as x:
+        x.save()  # open
+    with open("f") as f:
+        f.save()  # no
+    with make() as o:
+        o.save()  # yes
+    with item as i:
+        i.save()  # yes
+    Order.objects.get(id=1).save()  # yes
+    for o in Order.objects.filter(id=1):
+        o.save()  # yes
+
+
+def expressions(d: dict[str, Order], t: tuple[Item, Order], n):
+    d["x"].save()  # yes
+    d.get("x").save()  # yes
+    for k, v in d.items():
+        v.save()  # yes
+    for k in d:
+        k.save()  # open
+    for i, o in enumerate(orders()):
+        o.save()  # yes
+    for z, y in zip(orders(), [Item()]):
+        z.save()  # yes
+        y.save()  # no
+    first, second = t
+    first.save()  # no
+    second.save()  # yes
+    (make() if n else Order()).save()  # yes
+    (n or Order()).save()  # open
+    if (w := make()):
+        w.save()  # yes
+    p, q = make(), Item()
+    p.save()  # yes
+    q.save()  # no
+    next(iter(orders())).save()  # yes
+    orders()[0].save()  # yes
+`}},
+		"javascript": {"src/cursor.Cursor.set", map[string]string{
+			"src/cursor.js": `export class Cursor {
+  set(name) {}
+}
+
+export class Other {
+  set(name) {}
+}
+
+export function make() {
+  return new Cursor();
+}
+
+export class App {
+  held = new Cursor();
+  kept = new Cursor();
+  constructor() { this.x = new Cursor(); }
+  swap() { this.held = new Other(); }
+  use() {
+    this.held.set("a"); // open
+    this.kept.set("a"); // yes
+    this.x.set("b"); // yes
+  }
+}
+`,
+			"src/app.js": `import { make, Other } from "./cursor";
+
+const { set } = make();
+const cur = make();
+
+export function top() {
+  set("a"); // open
+  cur.set("a"); // yes
+}
+
+export function reassigned(list, others) {
+  let c = make();
+  ({ c } = list);
+  c.set("a"); // open
+  let d = make();
+  for (d of list) {}
+  d.set("a"); // open
+  let e = make();
+  e ??= new Other();
+  e.set("a"); // open
+  let f = make();
+  f = make();
+  f.set("a"); // yes
+}
+
+export function param(g = make()) {
+  g = new Other();
+  g.set("a"); // open
+}
+
+export function scoped(others) {
+  const h = make();
+  for (const h of others) {}
+  h.set("a"); // yes
+}
+`,
+			"src/bare.js": `export function bare() {
+  set("a"); // no
+}
+`}},
+		"typescript narrowing": {"src/cursor.Cursor.set", map[string]string{
+			"src/cursor.ts": `export class Cursor {
+  set(name: string) {}
+}
+export class Special extends Cursor {
+  set(name: string) {}
+}
+export class Slot {
+  set(name: string) {}
+}
+export class Collection<T> {
+  get(i: number): Slot { return new Slot(); }
+  shift(): Slot { return new Slot(); }
+}
+export type Alias = Cursor;
+export function isSpecial(c: Cursor): c is Special { return true; }
+export function isBusy(c: Cursor): boolean { return true; }
+`,
+			"src/app.ts": `import { Alias, Cursor, Special, Collection, isBusy, isSpecial } from "./cursor";
+
+export function use(d: Collection<Cursor>, e: Cursor[], f: Cursor, m: Map<string, Cursor>, a: Alias) {
+  d.get(0).set("a"); // no
+  d.shift().set("a"); // no
+  m.get("a").set("a"); // yes
+  a.set("a"); // yes
+  e.filter(isSpecial).forEach((x) => x.set("a")); // open
+  e.find((y) => y instanceof Special).set("a"); // open
+  e.filter((y) => isSpecial(y)).forEach((x) => x.set("a")); // open
+  e.filter((y): y is Special => true).forEach((x) => x.set("a")); // open
+  e.filter(isBusy).forEach((x) => x.set("a")); // yes
+  if (f.constructor === Special) {
+    f.set("a"); // open
+  }
+  for (const [k, v] of m) {
+    v.set("a"); // yes
+  }
+  (a as unknown as Cursor).set("a"); // yes
+  (a as any).set("a"); // open
+  (isBusy(f) ? f : new Cursor()).set("a"); // yes
+  (f ?? new Special()).set("a"); // open
+  [f, new Cursor()][0].set("a"); // yes
+  const { at: [g], ...rest } = { at: e };
+  g.set("a"); // open
+  rest.set("a"); // open
+  f!.set("a"); // yes
+}
+`}},
+		"php assignments": {`App\Repos\BaseRepo.update`, map[string]string{
+			"app/Repos/BaseRepo.php": `<?php
+namespace App\Repos;
+
+use Illuminate\Database\Eloquent\Model;
+
+class BaseRepo extends Model
+{
+    public function update(string $x) {}
+}
+`,
+			"app/Repos/Other.php": `<?php
+namespace App\Repos;
+
+class Other
+{
+    public function update(string $x) {}
+}
+`,
+			"app/Http/C.php": `<?php
+namespace App\Http;
+
+use App\Repos\BaseRepo;
+use App\Repos\Other;
+
+class C
+{
+    /**
+     * @param BaseRepo $doc
+     * @param Other[] $others
+     */
+    public function run($doc, $others, $any)
+    {
+        $doc->update('x'); // yes
+        array_map(fn($doc) => $doc->update('x'), $others); // open
+        array_map(function ($doc) {
+            $doc->update('y'); // open
+        }, $others);
+        /** @var BaseRepo $x */
+        $x = foo();
+        $x = new Other();
+        $x->update('x'); // open
+        /** @var BaseRepo $y */
+        $y = foo();
+        $y->update('x'); // yes
+        /** @var BaseRepo $z */
+        foreach ($any as $z) {
+            $z->update('x'); // yes
+        }
+        /** @var BaseRepo $any */
+        $any->update('x'); // yes
+        array_map(function ($n) use ($doc) {
+            $doc->update('n'); // yes
+            $others->update('n'); // open
+        }, $others);
+        $either = $any ? $doc : new Other();
+        $either->update('x'); // open
+        $same = $any ?? $doc;
+        $same->update('x'); // yes
+        [$doc][0]->update('x'); // yes
+        $all = ['a' => $doc, 'b' => $doc];
+        $all['a']->update('x'); // yes
+        try {
+            $this->run(1, 2, 3);
+        } catch (\Exception $doc2) {
+            $doc2->update('x'); // open
+        }
+    }
+
+    public function refs($r, $q)
+    {
+        $s = $this->mk();
+        $f = function () use (&$s) { $s = new Other(); };
+        $f();
+        $s->update('x'); // open
+        $t = $this->mk();
+        $g = function () use ($t) { $t = new Other(); };
+        $t->update('x'); // yes
+        BaseRepo::query()->first()->update('x'); // yes
+        BaseRepo::where('a', 1)->get()->each(function ($b) {
+            $b->update('x'); // open
+        });
+    }
+
+    private function mk(): BaseRepo { return new BaseRepo(); }
+}
+`}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newEnv(t, false, nil)
@@ -496,6 +1060,55 @@ func TestHierarchyFollowsReceiverTypes(t *testing.T) {
 	require.Len(t, c.Children, 1)
 	assert.Equal(t, "shop.views.top", c.Children[0].QualifiedName)
 	assert.False(t, c.Children[0].Inferred)
+}
+
+// Calls of a deleted file are neither counted nor listed.
+func TestUnresolvedSkipsDeletedFiles(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "class Order:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n",
+		"shop/gone.py":     "def go(x):\n    x.save()\n",
+	})
+	require.NoError(t, os.Remove(filepath.Join(v.root, "shop/gone.py")))
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
+	var out struct {
+		Unresolved []OpenCall
+		Ambiguous  int `json:"ambiguous_by_name"`
+	}
+	data(t, r, &out)
+	assert.Zero(t, out.Ambiguous, r.Message)
+	assert.Empty(t, out.Unresolved)
+}
+
+// A tree takes about 100 times its source, so those of judged callers go, and
+// the declarations read for them stay under maxHeld.
+func TestTreesAreDropped(t *testing.T) {
+	v := newEnv(t, false, nil)
+	body := strings.Repeat("    y = [a + b for a, b in zip(1, 2) if a]\n", 50)
+	files := map[string]string{"shop/__init__.py": "", "shop/models.py": "class Order:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n"}
+	for i := range 30 {
+		files[fmt.Sprintf("far/m%d.py", i)] = fmt.Sprintf("from shop.models import Order\n\n\ndef make%d():\n%s    return Order()\n\n\ndef far():\n%s    make%d().save()\n", i, body, body, i)
+	}
+	v.addFiles(t, files)
+	w, err := v.e.Workspace(v.root)
+	require.NoError(t, err)
+	syms, err := w.Scroll(t.Context(), store.Filter{QualifiedName: "shop.models.Order.save"}, 1)
+	require.NoError(t, err)
+	ps, _, err := unresolved(t.Context(), w, &syms[0].Symbol)
+	require.NoError(t, err)
+	require.Len(t, ps, 30)
+	r := newReceivers(t.Context(), w)
+	r.held = maxHeld - 20<<10 // nearly full: the trees so far go once
+	yes, _ := r.classify(&syms[0].Symbol, ps)
+	assert.Len(t, yes, 30)
+	held := 0
+	for _, u := range r.units {
+		if held += len(u.src); u.sym.Name == "far" {
+			t.Fatal("the tree of a caller is kept")
+		}
+	}
+	assert.Equal(t, held, r.held)
 }
 
 func (v *env) hierarchy(t *testing.T, symbol string) Response {

@@ -404,7 +404,8 @@ The type can come from:
 - a constructor or a literal: `new T()`, `T(...)` in Python, `T{}`, `new(T)`
 - the declared result of the called function, by position in Go, or what all its
   `return` statements agree on
-- the element of a typed list or map in a loop or a comprehension
+- the element of a typed list, map, channel or `iter.Seq` in a loop or a
+  comprehension
 - `self`, `this`, `super()`, `parent`, `with ... as x`
 - a few framework calls: `app(T::class)` and `T::query()->first()` in Laravel,
   `T.objects.get()` in Django
@@ -419,23 +420,38 @@ Each call then has one of three outcomes:
   that name its package, tests last.
 
 Types are compared by module and name, so two classes called `Order` stay apart. The
-type stays unknown for a union, for a variable that gets values of different types,
-after an `isinstance` or `instanceof` test for another type, for a base class
-of the owner, and for a library interface that the owner may satisfy, such as
-`io.Closer`. A Go interface with one method counts only in the package of the
-owner, because many types satisfy it by chance.
+type stays unknown in these cases:
+
+- A union, or a variable or field that gets values of different types anywhere in
+  its scope, also from a nested function (`nonlocal`, `use (&$x)`). A PHP
+  `/** @var T $x */` counts for the statement right below it, and for the whole
+  function when nothing there assigns `$x`.
+- A name that two imports bind to different classes, such as both branches of
+  `try: ... except ImportError: ...`.
+- After a test for another type: `isinstance`, `type(x) is T`, `match`, `instanceof`,
+  `x.constructor === T`, `is_a`, a TypeScript `x is T` function, also inside
+  `filter()`.
+- A base class of the owner, a Python `Protocol` or a TypeScript interface.
+- A library interface that the owner may satisfy, such as `io.Closer`. A Go
+  interface with one method counts only in the package of the owner, because
+  many types satisfy it by chance.
 
 Limits:
 
 - It is not a type checker. A package that the index does not resolve, such as an
   npm workspace, counts as a library, and a type from it is another type unless it
   has the owner's name.
-- A generic class is read without its type arguments, except for lists and maps.
+- A generic class is read without its type arguments, except for the lists and
+  maps of the language and its frameworks.
 - At most 3000 open relations of a name are looked at, and 24 declarations are
   followed for one call.
-- A question about a common method takes up to a second in a large project,
-  because the callers are parsed again. A question with no open relations costs
-  nothing more.
+- The callers are parsed again for every question. With a few hundred open
+  relations that took 0.3 to 1 second, and 2 to 3 seconds in a project of 2000 Go
+  files, on a busy machine. `rag_call_hierarchy` does it for every node it expands
+  and took up to 9 seconds there at depth 4. The memory of the server grows to
+  about 250 MB meanwhile. A question with no open relations costs nothing more.
+- A Go interface from a library that is not in the list of common ones (`loose` in
+  `receivers.go`) counts as another type, even when the owner satisfies it.
 
 #### Usages through an interface
 

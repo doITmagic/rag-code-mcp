@@ -307,7 +307,8 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 	}
 	seen := map[string]bool{} // distinct referencing symbols, implementing, direct, by tag and via, within one limit
-	impls, dropped := keepWithin(goImplementers(ctx, w, sym, in.Limit), seen, in.Limit)
+	impls, outside := goImplementers(ctx, w, sym, in.Limit)
+	impls, dropped := keepWithin(impls, seen, in.Limit)
 	cut = cut || dropped
 	for _, c := range impls {
 		usage(c, Usage{Caller: c.QualifiedName, Kind: string(parser.RelImplements), Line: c.StartLine, CallerDef: c.StartLine})
@@ -354,6 +355,9 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	if len(impls) > 0 {
 		msg += fmt.Sprintf("; %d are the types that implement it, kind implements (worked out from their methods, not declared)", len(impls))
+		if len(outside) > 0 {
+			msg += "; the methods of " + strings.Join(outside, ", ") + ", which it embeds from outside the workspace, were not checked"
+		}
 	}
 	if viaCount > 0 {
 		msg += fmt.Sprintf("; %d are calls of an interface's method it implements, marked via (the object may be another implementation)", viaCount)
@@ -601,9 +605,11 @@ func goVia(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []
 // interface sym, as goVia decides it: Go has no implements clause, so the
 // index holds no relation for them.
 // shortcut: the limits of goVia; the first MaxScroll methods of a name only.
-func goImplementers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol, limit int) (out []parser.Symbol) {
+// outside are the interfaces from outside the workspace it embeds, whose
+// methods are not known.
+func goImplementers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol, limit int) (out []parser.Symbol, outside []string) {
 	if sym.Language != "go" || sym.Kind != parser.KindInterface {
-		return nil
+		return nil, nil
 	}
 	g := newGoSets(ctx, w)
 	need := g.need(sym.QualifiedName)
@@ -611,7 +617,7 @@ func goImplementers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol
 	for i, m := range need {
 		hits, err := w.Scroll(ctx, store.Filter{Language: "go", Kinds: []parser.Kind{parser.KindMethod}, Name: m.name}, store.MaxScroll)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		var ms []parser.Symbol // an interface's too: a struct embedding that interface has the method
 		for _, h := range live(w, hits) {
@@ -640,23 +646,30 @@ func goImplementers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol
 			}
 		}
 	}
-	return out
+	return out, g.outside
 }
 
 // goMethod is a method an interface asks for; shape "" accepts any signature.
-type goMethod struct{ name, shape string }
+// pkg is set for an unexported name, which only its own package can implement.
+type goMethod struct{ name, shape, pkg string }
 
 // goSets answers questions about the method sets of a workspace's Go types;
 // every scroll is done once.
 type goSets struct {
-	ctx   context.Context
-	w     *engine.Workspace
-	found map[string][]parser.Symbol // scroll cache, by filter key
-	known map[string]bool            // type.method shape
+	ctx     context.Context
+	w       *engine.Workspace
+	found   map[string][]parser.Symbol // scroll cache, by filter key
+	known   map[goHas]bool
+	outside []string // interfaces need met that are not in the workspace
+}
+
+type goHas struct {
+	typ string
+	goMethod
 }
 
 func newGoSets(ctx context.Context, w *engine.Workspace) *goSets {
-	return &goSets{ctx: ctx, w: w, found: map[string][]parser.Symbol{}, known: map[string]bool{}}
+	return &goSets{ctx: ctx, w: w, found: map[string][]parser.Symbol{}, known: map[goHas]bool{}}
 }
 
 func (g *goSets) scroll(key string, f store.Filter) []parser.Symbol {
@@ -683,28 +696,43 @@ func (g *goSets) methods(t, n string) []parser.Symbol {
 	return g.scroll("m:"+t+"."+n, store.Filter{Language: "go", Kinds: []parser.Kind{parser.KindMethod}, QualifiedName: t + "." + n})
 }
 
-// has: type t declares method m or, when it declares none of that name,
-// embeds a type that has it.
-func (g *goSets) has(t string, m goMethod) bool {
-	k := t + "." + m.name + " " + m.shape
+// has: type t declares method m or, when it declares none of that name, gets
+// it from the types it embeds, the least deep one that declares the name.
+func (g *goSets) has(t string, m goMethod) (v bool) {
+	k := goHas{t, m}
 	if v, ok := g.known[k]; ok {
 		return v
 	}
-	g.known[k] = false // an embedding cycle adds nothing
-	own := g.methods(t, m.name)
-	v := slices.ContainsFunc(own, func(s parser.Symbol) bool {
-		shape := goShape(s.Signature)
-		return m.shape == "" || shape == "" || shape == m.shape
-	})
-	for _, s := range g.typ(t) {
-		for _, r := range s.Relations {
-			if !v && len(own) == 0 && r.Kind == parser.RelExtends && r.TargetQualifiedName != "" {
-				v = g.has(r.TargetQualifiedName, m)
+	defer func() { g.known[k] = v }()
+	seen := map[string]bool{t: true}
+	for level := []string{t}; len(level) > 0; {
+		var next []string
+		declared := false
+		for _, t := range level {
+			for _, s := range g.methods(t, m.name) {
+				if m.pkg != "" && s.Module != m.pkg {
+					continue
+				}
+				declared = true
+				if shape := goShape(s.Signature); m.shape == "" || shape == "" || shape == m.shape {
+					return true
+				}
+			}
+			for _, s := range g.typ(t) {
+				for _, r := range s.Relations {
+					if q := r.TargetQualifiedName; r.Kind == parser.RelExtends && q != "" && !seen[q] {
+						seen[q] = true
+						next = append(next, q)
+					}
+				}
 			}
 		}
+		if declared {
+			return false
+		}
+		level = next
 	}
-	g.known[k] = v
-	return v
+	return false
 }
 
 // covers: type t has every method of need.
@@ -734,6 +762,9 @@ func (g *goSets) need(qn string) (need []goMethod) {
 				if ds := g.methods(i.QualifiedName, n); len(ds) == 1 && !strings.Contains(i.Signature, i.Name+"[") {
 					m.shape = goShape(ds[0].Signature)
 				}
+				if !token.IsExported(n) {
+					m.pkg = i.Module
+				}
 				need = append(need, m)
 			}
 		}
@@ -743,14 +774,20 @@ func (g *goSets) need(qn string) (need []goMethod) {
 			case r.TargetID != "":
 				queue = append(queue, g.scroll("id:"+r.TargetID, store.Filter{IDs: []string{r.TargetID}})...)
 			case r.TargetQualifiedName != "":
-				queue = append(queue, iface(r.TargetQualifiedName)...)
+				up := iface(r.TargetQualifiedName)
+				if queue = append(queue, up...); len(up) == 0 && !slices.Contains(g.outside, r.TargetQualifiedName) {
+					g.outside = append(g.outside, r.TargetQualifiedName)
+				}
 			}
 		}
 	}
 	return need
 }
 
-var goQualifier = regexp.MustCompile(`\b\w+\.`)
+var (
+	goQualifier = regexp.MustCompile(`\b\w+\.`)
+	goAliases   = strings.NewReplacer("interface{}", "any", "uint8", "byte", "int32", "rune")
+)
 
 // goShape writes the parameter and result types of a Go method, from its
 // declaration or its line in an interface, without names and package
@@ -799,7 +836,7 @@ func goShape(sig string) string {
 		}
 		return true
 	})
-	return strings.ReplaceAll(goQualifier.ReplaceAllString(types.ExprString(ft), ""), "interface{}", "any")
+	return goAliases.Replace(goQualifier.ReplaceAllString(types.ExprString(ft), ""))
 }
 
 // usedMembers names the members of an unused constant or variable (an object

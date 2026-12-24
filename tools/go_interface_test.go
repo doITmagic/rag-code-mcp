@@ -237,6 +237,23 @@ func TestUsagesOfGoInterfaceListItsImplementers(t *testing.T) {
 	assert.Contains(t, r.Message, "raise limit")
 	got, _ = impls("api.Empty", 0)
 	assert.Empty(t, got, "every type satisfies an empty interface: saying so helps nobody")
+
+	v.addFiles(t, map[string]string{
+		"ast/a.go": "package ast\n\ntype Expr interface{ exprNode() }\n\ntype Lit struct{}\n\nfunc (Lit) exprNode() {}\n\nfunc Walk(e Expr) { e.exprNode() }\n",
+		"cql/b.go": "package cql\n\ntype Expr interface{ exprNode() }\n\ntype Col struct{}\n\nfunc (Col) exprNode() {}\n",
+		"cyc/c.go": "package cyc\n\ntype I interface {\n\tM()\n\tN()\n}\n\ntype A struct {\n\t*B\n\t*C\n}\n\ntype B struct{ *A }\n\nfunc (*A) N() {}\n\ntype C struct{}\n\nfunc (C) M() {}\n",
+		"net/n.go": "package net\n\nimport \"io\"\n\ntype Conn interface {\n\tio.Closer\n\tID() string\n}\n\ntype User struct{}\n\nfunc (User) ID() string { return \"\" }\n",
+	})
+	got, _ = impls("ast.Expr", 0)
+	assert.Equal(t, []string{"example.com/app/ast.Lit"}, got, "an unexported method belongs to its package")
+	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "cql.Col.exprNode"})
+	assert.Equal(t, "ok", r.Status)
+	assert.NotContains(t, r.Message, "via")
+	got, _ = impls("cyc.I", 0)
+	assert.ElementsMatch(t, []string{"example.com/app/cyc.A", "example.com/app/cyc.B"}, got, "types that embed each other")
+	got, r = impls("net.Conn", 0)
+	assert.Equal(t, []string{"example.com/app/net.User"}, got)
+	assert.Contains(t, r.Message, "the methods of io.Closer, which it embeds from outside the workspace, were not checked")
 }
 
 func TestGoShape(t *testing.T) {
@@ -249,6 +266,7 @@ func TestGoShape(t *testing.T) {
 		assert.Equal(t, want, goShape(sig), sig)
 	}
 	assert.Equal(t, "func()", goShape("Close()"))
+	assert.Equal(t, goShape("Write(p []byte, r rune)"), goShape("Write(p []uint8, r int32)"))
 	for _, sig := range []string{"", "func (s *List[T]) Get() T", "not a method", "io.Closer"} {
 		assert.Empty(t, goShape(sig), sig)
 	}

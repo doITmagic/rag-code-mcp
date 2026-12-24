@@ -166,6 +166,52 @@ func (e *Engine) takeOver(w *Workspace) {
 	}
 }
 
+// maxNotes caps the events waiting in pump; past it they count as lost, as
+// when the system's own buffer overflows.
+const maxNotes = 1 << 17
+
+// fsNote is an event or an error of the shared instance.
+type fsNote struct {
+	ev  fsnotify.Event
+	err error
+}
+
+// pump reads events and errs all the time and hands them on in order; out
+// closes when either of them does. Handling an event adds and removes watches,
+// and on Windows fsnotify does that in the goroutine that also delivers the
+// events: once its small buffer is full, a loop that both reads and adds would
+// wait for it for ever, and it for the loop.
+func pump(events <-chan fsnotify.Event, errs <-chan error) <-chan fsNote {
+	out := make(chan fsNote)
+	go func() {
+		defer close(out)
+		var queue []fsNote
+		for {
+			var to chan<- fsNote // nil: nothing to hand on
+			var next, got fsNote
+			if len(queue) > 0 {
+				to, next = out, queue[0]
+			}
+			ok := true
+			select {
+			case got.ev, ok = <-events:
+			case got.err, ok = <-errs:
+			case to <- next:
+				queue = queue[1:]
+				continue
+			}
+			if !ok {
+				return
+			}
+			if len(queue) >= maxNotes {
+				queue, got = nil, fsNote{err: fsnotify.ErrEventOverflow}
+			}
+			queue = append(queue, got)
+		}
+	}()
+	return out
+}
+
 // watchLoop hands each event to every watcher of a root containing it.
 func (e *Engine) watchLoop(fsw *fsnotify.Watcher) {
 	defer e.wg.Done()
@@ -180,29 +226,19 @@ func (e *Engine) watchLoop(fsw *fsnotify.Watcher) {
 		}
 		return out
 	}
-	for {
-		select {
-		case ev, ok := <-fsw.Events:
-			if !ok {
-				return
-			}
-			for _, wt := range watchers() {
-				wt.handle(ev)
-			}
-		case err, ok := <-fsw.Errors:
-			if !ok {
-				return
-			}
-			for _, wt := range watchers() {
-				if errors.Is(err, fsnotify.ErrEventOverflow) {
-					// Lost events may include the Create of a new directory.
-					if err := wt.addTree(wt.ws.Root, false); err != nil {
-						e.log.Warn("engine: cannot re-watch after overflow", "root", wt.ws.Root, "err", err)
-					}
-					wt.full("event overflow")
-				} else {
-					e.log.Warn("engine: watcher error", "root", wt.ws.Root, "err", err)
+	for n := range pump(fsw.Events, fsw.Errors) {
+		for _, wt := range watchers() {
+			switch {
+			case n.err == nil:
+				wt.handle(n.ev)
+			case errors.Is(n.err, fsnotify.ErrEventOverflow):
+				// Lost events may include the Create of a new directory.
+				if err := wt.addTree(wt.ws.Root, false); err != nil {
+					e.log.Warn("engine: cannot re-watch after overflow", "root", wt.ws.Root, "err", err)
 				}
+				wt.full("event overflow")
+			default:
+				e.log.Warn("engine: watcher error", "root", wt.ws.Root, "err", n.err)
 			}
 		}
 	}
@@ -282,17 +318,20 @@ func (wt *watcher) handle(ev fsnotify.Event) {
 	parts := strings.Split(rel, string(filepath.Separator))
 	if parts[0] == ".git" {
 		refs := len(parts) > 1 && parts[1] == "refs"
+		heads := refs && (len(parts) == 2 || parts[2] == "heads") // not remotes, tags or stash: they move no file
 		switch {
 		case rel == ".git" && ev.Has(fsnotify.Create): // git init in a root watched without a repository
 			wt.watchGit()
 			wt.full("git repository created")
 		case refs && ev.Has(fsnotify.Create) && isDir(ev.Name): // refs, refs/heads made after .git was watched
 			_ = wt.addTree(ev.Name, false)
-			wt.full("git HEAD changed")
+			if heads {
+				wt.full("git HEAD changed")
+			}
 		case strings.HasSuffix(rel, ".lock"): // git writes <ref>.lock, then renames it over the ref: wait for the ref
 		case gone: // Windows reports that rename as Remove then Create of the ref: the Create queues the run
 		case ev.Has(fsnotify.Write) && isDir(ev.Name): // Windows also reports the ref's directory as written
-		case rel == filepath.Join(".git", "HEAD") || (refs && len(parts) > 2):
+		case rel == filepath.Join(".git", "HEAD") || (heads && len(parts) > 2):
 			wt.full("git HEAD changed")
 		}
 		return
@@ -309,6 +348,10 @@ func (wt *watcher) handle(ev fsnotify.Event) {
 	}
 	if parts[len(parts)-1] == ".gitignore" { // only a walk applies ignore rules to indexed files
 		wt.full(".gitignore changed")
+		return
+	}
+	if name := parts[len(parts)-1]; index.ProjectLanguage(name) != "" { // go.mod, tsconfig.json: only a full run compares it
+		wt.full(name + " changed")
 		return
 	}
 	switch {
@@ -333,10 +376,6 @@ func isDir(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-// dropDir forgets the watches on and below path and reports whether path
-// was a watched directory. It consults the watcher's own set: the inotify
-// backend has already dropped a moved directory from WatchList() by the time
-// the parent's Rename event arrives.
 // forget removes every watch of this root from the shared instance.
 func (wt *watcher) forget() {
 	for p := range wt.dirs {
@@ -345,6 +384,10 @@ func (wt *watcher) forget() {
 	wt.dirs = map[string]bool{}
 }
 
+// dropDir forgets the watches on and below path and reports whether path
+// was a watched directory. It consults the watcher's own set: the inotify
+// backend has already dropped a moved directory from WatchList() by the time
+// the parent's Rename event arrives.
 func (wt *watcher) dropDir(path string) bool {
 	was := wt.dirs[path]
 	for p := range wt.dirs {

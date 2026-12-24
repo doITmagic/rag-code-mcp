@@ -65,7 +65,7 @@ graph TD
 |------|----------|
 | `engine.go` | Package doc, `Engine`, `New`, errors (`ErrNotIndexed`, `ErrLocked`, `ErrClosed`), `RootError`, `UnsureRootError`, `ConfirmRoot`, `Loaded`, `Workspace`, `validateRoot`, `roots.json` (`registerRoot`, `ReadRoots`), `Resume`, `Close`, and the job queue (`enqueue`, `merge`, `kick`, `runJobs`, `runOne`, `retryDelay`). |
 | `workspace.go` | `Workspace` and its job fields, `Status`, `Index`, `IndexFiles`, `Search`, `Scroll`, `mapErr`/`dimChanged`/`notIndexed` (the `ErrNotIndexed` mapping), `resyncIfReopened`, `Ready`, `FetchingMsg`. |
-| `watch.go` | The per-root `watcher`: `startWatcher` (leader lock `watch.lock`), `follow`/`takeOver` (a follower's takeover poll, `takeoverPoll`), `addTree`, `watchGit`, event `handle`, `dropDir`, debounce (`add`, `flush`), `full`, `Stop`. |
+| `watch.go` | The per-root `watcher`: `startWatcher` (leader lock `watch.lock`), `follow`/`takeOver` (a follower's takeover poll, `takeoverPoll`), `addTree`, `watchGit`, `pump` (reads the shared instance all the time), event `handle`, `dropDir`, debounce (`add`, `flush`), `full`, `Stop`. |
 | `nonotify_linux.go`, `nonotify_other.go` | `noNotify`: names a root whose file system reports no changes to inotify (9p, the WSL2 `/mnt` drives); always empty off Linux. |
 | `iderules.go` | `WriteIDERules`, `IDEPointer`, `PointerFiles`, the list of agent instruction files, `tracked`, `within`, `appendPointer`. |
 
@@ -75,7 +75,7 @@ graph TD
 |------|--------|
 | `engine_test.go` | Root validation, auto-index on first contact, request coalescing, `ErrHeadChanged` re-queue, retry of failed runs, an explicit index cutting the failure backoff while a non-explicit request waits it out, a failed recreate that resumes without dropping again, no watcher without `auto_index`, recreate, embedding model change, concurrent root registration from several engines, a search refused on an index of another model with the same vector size, a lock held by another engine, `Resume`, no goroutines left after `Close`, `WriteIDERules` (tracked files, symlinks, symlinked parent directories, continuing after a refused file), backoff, a run waiting for the slot counts as queued, the end of a run logged with its counts and duration, another process's run shown as running and a dead run's phase shown as `interrupted` (`TestStatusOfAnotherProcessRun`), the first retry after another process's lock within seconds (`TestLockedRetrySoon`), parents of home and broad system directories refused as roots (`TestValidateRootRefusesBroadDirs`), the watcher's full run logged once while queued, a request queued while the runner exits is still picked up, a run failing because the root was deleted is not retried and the root is caught up when it is back, a query after the store reopened a replaced collection file queues an incremental run (`TestQueryAfterReopenQueuesResync`), a root over `max_files` refused once, without a retry (`TestMaxFilesRefusedWithoutRetry`). `TestMain` points `RAGCODE_HOME` at a temp dir. It also sets `TMPDIR`, `TMP` and `TEMP` to the symlink-resolved temp dir (macOS `/var` -> `/private/var`, Windows 8.3 short names), so `t.TempDir()` paths compare equal to the resolved paths the product returns. |
 | `newer_format_test.go` | A leader that meets an index of a newer Format leaves `index_status.json` as it is and gives up `watch.lock`; the follower of the newer version then indexes the next edit. |
-| `watch_test.go` | The watcher end to end, a `.gitignore` edit queues a full run, a directory that becomes a linked worktree after it was watched is dropped with a full run (`TestWatcherLinkedWorktreeAdded`), a `.git` created after start queues a full run and is watched with its refs (`TestWatcherGitInitAfterStart`), a ref moved through its `.lock` file queues one full run (`TestWatcherRefUpdateQueuesOneFullRun`), RagCode's own home inside a root neither watched nor accepted as a root (`TestWatcherIgnoresOwnHome`), root removed, root that comes back, unreadable subdirectory, watcher restart retried, `Close` beginning during `Resume`'s watcher setup (no catch-up, no warning), only one of two servers on a root watches and indexes a save (`TestWatcherOneLeaderPerRoot`), the follower takes over with a catch-up run when the leader exits (`TestWatcherFollowerTakesOver`), `Resume` in a follower queues no catch-up (`TestResumeFollowerSkipsCatchUp`). |
+| `watch_test.go` | The watcher end to end, an edit of a `.gitignore`, `go.mod` or `tsconfig.json` queues a full run, events taken while nobody handles them (`TestPumpNeverBlocksTheSender`), a directory that becomes a linked worktree after it was watched is dropped with a full run (`TestWatcherLinkedWorktreeAdded`), a `.git` created after start queues a full run and is watched with its refs (`TestWatcherGitInitAfterStart`), a ref moved through its `.lock` file queues one full run and a fetched, tag or stash ref none (`TestWatcherRefUpdateQueuesOneFullRun`), RagCode's own home inside a root neither watched nor accepted as a root (`TestWatcherIgnoresOwnHome`), root removed, root that comes back, unreadable subdirectory, watcher restart retried, `Close` beginning during `Resume`'s watcher setup (no catch-up, no warning), only one of two servers on a root watches and indexes a save (`TestWatcherOneLeaderPerRoot`), the follower takes over with a catch-up run when the leader exits (`TestWatcherFollowerTakesOver`), `Resume` in a follower queues no catch-up (`TestResumeFollowerSkipsCatchUp`). |
 | `nonotify_linux_test.go` | A root on 9p is named by `noNotify`, warned once per process and reported in `Status.Unwatched`; its watcher walks no directory; other file systems are not. Build: Linux. |
 | `watch_linux_test.go` | All roots share one inotify instance (nested roots both see an event, `Close` releases it); a watcher that cannot start is retried; an event overflow re-walks the tree so new directories are watched again. |
 | `iderules_fifo_test.go` | Build tag `unix`. A FIFO at `CLAUDE.md` is refused by `WriteIDERules` instead of blocking it, and `AGENTS.md` still gets the pointer. |
@@ -395,12 +395,13 @@ gone. Where locking is a no-op (no flock), every server leads, as before.
 |-------|--------|
 | `Chmod` only, or a path outside the root | ignored |
 | `.git` created at the root | `.git` and its refs are watched, full run ("git repository created"): files the new repository ignores are purged |
-| a directory created under `.git/refs` | watched with its subtree, full run ("git HEAD changed") |
-| `.git/HEAD` or anything under `.git/refs/` | full run ("git HEAD changed"); `*.lock` files and removals are ignored, so a ref git moves by writing `<ref>.lock` and renaming it gives one run (Windows reports that rename as Remove plus Create and the ref's directory as written; a deleted branch queues nothing) |
+| a directory created under `.git/refs` | watched with its subtree; full run ("git HEAD changed") for `refs` and `refs/heads/**` |
+| `.git/HEAD` or anything under `.git/refs/heads/` (not `remotes`, `tags` or `stash`: a fetch moves no file) | full run ("git HEAD changed"); `*.lock` files and removals are ignored, so a ref git moves by writing `<ref>.lock` and renaming it gives one run (Windows reports that rename as Remove plus Create and the ref's directory as written; a deleted branch queues nothing) |
 | anything else under `.git` | ignored |
 | a path inside a hidden or excluded directory | ignored |
 | a path inside a linked worktree (`index.LinkedWorktreeOf`) | its watches are dropped, full run ("linked worktree added"): `git worktree add` writes the `.git` after the directory was created and watched, and the walk purges what was indexed from it |
 | a `.gitignore` at any depth | full run (".gitignore changed"): only the walk applies ignore rules to files already indexed or newly eligible |
+| a `go.mod`, `tsconfig*.json` or `jsconfig.json` at any depth (`index.ProjectLanguage`) | full run ("go.mod changed"): the walk compares it with the last one and parses the files it names or links again, only when that part changed |
 | remove/rename of a watched directory | its watches are dropped, full run ("directory removed"); the walk reconciles its files |
 | any file no analyzer handles (`parser.ForFile` is nil: PDFs, images, rsync temp files) | ignored: never indexed, so nothing to add or purge |
 | remove/rename of a file | queued as deleted |
@@ -408,6 +409,14 @@ gone. Where locking is a no-op (no flock), every server leads, as before.
 | create/write of a file | queued as changed |
 | event overflow | the tree is re-walked so directories created meanwhile are watched (a failure logs `engine: cannot re-watch after overflow`), then a full run ("event overflow"). On Windows each watched directory has a 16 KiB event buffer (`watchBuffer`; fsnotify's default of 64 KiB held 605 MB for a root with 9,502 directories, most of them git-ignored, which are still watched), so a burst of a few hundred events in one directory overflows |
 | remove/rename of the root itself | watcher stops; `LastError` says so; the next `Workspace` call restarts it |
+
+**Reading never waits.** `pump` takes the events and errors of the shared
+instance as they come and queues them for `watchLoop`. On Windows fsnotify
+adds and removes watches in the same goroutine that delivers the events, whose
+buffer is 50: a loop that read an event and then added a watch while a big
+checkout was being written blocked for ever, and the index stopped following
+edits until a restart. Past 131,072 queued events (`maxNotes`) they count as an
+overflow.
 
 **Debounce.** Changed and deleted files collect in two sets behind one timer
 that is reset to `watch_debounce` on each event. A stream of events can hold

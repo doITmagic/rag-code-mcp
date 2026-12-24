@@ -7,7 +7,9 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -95,8 +97,11 @@ func serve(t *testing.T, name, sha string, files map[string][]byte) *atomic.Int3
 	_, had = runtimes[CPU][key]
 	runtimeBase = srv.URL + "/"
 	runtimes[CPU][key] = asset{name, sha}
+	oldTry := tryServer
+	tryServer = func(context.Context, string) error { return nil } // the archives hold no real program
 	t.Cleanup(func() {
 		srv.Close()
+		tryServer = oldTry
 		runtimeBase = oldBase
 		if had {
 			runtimes[CPU][key] = oldAsset
@@ -223,9 +228,99 @@ func TestUntarUnzipDirect(t *testing.T) {
 	d := t.TempDir()
 	arc := filepath.Join(d, "a.tar.gz")
 	require.NoError(t, os.WriteFile(arc, []byte("not gzip"), 0o600))
-	assert.Error(t, untar(arc, t.TempDir()))
-	assert.Error(t, untar(filepath.Join(d, "none"), t.TempDir()))
-	assert.Error(t, unzip(arc, t.TempDir()))
+	assert.Error(t, untar(arc, t.TempDir(), wanted))
+	assert.Error(t, untar(filepath.Join(d, "none"), t.TempDir(), wanted))
+	assert.Error(t, unzip(arc, t.TempDir(), wanted))
+}
+
+// tarBz2 is a .tar.bz2 as conda-forge publishes libgomp: lib/libgomp.so.1.0.0
+// ("gomp"), a link lib/libgomp.so to it, and lib/other.so.1.
+const tarBz2 = "QlpoOTFBWSZTWRUC9s8AAOT/hcmAAEBAAf+AAARQBHLm3kAAAIAIACgwAMwDKEaNDTQ0AAADDI000yMJkYJoDAVSCBPVDIZNMnqGmjxTgBgk1lU5EJ+O6AQU9pYAQCt9LyqucAQAUOWlpkN3oTIKESJncmUYPOOF0mZyYsAmkDp79Z2Debzxx5yZLpdISwJzF8yS3ErxqSlybsimGN9Ct7JW1ZqIcztEdtPWK94jXC7b6W6mpoZigu1NDWx/GZsYixLaNuGJB/i7kinChICoF7Z4"
+
+// The library packages of a system that cannot load llama-server: a .tar.bz2
+// whose file gets the name the loader asks for, and a .vsix (a zip) that also
+// holds libraries that are not needed.
+func TestFetchRuntimeAddsMissingLibraries(t *testing.T) {
+	bz, err := base64.StdEncoding.DecodeString(tarBz2)
+	require.NoError(t, err)
+	vsix := makeZip(t, map[string]string{
+		"Contents/x64/CRT/msvcp140.dll": "cpp", "Contents/x64/CRT/vcruntime140.dll": "c",
+		"Contents/x64/CRT/vcruntime140_1.dll": "c1", "Contents/x64/CRT/concrt140.dll": "no",
+	})
+	for name, c := range map[string]struct {
+		archive []byte
+		files   map[string]string
+		want    []string
+	}{
+		"g.tar.bz2": {bz, gomp, []string{"libgomp.so.1"}},
+		"vc.vsix":   {vsix, vcrt, []string{"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			arc := makeZip(t, map[string]string{"bin/" + exe("llama-server"): "server"})
+			reqs := serve(t, "rt.zip", sum(arc), map[string][]byte{"rt.zip": arc, name: c.archive})
+			setLibrary(t, library{runtimeBase + name, sum(c.archive), c.files, "install it"})
+			tryServer = func(_ context.Context, server string) error {
+				for _, f := range c.want {
+					if !isFile(filepath.Join(filepath.Dir(server), f)) {
+						return errors.New("cannot open shared object file " + f)
+					}
+				}
+				return nil
+			}
+			o := Options{Home: t.TempDir(), Variant: CPU}
+			dir := filepath.Dir(o.ServerPath())
+			require.NoError(t, o.fetchRuntime(context.Background(), dir))
+			assert.ElementsMatch(t, append([]string{exe("llama-server")}, c.want...), names(t, dir))
+			assert.Equal(t, []string{filepath.Base(dir)}, names(t, filepath.Dir(dir)), "no download left")
+			assert.Equal(t, int32(2), reqs.Load())
+		})
+	}
+}
+
+// A server that starts asks for no library, and one that does not start with
+// them either leaves nothing installed and says what to do.
+func TestFetchRuntimeServerDoesNotStart(t *testing.T) {
+	arc := makeZip(t, map[string]string{"bin/" + exe("llama-server"): "server"})
+	lib := makeZip(t, map[string]string{"x/msvcp140.dll": "cpp"})
+	reqs := serve(t, "rt.zip", sum(arc), map[string][]byte{"rt.zip": arc, "vc.zip": lib})
+	setLibrary(t, library{runtimeBase + "vc.zip", sum(lib), vcrt, "install the package"})
+
+	o := Options{Home: t.TempDir(), Variant: CPU}
+	require.NoError(t, o.fetchRuntime(context.Background(), filepath.Dir(o.ServerPath())))
+	assert.Equal(t, int32(1), reqs.Load(), "it starts: no library is downloaded")
+
+	tryServer = func(context.Context, string) error { return errors.New("GLIBC_2.34 not found") }
+	o.Home = t.TempDir()
+	dir := filepath.Dir(o.ServerPath())
+	err := o.fetchRuntime(context.Background(), dir)
+	require.ErrorContains(t, err, "GLIBC_2.34 not found")
+	require.ErrorContains(t, err, "install the package")
+	assert.NoDirExists(t, dir)
+	assert.Empty(t, names(t, filepath.Dir(dir)))
+}
+
+func TestTryServerReportsTheOutput(t *testing.T) {
+	require.Error(t, tryServer(context.Background(), filepath.Join(t.TempDir(), "none")))
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bin := filepath.Join(t.TempDir(), "s")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho \"no libgomp ($1)\" >&2\nexit 127\n"), 0o755))
+	require.ErrorContains(t, tryServer(context.Background(), bin), "no libgomp (--version)")
+}
+
+func setLibrary(t *testing.T, l library) {
+	t.Helper()
+	key := runtime.GOOS + "/" + runtime.GOARCH
+	old, had := libraries[key]
+	libraries[key] = l
+	t.Cleanup(func() {
+		if had {
+			libraries[key] = old
+		} else {
+			delete(libraries, key)
+		}
+	})
 }
 
 func TestEnsureBothPresentDownloadsNothing(t *testing.T) {

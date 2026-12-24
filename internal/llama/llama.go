@@ -6,6 +6,8 @@ package llama
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"compress/bzip2"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -15,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -92,6 +95,53 @@ var runtimes = map[string]map[string]asset{
 		"windows/amd64": {"llama-" + Tag + "-bin-win-vulkan-x64.zip", "e8d18c6e4210cca87e7307c2ea78363ac8d158e4e1397358ec96ab70b53a0d5e"},
 		"windows/arm64": {"llama-" + Tag + "-bin-win-vulkan-arm64.zip", "62cd50089cffdd825524a91c5a8819041eb75d8e2beacd6eca68194dba50574f"},
 	},
+}
+
+// library is an archive with shared libraries llama-server needs and a stock
+// system may lack. files maps their names in the archive to the names the
+// loader asks for; hint says how the user installs them otherwise.
+type library struct {
+	url, sha string
+	files    map[string]string
+	hint     string
+}
+
+// libraries holds them per GOOS/GOARCH: the OpenMP runtime of GCC, which
+// Ubuntu images such as the one of WSL do not carry, and the Microsoft C++
+// runtime, absent from a new Windows. Both loaders look next to llama-server
+// first. The Microsoft archives are its own Visual Studio packages (14.51, the
+// version of the current VC_redist).
+var libraries = map[string]library{
+	"linux/amd64": {"https://conda.anaconda.org/conda-forge/linux-64/libgomp-12.2.0-h65d4601_19.tar.bz2",
+		"81a76d20cfdee9fe0728b93ef057ba93494fd1450d42bc3717af4e468235661e", gomp, gompHint},
+	"linux/arm64": {"https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-11.3.0-h9c27daf_19.tar.bz2",
+		"3392d254efd310bbd95fe6b60e7713026aa38f1afa67ea860ebed75cfb6ca3ae", gomp, gompHint},
+	"windows/amd64": {vcBase + "24a1c8dba0376d9b008ac2ba430d13c06664fc6f163511fd7866485030e289af/Microsoft.VC.14.51.CRT.Redist.X64.base.vsix",
+		"24a1c8dba0376d9b008ac2ba430d13c06664fc6f163511fd7866485030e289af", vcrt, "install https://aka.ms/vc14/vc_redist.x64.exe"},
+	"windows/arm64": {vcBase + "4090d939c83e50ba36a3023bd46c7ea622082fadd88a42bd0a9bba445ff710c8/Microsoft.VC.14.51.CRT.Redist.ARM64.base.vsix",
+		"4090d939c83e50ba36a3023bd46c7ea622082fadd88a42bd0a9bba445ff710c8", vcrt, "install https://aka.ms/vc14/vc_redist.arm64.exe"},
+}
+
+const (
+	vcBase   = "https://download.visualstudio.microsoft.com/download/pr/3984a6ef-2ffc-4c07-962e-bf9e9b862819/"
+	gompHint = "install the package libgomp1 (libgomp on Fedora)"
+)
+
+var (
+	gomp = map[string]string{"libgomp.so.1.0.0": "libgomp.so.1"}
+	vcrt = map[string]string{"msvcp140.dll": "msvcp140.dll", "vcruntime140.dll": "vcruntime140.dll", "vcruntime140_1.dll": "vcruntime140_1.dll"}
+)
+
+// tryServer runs llama-server --version: an error means this system cannot
+// load it. A variable so that the tests can unpack files that are no programs.
+var tryServer = func(ctx context.Context, server string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute) // an antivirus scans it first
+	defer cancel()
+	out, err := exec.CommandContext(ctx, server, "--version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // Options says what to provide. The zero value is the pinned build for this
@@ -345,20 +395,52 @@ func (o Options) fetchRuntime(ctx context.Context, dir string) error {
 		return fmt.Errorf("llama: %w", err)
 	}
 	defer os.RemoveAll(tmp) // gone already after the rename
-	if strings.HasSuffix(a.name, ".zip") {
-		err = unzip(archive, tmp)
-	} else {
-		err = untar(archive, tmp)
+	if err := unpack(a.name, archive, tmp, wanted); err != nil {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("llama: unpack %s: %w", a.name, err)
+	server := filepath.Join(tmp, filepath.Base(o.ServerPath()))
+	if !isFile(server) {
+		return fmt.Errorf("llama: %s holds no %s", a.name, filepath.Base(server))
 	}
-	if !isFile(filepath.Join(tmp, filepath.Base(o.ServerPath()))) {
-		return fmt.Errorf("llama: %s holds no %s", a.name, filepath.Base(o.ServerPath()))
+	if err := tryServer(ctx, server); err != nil {
+		if err := o.addLibraries(ctx, server, err); err != nil {
+			return err
+		}
 	}
 	_ = os.RemoveAll(dir) // a half-removed earlier copy
-	if err := os.Rename(tmp, dir); err != nil {
-		return fmt.Errorf("llama: %w", err)
+	// On Windows an antivirus may hold the new files for a moment.
+	for try := 0; ; try++ {
+		if err = os.Rename(tmp, dir); err == nil {
+			return nil
+		}
+		if runtime.GOOS != "windows" || try == 20 {
+			return fmt.Errorf("llama: %w", err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// addLibraries puts the libraries of this platform next to server, which does
+// not start (cause), and tries it again.
+func (o Options) addLibraries(ctx context.Context, server string, cause error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	lib, ok := libraries[runtime.GOOS+"/"+runtime.GOARCH]
+	if !ok {
+		return fmt.Errorf("llama: llama-server does not start on this system: %w", cause)
+	}
+	dir := filepath.Dir(server)
+	archive, err := o.download(ctx, lib.url, lib.sha, 0, filepath.Dir(dir), "system libraries missing here")
+	if err == nil {
+		defer os.Remove(archive)
+		err = unpack(path.Base(lib.url), archive, dir, func(base string) string { return lib.files[base] })
+	}
+	if err == nil {
+		err = tryServer(ctx, server)
+	}
+	if err != nil {
+		return fmt.Errorf("llama: llama-server does not start on this system (%w); adding the libraries it may lack did not help: %w; %s, then try again", cause, err, lib.hint)
 	}
 	return nil
 }
@@ -431,7 +513,12 @@ func (o Options) transfer(ctx context.Context, url, sha string, size int64, dir,
 		os.Remove(f.Name())
 		return "", err
 	}
-	o.say(fmt.Sprintf("downloading %s (%d MB)", what, size>>20))
+	big := size >= 10<<20 // the rest is there in a second: one line, no percents
+	if big {
+		o.say(fmt.Sprintf("downloading %s (%d MB)", what, size>>20))
+	} else {
+		o.say("downloading " + what)
+	}
 	h := sha256.New()
 	var done int64
 	lastPct := 0
@@ -448,7 +535,7 @@ func (o Options) transfer(ctx context.Context, url, sha string, size int64, dir,
 				return fail(fmt.Errorf("llama: %w", werr))
 			}
 			done += int64(n)
-			if size > 0 {
+			if big {
 				if pct := int(done * 100 / size); pct >= lastPct+10 && pct < 100 {
 					lastPct = pct - pct%10
 					o.say(fmt.Sprintf("downloading %s: %d%%", what, lastPct))
@@ -472,37 +559,51 @@ func (o Options) transfer(ctx context.Context, url, sha string, size int64, dir,
 	return f.Name(), nil
 }
 
-// wanted reports whether an archive entry is part of the server: the binary,
-// its shared libraries and the licence. The other tools of the release stay out.
-func wanted(base string) bool {
+// wanted names an archive entry that is part of the server: the binary, its
+// shared libraries and the licence. The other tools of the release give "".
+func wanted(base string) string {
 	switch {
-	case base == "llama-server", base == "llama-server.exe":
-		return true
-	case strings.HasPrefix(base, "LICENSE"):
-		return true
-	case strings.HasSuffix(base, ".dll"), strings.HasSuffix(base, ".dylib"):
-		return true
-	case strings.HasPrefix(base, "lib") && strings.Contains(base, ".so"):
-		return true
+	case base == "llama-server", base == "llama-server.exe",
+		strings.HasPrefix(base, "LICENSE"),
+		strings.HasSuffix(base, ".dll"), strings.HasSuffix(base, ".dylib"),
+		strings.HasPrefix(base, "lib") && strings.Contains(base, ".so"):
+		return base
 	}
-	return false
+	return ""
 }
 
 const maxFile = 1 << 30 // no file of a release comes near it
 
-// untar unpacks the wanted regular files and symlinks of a .tar.gz flat into
-// dir: entry names lose their directory, and a link may only name a sibling.
-func untar(archive, dir string) error {
+// unpack writes the entries of archive (published as name) flat into dir:
+// entry names lose their directory, and pick gives the name on disk, "" to
+// leave the entry out.
+func unpack(name, archive, dir string, pick func(base string) string) error {
+	un := untar
+	if strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".vsix") {
+		un = unzip
+	}
+	if err := un(archive, dir, pick); err != nil {
+		return fmt.Errorf("llama: unpack %s: %w", name, err)
+	}
+	return nil
+}
+
+// untar unpacks the picked regular files and symlinks of a .tar.gz or
+// .tar.bz2; a link may only name a sibling.
+func untar(archive, dir string, pick func(string) string) error {
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
+	in := bufio.NewReader(f)
+	var plain io.Reader = bzip2.NewReader(in)
+	if magic, _ := in.Peek(3); string(magic) != "BZh" {
+		if plain, err = gzip.NewReader(in); err != nil {
+			return err
+		}
 	}
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(plain)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -511,8 +612,8 @@ func untar(archive, dir string) error {
 		if err != nil {
 			return err
 		}
-		base := path.Base(h.Name)
-		if !wanted(base) {
+		base := pick(path.Base(h.Name))
+		if base == "" {
 			continue
 		}
 		dst := filepath.Join(dir, base)
@@ -532,7 +633,7 @@ func untar(archive, dir string) error {
 	}
 }
 
-func unzip(archive, dir string) (err error) {
+func unzip(archive, dir string, pick func(string) string) (err error) {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
@@ -543,8 +644,8 @@ func unzip(archive, dir string) (err error) {
 		}
 	}()
 	for _, zf := range zr.File {
-		base := path.Base(strings.ReplaceAll(zf.Name, `\`, "/"))
-		if zf.FileInfo().IsDir() || !zf.Mode().IsRegular() || !wanted(base) {
+		base := pick(path.Base(strings.ReplaceAll(zf.Name, `\`, "/")))
+		if zf.FileInfo().IsDir() || !zf.Mode().IsRegular() || base == "" {
 			continue
 		}
 		rc, err := zf.Open()

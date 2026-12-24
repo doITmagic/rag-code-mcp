@@ -46,11 +46,22 @@ graph LR
   SHA-256 pinned. Its name, `embeddinggemma-2-Q8_0`, is the model name the index
   stores (see "Model name and the index").
 
+- **System libraries.** After unpacking, `llama-server --version` is run once.
+  When it does not start, the libraries a stock system may lack are downloaded
+  (SHA-256 pinned, `libraries` in `llama.go`), put next to `llama-server`,
+  where its loader looks first, and it is tried again: `libgomp.so.1` on Linux
+  (Ubuntu images such as the one of WSL do not carry it; from conda-forge) and
+  `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` on Windows (a new
+  Windows has no Microsoft C++ runtime; from Microsoft's own Visual Studio
+  packages). Nothing is installed in the system. If it still does not start,
+  nothing is kept and the error gives the server's output and the package to
+  install by hand.
+
 ## Where files go
 
 | Path | Contents |
 |:---|:---|
-| `~/.ragcode/llama/<tag>-<variant>/` | `llama-server` (`.exe` on Windows), its shared libraries (`lib*.so*`, `.dylib`, `.dll`) and `LICENSE*`. Nothing else of the release archive is unpacked. The directory appears only when complete. |
+| `~/.ragcode/llama/<tag>-<variant>/` | `llama-server` (`.exe` on Windows), its shared libraries (`lib*.so*`, `.dylib`, `.dll`), `LICENSE*`, and the system libraries above when they were missing. Nothing else of the release archive is unpacked. The directory appears only when complete. |
 | `~/.ragcode/models/embeddinggemma-2-Q8_0.gguf` | The model. |
 | `~/.ragcode/cache/llama.lock` | The cross-process lock held while downloading. |
 
@@ -73,7 +84,7 @@ type Options struct {
     Variant  string        // Auto (default), CPU or Vulkan
     Server   string        // a llama-server you provide: nothing is downloaded for it
     Model    string        // a .gguf you provide: nothing is downloaded for it
-    Progress func(string)  // one line per step and per 10% of a download; nil is silent
+    Progress func(string)  // one line per step and per 10% of a download of 10 MB or more; nil is silent
 }
 
 func FromConfig(cfg config.Config, progress func(string)) Options
@@ -139,4 +150,4 @@ network.
 
 | File | Covers |
 |:---|:---|
-| `llama_test.go` | The unpack of a `.tar.gz` and a `.zip` keeps only `llama-server`, its libraries and the licence, flat; a wrong checksum, a link pointing outside the directory and an archive without the server each fail and leave no runtime directory (the first two also no temporary file); an HTTP error fails with its status; `untar` and `unzip` refuse input that is not an archive; `Ensure` downloads nothing, takes no lock and creates no `cache` directory when both files are present, and a `llama_server` or `embed_model` that is not a file is an error naming the key; it downloads only the runtime when only the model is present, and nothing on a second call; it removes what a killed run left (`.download-*` in `models/`, `.download-*` and unpack directories in `llama/`), leaves other files there alone and leaves a directory alone when its `embed_model` or `llama_server` is user-provided; it waits for the lock another process holds, and a waiter whose context ends gives up with `context.DeadlineExceeded`; a download that sends its headers and then nothing, that never sends them, or that trickles less than the minimum fails with `ErrStalled` and leaves no temporary file, a slow one above the minimum finishes, a window that meets a write is not judged until the write ends (`watchStall`), and a caller that cancels gets its own error, not `ErrStalled`; the names `RuntimeName`, `ModelLabel` (with the fingerprint of a user-provided model: other bytes give another name, the same bytes the same one; the label follows the file when it is rewritten and back), `ServerPath`, `ModelPath` and `ServerPaths` give. |
+| `llama_test.go` | The unpack of a `.tar.gz` and a `.zip` keeps only `llama-server`, its libraries and the licence, flat; a wrong checksum, a link pointing outside the directory and an archive without the server each fail and leave no runtime directory (the first two also no temporary file); an HTTP error fails with its status; the libraries of a system where the server does not start are added under the name the loader asks for (from a `.tar.bz2` and a `.vsix`), are not downloaded when it starts, and a server that does not start with them either leaves nothing and gives its output and the hint; `untar` and `unzip` refuse input that is not an archive; `Ensure` downloads nothing, takes no lock and creates no `cache` directory when both files are present, and a `llama_server` or `embed_model` that is not a file is an error naming the key; it downloads only the runtime when only the model is present, and nothing on a second call; it removes what a killed run left (`.download-*` in `models/`, `.download-*` and unpack directories in `llama/`), leaves other files there alone and leaves a directory alone when its `embed_model` or `llama_server` is user-provided; it waits for the lock another process holds, and a waiter whose context ends gives up with `context.DeadlineExceeded`; a download that sends its headers and then nothing, that never sends them, or that trickles less than the minimum fails with `ErrStalled` and leaves no temporary file, a slow one above the minimum finishes, a window that meets a write is not judged until the write ends (`watchStall`), and a caller that cancels gets its own error, not `ErrStalled`; the names `RuntimeName`, `ModelLabel` (with the fingerprint of a user-provided model: other bytes give another name, the same bytes the same one; the label follows the file when it is rewritten and back), `ServerPath`, `ModelPath` and `ServerPaths` give. |

@@ -53,6 +53,8 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`search.go`](search.go) | `rag_search`, ranking, and the fallback for a workspace with no index |
 | [`grep.go`](grep.go) | the text search that runs beside an index lookup |
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
+| [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
+| [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
 | [`exports.go`](exports.go) | `rag_list_package_exports` |
 | [`readfile.go`](readfile.go) | `rag_read_file_context` |
 | [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info` |
@@ -320,10 +322,11 @@ of each.
 | Field | Content |
 |---|---|
 | `symbol` | the symbol the query resolved to |
-| `files` | `[{file_path, usages: [{caller, kind, line, text, caller_start_line, by_name?, via?}]}]` |
+| `files` | `[{file_path, usages: [{caller, kind, line, text, caller_start_line, by_name?, via?, inferred?}]}]` |
 | `total` | number of usages; one caller can have several |
 | `by_name` | how many of them were matched by name only |
-| `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not listed |
+| `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
+| `unresolved` | the first 20 of those, `[{caller, file_path, line, text}]` |
 | `truncated` | `true` when there are, or may be, more callers than listed |
 
 `kind` is `call`, `extends`, `implements`, `uses_type` or `imports`.
@@ -384,7 +387,55 @@ Some symbols get special treatment:
   one. Tags in `.vue` files with no import, as with Nuxt auto-imports, are
   added and marked `by_name`.
 - An `onclick="f()"` whose name several JavaScript browser globals share is
-  counted in `ambiguous_by_name` of each.
+  counted in `ambiguous_by_name` of each and listed in `unresolved`.
+
+#### Receiver types
+
+A parser sees one file, so the index leaves `x.Close()` open when `x` gets its
+type elsewhere and several types have a `Close`. For Go, Python, JavaScript,
+TypeScript and PHP the tool works that type out when it is asked, from the text of
+the caller and the declarations in the index. It stores nothing.
+
+The type can come from:
+
+- a declared type of a parameter, a variable, a field or a constructor parameter,
+  also through several fields: `this.app.cursor.set()`
+- PHP comments: `@param`, `@var`, `@return`, `@property`
+- a constructor or a literal: `new T()`, `T(...)` in Python, `T{}`, `new(T)`
+- the declared result of the called function, by position in Go, or what all its
+  `return` statements agree on
+- the element of a typed list or map in a loop or a comprehension
+- `self`, `this`, `super()`, `parent`, `with ... as x`
+- a few framework calls: `app(T::class)` and `T::query()->first()` in Laravel,
+  `T.objects.get()` in Django
+
+Each call then has one of three outcomes:
+
+- The type is the owner of the symbol, or one that inherits the method: the call is
+  a usage with `inferred: true`. A call through an interface also has `via`.
+- The type is another one: the call is left out and not counted.
+- The type is not known: the call is counted in `ambiguous_by_name` and may be in
+  `unresolved`. Check these. Files that name the owner come first, then files
+  that name its package, tests last.
+
+Types are compared by module and name, so two classes called `Order` stay apart. The
+type stays unknown for a union, for a variable that gets values of different types,
+after an `isinstance` or `instanceof` test for another type, for a base class
+of the owner, and for a library interface that the owner may satisfy, such as
+`io.Closer`. A Go interface with one method counts only in the package of the
+owner, because many types satisfy it by chance.
+
+Limits:
+
+- It is not a type checker. A package that the index does not resolve, such as an
+  npm workspace, counts as a library, and a type from it is another type unless it
+  has the owner's name.
+- A generic class is read without its type arguments, except for lists and maps.
+- At most 3000 open relations of a name are looked at, and 24 declarations are
+  followed for one call.
+- A question about a common method takes up to a second in a large project,
+  because the callers are parsed again. A question with no open relations costs
+  nothing more.
 
 #### Usages through an interface
 
@@ -426,7 +477,8 @@ The comparison is not the Go type checker, and it can be wrong in these cases:
 #### Limits
 
 `limit` counts distinct referencing symbols. It is filled with implementing types
-first, then direct callers, Vue tags and callers through an interface. Callers in
+first, then direct callers, Vue tags, callers through an interface and
+inferred callers. Callers in
 deleted files do not count. Within a group the store returns symbols by id, a
 hash, so a cut answer is an arbitrary sample and not the most relevant callers.
 
@@ -449,7 +501,8 @@ The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
 and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
-`via`, `by_name` and the Vue rules. It takes every kind of reference, so a
+`via`, `by_name`, `inferred` and the Vue rules. When calls of the root's name stay
+open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
 interface are not included. Each node lists at most 50 callers.
 
@@ -462,7 +515,7 @@ counting the root. The deepest levels are lost first. A symbol that was already
 expanded is listed again but not followed, which is how cycles end.
 
 `data` is `{symbol, direction, depth, incoming?, outgoing?}`. Each node has the
-fields of a candidate plus `by_name?`, `via?` and `children?`.
+fields of a candidate plus `by_name?`, `via?`, `inferred?` and `children?`.
 `incoming_truncated` or `outgoing_truncated` is `true` when a limit was reached,
 and the message says which one.
 
@@ -681,7 +734,9 @@ CGO_ENABLED=0 go test ./tools/
 The tests need no model and no network. `newEnv` in `tools_test.go` connects an
 MCP client and server in memory, over a real engine with `store.NewMemory()` and
 `embed.Fake`. Most tests index `.fk` files, a tiny language with its own fake
-analyzer; the Go, PHP, JavaScript and Vue tests use the real ones. `TestMain`
+analyzer; the Go, Python, PHP, JavaScript and Vue tests use the real ones. In
+`receivers_test.go` a comment at the end of each call line says what the answer
+has to make of it. `TestMain`
 points `RAGCODE_HOME` at a temporary directory, so no test writes to your
 `~/.ragcode`.
 

@@ -175,8 +175,10 @@ type Relation struct {
 An analyzer sets `TargetQualifiedName` only from evidence in the file: its
 imports, its own declarations, `self` or `this`, or a type the code declares
 for a variable. When the receiver is unknown the field stays empty. A wrong
-target is worse than none, because the tools would report it as certain. Each
-language README lists what counts as evidence there.
+target is worse than none, because the tools would report it as certain. For some
+languages `rag_find_usages` looks for the type in other files when it is asked
+([receiver types](../tools/README.md#receiver-types)). Each language README lists
+what counts as evidence there.
 
 `Value` marks a name that may be a function passed as a value, such as
 `s.handler` in `mux.HandleFunc(p, s.handler)`. Only the Go analyzer sets it.

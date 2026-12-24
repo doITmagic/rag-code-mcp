@@ -542,7 +542,7 @@ index nor the embedder.
 |---|---|
 | a line range | `start_line`, `end_line`, `lines` |
 | `symbol` | `symbols`: every match in the file, with content, doc, relations and metadata |
-| neither | `outline`, plus the first 120 lines as in a range |
+| neither | `outline`, `more_symbols` when the outline is too large, plus the first 120 lines as in a range |
 
 `symbol` takes precedence over the line numbers. A relation is written as
 `<kind> <target>`, for example `call store.Open`, and each appears once.
@@ -551,8 +551,11 @@ are cut at 2000 bytes and signatures at 200 bytes.
 
 Clients refuse an answer that is too large, so the content of the symbols stops at
 40,000 bytes together, and its last line says from which `start_line` to go on.
-The outline stops at the same size, after some 100 to 250 symbols, and the message says
-how many the file has.
+The outline keeps to the same size. In a file with some 200 symbols or more only the
+first ones are whole in `outline`. The others are in `more_symbols` as `<start_line>
+<name>`, without the package or module that all of them share. Each name works as the
+`symbol` input. With more than about 1000 symbols the names do not fit either, and the
+message says from which line on they are left out.
 
 These are tool errors:
 

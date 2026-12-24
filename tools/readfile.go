@@ -173,16 +173,14 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["symbols"] = found
 		return answer("ok", fmt.Sprintf("%d symbols named %q", len(found), in.Symbol), data, w, false)
 	}
-	outline, msg := make([]Outline, 0, len(syms)), ""
-	budget := contentBudget
+	rows := make([]Outline, len(syms))
 	for i, s := range syms {
-		o := Outline{Name: s.Name, QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine,
+		rows[i] = Outline{Name: s.Name, QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine,
 			EndLine: s.EndLine, Signature: clip(s.Signature, maxSigBytes), Exported: s.Exported}
-		if budget -= len(o.Name) + len(o.QualifiedName) + len(o.Signature) + 120; budget < 0 { // 120: the JSON around them
-			msg = fmt.Sprintf("the outline is cut at %d of %d symbols, the answer would be too large: pass symbol for one of the others, or start_line and end_line", i, len(syms))
-			break
-		}
-		outline = append(outline, o)
+	}
+	outline, more, msg := cutOutline(rows)
+	if len(more) > 0 {
+		data["more_symbols"] = more
 	}
 	end = min(defaultLines, len(lines))
 	data["outline"] = outline
@@ -192,6 +190,50 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		msg = "no outline: the file is not parsed (" + why + ")"
 	}
 	return answer("ok", msg, data, w, false)
+}
+
+// cutOutline keeps the outline of a file with hundreds of symbols within
+// contentBudget. The names go first, so that each symbol can be asked for: the
+// rows that still fit stay whole, the others become "start_line name" in more.
+func cutOutline(rows []Outline) (whole []Outline, more []string, msg string) {
+	size := func(o Outline) int { return len(o.Name) + len(o.QualifiedName) + len(o.Signature) + 120 } // 120: the JSON around them
+	all := 0
+	for _, o := range rows {
+		all += size(o)
+	}
+	if all <= contentBudget {
+		return rows, nil, ""
+	}
+	prefix := rows[0].QualifiedName // the package or module they share
+	for _, o := range rows {
+		for !strings.HasPrefix(o.QualifiedName, prefix) {
+			prefix = prefix[:len(prefix)-1]
+		}
+	}
+	prefix = prefix[:strings.LastIndexAny(prefix, `.\:`)+1]
+	names, left := make([]string, len(rows)), contentBudget
+	for i, o := range rows {
+		name := strings.TrimPrefix(o.QualifiedName, prefix)
+		if !parser.MatchQualified(o.QualifiedName, name) { // cut inside a route path
+			name = o.QualifiedName
+		}
+		names[i] = fmt.Sprintf("%d %s", o.StartLine, name)
+		left -= len(names[i]) + 3 // the quotes and the comma
+	}
+	n, end := 0, len(rows)
+	for ; left < 0; end-- { // a table of thousands of constants
+		left += len(names[end-1]) + 3
+	}
+	for ; n < end && end == len(rows); n++ {
+		if left -= size(rows[n]) - len(names[n]) - 3; left < 0 {
+			break
+		}
+	}
+	msg = fmt.Sprintf("%d symbols are too many for a whole outline: %d are in outline, %d in more_symbols as \"start_line name\"; pass such a name as symbol", len(rows), n, end-n)
+	if end < len(rows) {
+		msg += fmt.Sprintf(". The other %d, from line %d on, are left out; pass start_line and end_line to read there", len(rows)-end, rows[end].StartLine)
+	}
+	return rows[:n], names[n:end], msg
 }
 
 // numbered formats lines start..end (1-based, inclusive) with line numbers,

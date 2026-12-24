@@ -2,44 +2,43 @@
 
 # Commands
 
-This directory holds the two programs RagCode ships. Each sub-directory is
-a `package main` that builds into one binary. They are deliberately thin: they
-parse flags, set up signals and hand over to the packages in
-[`internal/`](../internal/README.md), which hold the real logic and are easy to
-test without starting a process.
+RagCode ships two programs, and each directory here builds one of them. Both
+are thin. They parse flags, set up signals and call the packages in
+[`internal/`](../internal/README.md), where the logic can be tested without
+starting a process.
 
 ## Sub-packages
 
-| Directory | Binary | What it does |
-|:---|:---|:---|
-| [`rag-code-mcp`](./rag-code-mcp/README.md) | `rag-code-mcp` | The MCP server. Speaks MCP over stdio (default) or Streamable HTTP (`-http`). Also carries `-version` and `-uninstall`. |
-| [`rag-code-install`](./rag-code-install/README.md) | `rag-code-install` | The installer. Copies `rag-code-mcp` into `~/.ragcode/bin`, writes the config, downloads the embedding runtime and model and registers the server in IDEs. `-uninstall` removes everything. |
+| Directory | What the binary does |
+|:---|:---|
+| [`rag-code-mcp`](./rag-code-mcp/README.md) | The MCP server, over stdio or over HTTP with `-http`. It can also update RagCode (`-update`) and remove it (`-uninstall`). |
+| [`rag-code-install`](./rag-code-install/README.md) | The installer. It copies the server into `~/.ragcode/bin`, writes the config, downloads the embedding runtime and model, and registers the server in the AI clients. With `-uninstall` it removes RagCode. |
 
 ## How they relate
 
 ```mermaid
 graph LR
     I[rag-code-install] -->|install.Run| INS[internal/install]
-    I -->|-uninstall: uninstall.Run| UN[internal/uninstall]
+    I -->|-uninstall| UN[internal/uninstall]
     S[rag-code-mcp] -->|app.New| APP[internal/app]
     S -->|config.Load, logger| CFG[internal/config]
-    S -->|-uninstall: uninstall.Run| UN
-    INS -->|copies| S
+    S -->|automatic update, -update| UPD[internal/update]
+    S -->|-uninstall, old container| UN
+    INS -->|copies the binary of| S
 ```
 
-The installer does not embed the server: it expects the `rag-code-mcp` binary
-to sit in the same directory as `rag-code-install` and copies it from there.
-Build both together:
+The installer does not contain the server. It expects `rag-code-mcp` in its
+own directory and copies it from there, so build both together:
 
 ```bash
 CGO_ENABLED=0 go build -o dist/ ./cmd/...
 dist/rag-code-install -y
 ```
 
-`CGO_ENABLED=0` works because the whole tree is pure Go (the SQLite store
-uses a CGO-free driver).
+The tree has no C code, SQLite included, which is why `CGO_ENABLED=0` works.
 
-To stamp a version into the server:
+A build reports its version as `dev`, and a `dev` build never updates itself.
+To give it a version:
 
 ```bash
 go build -ldflags "-X main.Version=v2.0.0" -o dist/ ./cmd/rag-code-mcp
@@ -51,12 +50,11 @@ go build -ldflags "-X main.Version=v2.0.0" -o dist/ ./cmd/rag-code-mcp
 go test ./cmd/...
 ```
 
-Only `rag-code-mcp` has tests; `rag-code-install` is a flag parser whose logic
-is tested in [`internal/install`](../internal/install/README.md) and
+Only `rag-code-mcp` has tests here. What the installer does is tested in
+[`internal/install`](../internal/install/README.md) and
 [`internal/uninstall`](../internal/uninstall/README.md).
 
 ## See also
 
 - [RagCode overview](../README.md)
 - [internal packages](../internal/README.md)
-- [internal/app](../internal/app/README.md): what the server binary builds

@@ -1,89 +1,70 @@
 # Contributing to RagCode MCP
 
-First off, thank you for considering contributing to RagCode MCP! It's people like you that make RagCode such a great tool.
+Bug reports, ideas and pull requests are all useful. This page says how to
+build and test the project and what we look at in a pull request.
 
-## 🛠️ Development Setup
+## Setup
 
-### Prerequisites
+You need Go 1.26 or later. There is no C compiler, database or container to
+install.
 
-- **Go 1.26+** (`go.mod`).
-- Nothing else: no Docker, no Ollama. To run the server, the embedding runtime
-  (llama.cpp `llama-server`) and the model are downloaded into `~/.ragcode` on
-  first use (about 310 MB for the model); the unit tests use a fake embedder or
-  a stand-in server. No database server is needed: the index is an embedded
-  SQLite file.
+```bash
+git clone https://github.com/YOUR_USERNAME/rag-code-mcp.git
+cd rag-code-mcp
+export RAGCODE_HOME=/tmp/ragcode-dev   # keeps your own ~/.ragcode out of it
+go run ./cmd/rag-code-mcp
+```
 
-### Setting up the environment
+The server waits for an MCP client on standard input. The first search or index
+run downloads the llama.cpp server and the embedding model, about 310 MB.
 
-1. **Fork and clone the repository**
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/rag-code-mcp.git
-   cd rag-code-mcp
-   ```
+To find your way in the code, start with the
+[code map](README.md#code-map). Every package has its own README.
 
-2. **Run the server locally**
-   ```bash
-   go run ./cmd/rag-code-mcp
-   ```
-   The first search or index run downloads the runtime and model and starts
-   `llama-server` as a child process. Set `RAGCODE_HOME` to a temporary
-   directory to keep it away from your real `~/.ragcode`.
-
-Every package directory has a README: start from [README.md](README.md),
-"Code map".
-
-## 🧪 Testing
-
-We use the standard Go testing framework.
+## Tests
 
 ```bash
 go build ./... && go vet ./... && go test -race -count=1 ./...
 ```
 
-Please ensure all tests pass before submitting a Pull Request.
+The tests download nothing: they use a fake embedder or a stand-in for the
+llama.cpp server. CI runs them on Linux, Windows and macOS, together with `gofmt` and
+`golangci-lint`. All of them have to pass before a pull request is merged into
+`main`.
 
-## 📝 Coding Standards
+## Pull requests
 
-- **Formatting**: We use `gofmt`. Please run `go fmt ./...` before committing.
-- **Linting**: We recommend using `golangci-lint`.
-- **Docs**: a change in a package updates its README and, when it changes
-  what users see, the root README.
-- **Commits**: We follow [Conventional Commits](https://www.conventionalcommits.org/).
-  - `feat: add new tool`
-  - `fix: resolve indexing bug`
-  - `docs: update README`
+1. Branch from `main`.
+2. For a bug, add a test that fails without your fix.
+3. If you change what a package does, update its README. If users will notice
+   the change, update the root README too.
+4. Write commit messages in the
+   [Conventional Commits](https://www.conventionalcommits.org/) form, for
+   example `fix(index): keep the callers of a renamed file`.
+5. Open the pull request against `main`.
 
-## 🚀 Submitting a Pull Request
+Please ask in an issue before you start on something large, or on a change that
+forces everyone to index their projects again.
 
-1. Create a new branch from `main`: `git checkout -b feat/my-new-feature`
-2. Make your changes and commit them: `git commit -m 'feat: add some feature'`
-3. Push to the branch: `git push origin feat/my-new-feature`
-4. Open a pull request against `main`.
+## Reporting a bug
 
-## 🐛 Reporting Bugs
+Open an [issue](https://github.com/doITmagic/rag-code-mcp/issues/new) with:
 
-Bugs are tracked as GitHub issues. When filing an issue, please include:
+- your operating system and AI client;
+- the answer of `rag_server_info`, which has the RagCode version and the state of
+  the embedding model (remove the project paths if they are private);
+- what you asked, what you got and what you expected;
+- for a wrong answer about code, a few lines that reproduce it, with invented
+  names if the project is private.
 
-- Your OS and version
-- RagCode version
-- Embedding runtime and model (`rag_server_info` shows them as `embedder`)
-- Steps to reproduce the issue
+The log is `~/.ragcode/logs/ragcode.log`.
 
-## 💡 Feature Requests
+It also helps to hear how the tools do in daily work. Ask your assistant which
+`rag_*` answers were wrong or of no use, and tell us in an issue or a
+[discussion](https://github.com/doITmagic/rag-code-mcp/discussions).
 
-We welcome feature requests! Please use the Feature Request issue template and provide as much detail as possible about the use case.
+Security problems do not belong in a public issue. See [SECURITY.md](SECURITY.md).
 
-## 📣 Feedback via AI
-   
-One of the best ways to help us improve is to ask your AI assistant to evaluate its own performance! 
-   
-If you have RagCode MCP installed, ask your AI assistant how well the `rag_*` tools answered its questions, and share its feedback with us in an issue or discussion.
-   
-This helps us understand:
-- Which tools are being used most effectively.
-- Where the AI gets confused or hits context limits.
-- Potential new features that would make AI agents even smarter.
+## License
 
-## 📄 License
-
-By contributing, you agree that your contributions will be licensed under its MIT License.
+Your contributions are published under the project's [MIT license](LICENSE).

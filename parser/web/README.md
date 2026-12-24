@@ -2,37 +2,24 @@
 
 # HTML and Go Template Analyzer
 
-The `web` package indexes HTML pages and Go `html/template` / `text/template`
-files. It produces a document symbol per file, a symbol per element that has
-an `id` or is a sectional tag (`header`, `nav`, `main`, ...), a symbol per Go
-template `{{define}}` / `{{block}}`, and relations for linked scripts and
-stylesheets, for `{{template "x"}}` calls and for the functions inline event
-handlers call (`onclick="save()"`).
+This package indexes HTML pages and Go templates. A file gives one symbol for
+the document, one for each notable element, and one for each `{{define}}` or
+`{{block}}`. All have the kind `template`. Relations record the scripts and
+stylesheets a page links, its `{{template}}` calls, and the functions its
+inline event handlers call.
 
-HTML is parsed with the tree-sitter `html` grammar; Go template actions are
-found with a regular expression over the raw source. Every symbol has kind
-`template`.
-
-Stylesheets are deliberately **not** indexed: the package doc notes that a
-large one cost hundreds of MB to parse and its selectors are of no use to code
-search. Only the HTML analyzer is registered.
+Stylesheets have no analyzer. A large one takes too much memory to parse, and
+selectors are of no use to a code search.
 
 ## Where it sits
 
-- **Registered** from `init()`; the binary pulls it in through a blank import
-  in [`internal/app`](../../internal/app/README.md).
-- **Called** by [`index`](../../index/README.md) and
-  [`tools`](../../tools/README.md) through `parser.Analyze`.
-- **Calls** the tree-sitter helpers, `RelModule` and `Finalize` from
-  [parser](../README.md). No file system access.
+The package registers itself from `init()`, and
+[`internal/app`](../../internal/app/README.md) imports it. It works on the
+bytes it is given and never reads another file.
 
-| Property | Value |
-|----------|-------|
-| Language | `html` |
-| Extensions | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` |
-
-`Module` is the file path relative to the workspace root without extension
-(`web/shop/cart`); a file outside the root uses its stem.
+The language is `html`, for the extensions `.html`, `.htm`, `.gohtml`, `.tmpl`
+and `.tpl`. `Module` is the file path relative to the root, without extension
+(`web/shop/cart`).
 
 ## How a file is analyzed
 
@@ -44,25 +31,39 @@ graph TD
     P --> W[walk: elements with id<br/>or sectional tag]
     P --> I[script src / link stylesheet<br/>-> imports on the document]
     A --> G[goTemplates: regex over<br/>define / block / template / end]
-    B & C & W & I & G --> F[parser.Finalize]
+    A --> H[handlers: regex over<br/>on* attributes]
+    B & C & W & I & G & H --> F[parser.Finalize]
 ```
+
+The HTML grammar does not know Go template actions, so regular expressions
+find them in the raw source. The handlers run last, because each call is
+attached to a symbol found by the other steps.
 
 ## Symbols extracted
 
-| Symbol | Name | Owner | Content / signature |
-|--------|------|-------|---------------------|
-| Document | file stem | | First 400 lines. Signature = text of the first `<title>`; doc = a leading comment. |
-| Document part | `stem#2`, `stem#3`, ... | | Each further 400-line window of a long file, so the whole text stays searchable. |
-| Sectional element (`header`, `nav`, `main`, `section`, `article`, `aside`, `footer`, `form`, `dialog`, `template`) | tag, or `tag#id` when it has an id | nearest enclosing sectional element | Element source (capped at 400 lines); signature = the start tag; doc = a comment right before it. |
-| Any other element with an `id` | the id | nearest enclosing sectional element | Same. |
-| `{{define "x"}}` / `{{block "x" .}}` | `x` | | Source from the action to its matching `{{end}}`; signature = the opening action. Unterminated scopes run to the end of the file. |
+| Symbol | Name | Signature |
+|--------|------|-----------|
+| Document | file stem | text of the first `<title>` |
+| Document part, for each further 400 lines | `stem#2`, `stem#3`, ... | |
+| Sectional element | tag, or `tag#id` when it has an id | start tag |
+| Any other element with an `id` | the id | start tag |
+| `{{define "x"}}`, `{{block "x" .}}` | `x` | the opening action |
 
-Elements inside a sectional element are owned by it; ids on non-sectional
-elements do not own their children. The owner is only the short name of the
-nearest sectional element, not a full path: `<header id="top"><nav><a
-id="home">` gives `<module>.header#top`, `<module>.header#top.nav` and
-`<module>.nav.home`. `<style>` contents and inline `<script>`
-bodies are not parsed. A file emits at most 2000 symbols.
+The sectional tags are `header`, `nav`, `main`, `section`, `article`, `aside`,
+`footer`, `form`, `dialog` and `template`.
+
+A sectional element owns what is inside it. Another element does not, even
+with an id. The owner is only the short name of the nearest sectional element:
+`<header id="top"><nav><a id="home">` gives `<module>.header#top`,
+`<module>.header#top.nav` and `<module>.nav.home`. Template definitions have
+no owner.
+
+`Doc` is the comment right before an element. For the document it is a comment
+that opens the file. A template without an `{{end}}` runs
+to the end of the file.
+
+`Content` is capped at 400 lines, and a file gives at most 2000 symbols. The
+document is split into parts so that text past the cap stays searchable.
 
 ### Example
 
@@ -92,60 +93,64 @@ File `/ws/web/shop/cart.html`:
 | `web/shop/cart.price` (define) | |
 | `web/shop/cart.p` | |
 
-Relations on the document: imports `../../assets/css/shop.css` ->
-`assets/css/shop`, imports `./cart.js` -> `web/shop/cart`; call `price` ->
-`web/shop/cart.price`; call `missing` -> `""` (not defined in this file).
+The document has four relations:
+
+| Kind | Target name | Target qualified name |
+|------|-------------|-----------------------|
+| `imports` | `../../assets/css/shop.css` | `assets/css/shop` |
+| `imports` | `./cart.js` | `web/shop/cart` |
+| `call` | `price` | `web/shop/cart.price` |
+| `call` | `missing` | empty, not defined in this file |
 
 ## Relations extracted
 
-| Source construct | Relation | Attached to | Target qualified name |
-|------------------|----------|-------------|-----------------------|
-| `<script src="...">` | `imports` | document | Module of the referenced file |
-| `<link rel="stylesheet" href="...">` | `imports` | document | Same |
-| `{{template "x" ...}}` | `call` | innermost enclosing `define`/`block`, else the document | `<module>.x` when `x` is defined or blocked in the same file, else `""` |
-| `f(...)` in an `on*="..."` / `on*='...'` attribute (`onclick="resolveError({{.ID}})"`), not `ns.f()` nor keywords | `call` | the symbol with the narrowest line span around the attribute (an element with an id, a `define`, else the document) | `window.f`: the index resolves it by name to a JavaScript browser global `f` (a top-level function of a classic script or a `window.f` global, not a method nor an ES module function) |
+| Source | Relation | Attached to | Target qualified name |
+|--------|----------|-------------|-----------------------|
+| `<script src>`, `<link rel="stylesheet" href>` | `imports` | document | module of the linked file |
+| `{{template "x"}}` | `call` | innermost `define` or `block`, else the document | `<module>.x` when this file defines `x`, else empty |
+| `f()` in an `on...` attribute | `call` | symbol with the fewest lines around the attribute | `window.f` |
 
-References are resolved relative to the file's directory, ignoring `?query`
-and `#fragment`. Absolute paths (`/x`), URLs (anything with `:`) and paths
-that leave the workspace root give an empty target.
+Links are resolved from the file's directory, without `?query` and
+`#fragment`. An absolute path, a URL or a path that leaves the root gives an
+empty target.
+
+The indexer links the third kind by name, to a JavaScript function `f` that is a
+browser global: declared at the top level of a classic script, or assigned to
+`window.f`. An import target names a file, so it links only when the path happens
+to match the qualified name of a symbol. A call never links to a symbol of kind
+`template`.
+`rag_find_usages` still finds a `{{template}}` call by its qualified name, when
+the template is defined in the same file.
+
+In a handler, only plain calls count. `ns.f()`, a function named without a
+call, and words inside a string literal do not. Handlers inside an HTML
+comment are ignored. If several symbols span the same number of lines, the
+first one found gets the call.
 
 ## Known limitations visible in the code
 
-- Two sectional elements without an `id` and with the same tag under the same
-  owner in one file (two plain `<section>`s) get the same qualified name, so
-  they are one symbol (twins: the widest is the target).
-- Hugo `{{ partial "x.html" }}` is not tracked; only `{{ template }}` is.
-- Inline `<script>` blocks are not parsed: their functions are not symbols and
+- Two `<section>` elements without an id, under one owner, get the same
+  qualified name. Both are stored, but the tools treat them as one symbol.
+- Inline `<script>` blocks are not parsed. Their functions are not symbols and
   their calls are not usages.
-- Inline handlers are found with a regular expression over the raw source,
-  inside or outside markup, except inside an HTML comment (`<!-- ... -->`,
-  markup that does not run); only plain calls (`f()`) count, not `ns.f()`,
-  `App.open()`, a function referenced without a call, or words inside a
-  string literal (`confirm('Delete the item(s)?')`); the `${...}` of a
-  template literal is skipped with its string. The line is the
-  attribute's first line.
-- `{{template}}` calls to templates defined in other files are unresolved at
-  parse time (the target name is still recorded).
-- Go template actions are matched by regex on the whole file, also outside
-  HTML markup; only `define`, `block`, `template`, `range`, `if`, `with` and
-  `end` are tracked.
-- `.css`, `.scss`, `.sass` and `.less` files are not analyzed (the tests
-  assert that no analyzer is registered for them).
+- A handler whose attribute value has no quotes (`onclick=save()`) is not read.
+- The code inside a template literal in a handler (`${f()}`) is skipped with
+  the rest of the string.
+- A template defined in another file is recorded by name only.
+- Template names in backquotes are not read. Hugo's `{{ partial }}` is not
+  tracked.
+- Template actions inside HTML comments count, since the scan does not look at
+  the markup.
 
 ## Files
 
 | File | Contents |
 |------|----------|
-| `web.go` | Package doc, limits (2000 symbols per file, 400 content lines), registration, shared helpers: module and reference resolution (`moduleName`, `refModule`), comment trimming, line capping, a byte-offset-to-line index. |
-| `html.go` | The HTML analyzer: document and part symbols, element walk with sectional ownership, start-tag attribute parsing, script/stylesheet imports, the Go template action scanner (`goTemplates`) and the inline event handler scanner (`handlers`). |
+| `web.go` | Limits, registration, link resolution and line helpers. |
+| `html.go` | The analyzer: the element walk, the template scanner and the handler scanner. |
 
-### Tests
-
-| File | Covers |
-|------|--------|
-| `web_test.go` | An HTML page (title, imports, ids, sectional ownership, comments as doc), a Go template file (`define`, `block`, nested `range`, calls), splitting of long documents, module names and reference resolution, malformed input, the symbol cap, registration (and no analyzer for stylesheets), concurrency, a void element (`<input>`) spanning its own tag only. |
-| `handlers_test.go` | Inline event handlers: calls in `onclick`/`ONCLICK`/`onchange` with double or single quotes and Go template actions inside become `window.f` calls on the narrowest symbol; members, keywords, words inside string literals and `data-onclick` are not; a handler inside an HTML comment is no call. |
-| `zz_verify_test.go` | Verification tests: a fresh HTML + Go template fixture (ownership, imports, defined and missing templates, `<style>` not indexed), and malformed or binary input that must neither panic nor hang. |
+`web_test.go` covers the symbols and imports, and `handlers_test.go` the inline
+handlers. `zz_verify_test.go` runs a second fixture and malformed input.
 
 ## Testing
 
@@ -158,5 +163,5 @@ No build tags or external services.
 ## See also
 
 - [parser](../README.md): symbol model, qualified names, registry
-- [javascript](../javascript/README.md): analyzes the scripts an HTML page links
-- [docs](../docs/README.md): the other non-code analyzer
+- [javascript](../javascript/README.md): analyzes the scripts a page links
+- [docs](../docs/README.md): the other analyzer for files that are not code

@@ -2,20 +2,18 @@
 
 # vecdb: the embedded vector database
 
-`vecdb` is a small embedded vector database. It stores named **collections**
-of **points**; a point is an id, a vector, an opaque payload (bytes) and a set
-of indexed keyword fields. It answers exact cosine-similarity searches and
-keyword-filtered scans.
+`vecdb` stores **collections** of **points** in SQLite files. A point has an
+id, a vector, a payload of bytes and some keyword fields. The package answers
+exact cosine searches, and lists points by their keyword fields.
 
-It exists so that RagCode needs no database server: each workspace index is
-one SQLite file on the local disk. It is written with
-[`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) and
-`modernc.org/sqlite/vec` (sqlite-vec transpiled to Go), so the whole server
-builds with `CGO_ENABLED=0` on every platform Go supports there.
+It exists so that RagCode needs no database server. SQLite comes from
+[`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) and the vector
+function from `modernc.org/sqlite/vec`, which is sqlite-vec translated to Go.
+Neither needs a C compiler, so the server builds with `CGO_ENABLED=0`.
 
-The package imports nothing from the rest of this module, so it could move to
-its own repository unchanged. It knows nothing about symbols, languages or
-workspaces; [store](../store/README.md) adds that meaning on top.
+The package imports nothing from this module and knows nothing about symbols
+or workspaces. Keep it so: it could then move to its own repository unchanged.
+[store](../store/README.md) gives the data its meaning.
 
 ## Where it sits
 
@@ -27,44 +25,36 @@ graph LR
     VDB --> F2[(~/.ragcode/index/ragcode-bbbb/index.db)]
 ```
 
-| Who | How |
-|---|---|
-| [store](../store/README.md) | `store.SQLite` is the only caller. It turns each `parser.Symbol` into a `Point` (JSON payload plus indexed fields) and each `store.Filter` into a `Cond` |
-
-`vecdb` calls only the standard library and the two modernc packages.
+`store.SQLite` is the only caller.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| [`doc.go`](doc.go) | package documentation: guarantees and limits |
-| [`vecdb.go`](vecdb.go) | `DB`, `New`, `Path`, the schema, connection handling (URI, pragmas, name checks), `Ensure`, `Exists`, `Dim`, `Drop`, `Close`, `ErrNotFound` |
-| [`query.go`](query.go) | `Point`, `Match`, `Cond`, `Hit`; `Upsert`, `Delete`, `Search`, `Scan`, `Points`; vector encoding and the cosine score expression |
+| [`doc.go`](doc.go) | Package documentation |
+| [`vecdb.go`](vecdb.go) | `DB`, the schema, connections, and the life of a collection: `Ensure`, `Exists`, `Dim`, `Drop` |
+| [`query.go`](query.go) | Points and conditions: `Upsert`, `Delete`, `Search`, `Scan`, `Points` |
 
-Tests:
-
-| File | What it covers |
-|---|---|
-| [`vecdb_test.go`](vecdb_test.go) | search order, scores and filters; scan conditions; upsert replacing payload, vector and fields; delete; points read back with their vectors and pages by `After` (`TestPointsAndAfter`); zero vectors; collection lifecycle; the file shrinking after a drop or a recreate (`TestEmptiedCollectionShrinks`); vector size mismatch; invalid names and dimensions; cancelled context; payload bytes round trip; two handles writing and reading the same directory like two processes; a drop seen by the other handle; a deleted collection file reopened, not written through the stale handle (`TestReopensDeletedFile`, also counted by `Reopens`); `BenchmarkSearch15k` (15,000 points of 768 dimensions, with and without a kind filter) |
-| [`concurrency_test.go`](concurrency_test.go) | hooks around real SQLite operations make interleavings deterministic: `Upsert` checks the dimension inside its write transaction, reads keep one snapshot across a concurrent `Drop`, a read-only transaction does not block a writer |
-| [`path_test.go`](path_test.go) | directories and collection names with `#`, `%`, `?` and spaces open the exact file (URI escaping); a collection name containing `%` is refused |
-| [`vecdb_unix_test.go`](vecdb_unix_test.go) | (`//go:build unix`) `Ensure` in a read-only directory fails with an error that names the directory and is not `ErrNotFound` |
+`concurrency_test.go` hooks into the SQLite operations to force a given
+interleaving of two callers. `vecdb_unix_test.go` has the `unix` build tag and
+is skipped for root.
 
 ## On disk
 
 ```
-<dir>/                          e.g. ~/.ragcode/index (or $RAGCODE_HOME/index)
-└── <collection>/               e.g. ragcode-1a2b3c4d5e6f7a8b
-    ├── index.db                the SQLite database (FileName)
-    ├── index.db-wal            SQLite write-ahead log
-    └── index.db-shm            SQLite shared memory for WAL
+<dir>/                 ~/.ragcode/index
+└── <collection>/      ragcode-1a2b3c4d5e6f7a8b
+    ├── index.db       the database
+    ├── index.db-wal   SQLite write-ahead log
+    └── index.db-shm   SQLite shared memory for the log
 ```
 
-`New(dir)` touches nothing. The collection directory and `index.db` are
-created only by `Ensure`; every other call on a missing file returns
-`ErrNotFound` and creates nothing. Other files in the collection directory
-(`state.json`, `index_status.json`, `index.lock`) belong to
-[index](../index/README.md), not to `vecdb`.
+Only `Ensure` creates anything. The other files in a collection directory
+belong to [index](../index/README.md) and [engine](../engine/README.md).
+
+Reading needs write access too, because SQLite in WAL mode has to create the
+`-wal` and `-shm` files even for a query. A search in a read-only directory
+fails.
 
 ### Schema
 
@@ -74,7 +64,7 @@ CREATE TABLE points(
     pk      INTEGER PRIMARY KEY,
     id      TEXT NOT NULL UNIQUE,
     payload BLOB NOT NULL,
-    vector  BLOB NOT NULL,
+    vector  BLOB NOT NULL,        -- little-endian float32
     zero    INTEGER NOT NULL      -- 1 for the zero vector, which cosine cannot score
 );
 CREATE TABLE fields(
@@ -86,172 +76,131 @@ CREATE INDEX fields_lookup ON fields(name, value, pk);
 CREATE INDEX fields_pk ON fields(pk);
 ```
 
-| Table | Role |
-|---|---|
-| `meta` | `dim` holds the vector dimension. A collection **exists** exactly when this row exists |
-| `points` | one row per point. `vector` is little-endian `float32` bytes; `zero` marks the all-zero vector |
-| `fields` | the indexed keyword values; one row per (point, field, value), so a field can hold several values. Deleting a point removes its fields (`ON DELETE CASCADE`, `foreign_keys` is on) |
+`meta` holds one row, `dim`, with the vector size. **A collection exists
+exactly when that row exists.** A file without it counts as missing.
+
+`fields` has one row per value, so a field can hold several values for a
+point.
 
 ## Key types and functions
 
 ### `DB`
 
-```go
-d := vecdb.New(dir)     // nothing on disk yet
-defer d.Close()
-d.Path("ragcode-x")     // <dir>/ragcode-x/index.db
-```
+`New(dir)` returns a `DB` and touches nothing on disk. A `DB` is safe for
+concurrent use, and several processes may use the same directory. After
+`Close` it stays usable, and the next call opens what it needs.
 
-A `DB` is a directory of collections. It is safe for concurrent use, and other
-processes may use the same directory at the same time. It keeps one
-`*sql.DB` per open collection. `Close` closes them all; the `DB` stays usable
-and reopens what a later call needs.
-
-| Method | Behaviour |
+| Method | What a caller has to know |
 |---|---|
-| `Ensure(ctx, coll, n)` | creates the collection when missing. When it exists with another dimension, its points are deleted, the new dimension is stored, the file is shrunk (below) and `recreated` is `true`. `n <= 0` is an error |
-| `Exists(ctx, coll)` | `true` when the `dim` row is there; never creates anything |
-| `Dim(ctx, coll)` | the vector dimension; `ErrNotFound` when missing |
-| `Drop(ctx, coll)` | deletes the `dim` row, every field and every point in one transaction. The file stays, shrunk to a few pages with `VACUUM` and a truncated WAL when no other process reads it (another process may hold it open, and Windows cannot delete it then); `Exists` is `false` afterwards. A missing collection, or one dropped meanwhile by another process, is `ErrNotFound` |
-| `Upsert(ctx, coll, pts)` | inserts or replaces points by id in one transaction; the fields of each replaced point are rewritten |
-| `Delete(ctx, coll, c)` | removes the points matching `c`. An empty `c` is refused: it would wipe the collection |
-| `Search(ctx, coll, vec, c, limit)` | the `limit` points matching `c` nearest to `vec`, best first, ties by id. `limit <= 0` returns no hits and only `ctx.Err()`, without opening the collection, so a missing one is not `ErrNotFound` |
-| `Scan(ctx, coll, c, limit)` | up to `limit` points matching `c`, ordered by id, `Score` 0. `limit <= 0` behaves as for `Search` |
-| `Points(ctx, coll, c)` | every point matching `c` with its vector and payload, without its fields, ordered by id |
-| `Close()` | closes every open collection |
+| `Ensure` | Creates the collection. With another vector size it **deletes every point** and returns `recreated` as `true`. |
+| `Drop` | Empties the collection and shrinks the file. A missing collection is `ErrNotFound`. The file itself stays, because Windows cannot delete one that another process holds open. |
+| `Upsert` | Inserts or replaces by id, in one transaction. The fields of a replaced point are replaced as well. |
+| `Delete` | Refuses an empty condition, which would match everything. |
+| `Search`, `Scan` | With `limit <= 0` they return nothing and do not look at the collection, so a missing one is not reported. |
+| `Points` | Returns vectors and payloads, but not the fields. It has no limit. |
+| `Reopens` | See [Transactions and WAL](#transactions-and-wal). |
 
 ### `Point`, `Match`, `Cond`, `Hit`
 
-```go
-type Point struct {
-    ID      string
-    Vector  []float32
-    Payload []byte              // opaque; nil is stored as empty
-    Fields  map[string][]string // indexed keyword values
-}
+A `Cond` is a list of matches that must all be true. An empty `Cond` matches
+every point. A `Match` is true when any value stored under `Field` is one of
+`Values`. Without `Values` it matches nothing.
 
-type Match struct {
-    Field  string
-    Values []string // any stored value of Field is in Values
-    After  string   // when set, only: the point id is greater (the next page of a Scan)
-}
-type Cond []Match                                  // AND of matches; empty matches every point
-type Hit struct{ ID string; Score float32; Payload []byte }
-```
+Two fields change what a `Match` does:
 
-- A `Match` is true when **any** value stored under `Field` is one of
-  `Values`. A `Match` with no `Values` matches nothing.
-- The first `Match` (and every one before the first that is not `Wide`)
-  becomes
-  `points.pk IN (SELECT pk FROM fields WHERE name = ? AND value IN (...))`, so
-  SQLite starts from the `fields_lookup` index instead of checking every
-  point; every other one is an `EXISTS` on the points the first one left. Put
-  the most selective `Match` first, and mark `Wide` the ones that fit a large
-  share of the points (a language, a kind, a directory): when only wide ones
-  are given, reading their lists is faster than checking point by point. Filters are exact keyword matches only.
+- `After` compares the point id instead, and the other fields are ignored. It
+  gives the next page of a `Scan`.
+- `Wide` says that the match fits a large share of the points, as a language
+  does.
+
+The order of the matches decides the speed. Those up to and including the
+first that is not `Wide` are read from the `fields_lookup` index. The rest are
+checked one by one on the points found so far. Put the match that fits the
+fewest points first, and mark the broad ones `Wide`. When all of them are
+broad, reading their lists is faster than checking point by point.
 
 ### `ErrNotFound`
 
-```go
-var ErrNotFound = errors.New("vecdb: collection not found")
-```
-
-Returned for a missing collection file, or a file without the `dim` row
-(never created, or dropped). [store](../store/README.md) maps it to
-`store.ErrNotFound`.
+The collection was never created or was dropped. `Exists` returns `false`
+instead.
 
 ## Behaviour details
 
 ### Cosine search
 
-Search is **exact**: every candidate that passes the filter is scored, there
-is no approximate index. The score is
+The search is exact. It scores every point that passes the condition, and
+there is no approximate index. A score of 1 means the same direction. A pair
+with a zero vector scores 0.
 
-```sql
-CASE WHEN <query is zero> OR zero THEN 0 ELSE 1 - vec_distance_cosine(vector, ?) END
-```
+The time grows with the number of points. For vectors of 768 dimensions,
+`BenchmarkSearch15k` took 29 ms for all 15,000 points and 13 ms with a filter
+on one field (2026-12-24, Linux, i9-14900K). At that rate 100,000 points take
+about 0.2 s.
 
-so it is the cosine similarity (1 is identical direction). sqlite-vec cannot
-score a zero vector on either side, so those pairs score 0, as the exact
-formula defines it. Results are ordered by score descending, then id.
+Windows can be much slower. A real index of 20,702 points (256 MB) took 520 ms
+on Windows 11 with NTFS and Defender, and the first search after a boot took
+20 s (2026-11-12). A search without a condition reads the whole `points`
+table, through a page cache of only 2 MB.
 
-The time grows with the number of points: `BenchmarkSearch15k` takes about
-29 ms for 15,000 points of 768 dimensions, so expect about 0.2 s at 100,000.
-Measured on real indexes (2026-11-12, file already in the OS cache): 29 ms for
-14,609 points (176 MB file) on Linux; 520 ms for 20,702 points (256 MB file) on
-Windows 11 with NTFS and Defender, where the first search after a boot reads
-the file from disk and took 20 s. Every search reads the whole `points` table
-through SQLite's default 2 MB page cache. `PRAGMA mmap_size` brought the
-Windows search to about 150 ms in the same measurement; it is not set, because
-an I/O error or a truncated file under a memory map ends the process instead
-of returning an error.
+`PRAGMA mmap_size` brought that search down to about 150 ms. It is not set,
+because with a memory map an I/O error or a truncated file kills the process
+instead of returning an error.
 
 ### Size and dimension checks
 
-- `Ensure` refuses a dimension `<= 0`.
-- `Upsert` checks every vector against the stored dimension **inside its write
-  transaction**, before writing anything, so a concurrent `Ensure` that
-  changed the dimension cannot slip in between. A mismatch fails the whole
-  batch: `vecdb: vector size 3, collection "c" has 4`.
-- `Search` checks the query vector the same way.
+`Upsert` and `Search` compare each vector with the stored size and fail with
+`vecdb: vector size 3, collection "c" has 4`. `Upsert` does this inside its
+write transaction, before it writes. Another process may have changed the size
+just before, and one wrong vector rejects the whole batch.
 
 ### Transactions and WAL
 
-Every connection opens with:
-
 | Setting | Effect |
 |---|---|
-| `journal_mode(WAL)` | readers do not block the writer and see every committed write |
-| `busy_timeout(10000)` | a writer waits up to 10 s for another writer instead of failing |
-| `synchronous(NORMAL)` | the usual WAL durability setting |
-| `foreign_keys(1)` | enables the `fields` cascade |
-| `_txlock=immediate` | a write transaction takes the write lock at `BEGIN`, so it waits on the busy timeout instead of failing on a lock upgrade |
+| `journal_mode(WAL)` | Readers and the writer do not block each other. |
+| `busy_timeout(10000)` | A writer waits up to 10 s for another one. |
+| `synchronous(NORMAL)` | The usual setting for WAL. A process killed during a write leaves the last committed state. |
+| `foreign_keys(1)` | Deleting a point deletes its fields. |
+| `_txlock=immediate` | A write transaction takes the write lock when it begins. Without this it could fail later, when it upgrades its lock. |
 
-From the package documentation: a crash or kill mid-write leaves the last
-committed state; several processes may open the same collection (readers see
-every committed write, writers wait for each other); nothing is cached in the
-process beyond SQLite's page cache.
+Each collection keeps one open handle. Before a call uses it, `conn` checks
+that `index.db` is still the file that was opened. If someone deleted or
+replaced the file, the handle is closed and the file now on disk is opened. If
+there is none, the collection is missing. Without this check, writes would go
+to a deleted file that no other process sees.
 
-Each collection's handle stays open between calls. Before reusing it, `conn`
-checks with `os.Stat` that `index.db` is still the file the handle opened
-(`os.SameFile`). When the file was deleted (the collection directory removed
-by hand or by another process) or replaced, the handle is closed and the file
-on disk is opened again, so writes never go to an unlinked file no other
-process can see, and reads see the collection as gone. `Reopens(coll)` counts
-these reopens: the file now open may hold any state (an older copy restored by
-hand), so the engine queues an incremental run when the count changes.
+`Reopens` counts these cases. The new file may hold any state, such as an old
+copy restored by hand, so a caller that sees the count change has to bring the
+collection up to date.
 
-`Ensure`, `Upsert` and `Drop` each run in one write transaction. `Delete` is a
-single `DELETE` statement.
+SQLite does not return the space of deleted rows to the disk. `Drop`, and an
+`Ensure` that changes the size, therefore run `VACUUM`. This fails while
+another process is reading. The file then keeps its size and the space is
+reused.
 
 ### Snapshot reads across Drop
 
-`Search`, `Scan` and `Points` run inside a read-only transaction that reads the `dim`
-row and the points in **one snapshot**. A concurrent `Drop` from another
-handle or process therefore either happens before the read (the read returns
-`ErrNotFound`) or after it (the read sees the full old data); a read never
-sees half a drop. modernc uses a deferred `BEGIN` for read-only transactions
-even with `_txlock=immediate`, so readers do not block writers.
+`Search`, `Scan` and `Points` read the vector size and the points in one
+read-only transaction. If another process drops the collection meanwhile, the
+read returns either the complete old data or `ErrNotFound`, never a part.
 
 ### Collection names and URI escaping
 
-- `validName` refuses `""`, `.`, `..` and names containing `/`, `\`, `%` or a
-  NUL byte, so a name can never leave the directory.
-- The database is opened through a `file:` URI built with `net/url`, so `#`,
-  `?`, `%` and spaces in the directory are escaped and the exact path is
-  opened. On Windows a drive path gets a leading `/` so the drive is read as
-  a path, not a host.
-- Database errors are wrapped with the file path (`vecdb: <path>: ...`),
-  except context cancellation and deadline errors, which are returned as they
-  are. Argument and state errors are not: an invalid collection name, an
-  invalid dimension, a vector size mismatch (`vecdb: vector size N,
-  collection "x" has M`), an empty `Cond` on `Delete`, and `ErrNotFound`
-  itself. A failed `MkdirAll` is `vecdb: <os error>`.
+A name must not be empty, `.` or `..`, or contain `/`, `\`, `%` or a NUL byte.
+It could otherwise lead out of the directory.
+
+SQLite is opened with a `file:` URI. The path is escaped, so directories with
+`#`, `?`, `%` or spaces work. A Windows drive needs a `/` in front, or it
+would be read as a host name.
+
+SQLite errors carry the path of the file.
 
 ### Contexts
 
-Every call returns `ctx.Err()` before touching the database when the context
-is already cancelled.
+A call with a cancelled context returns `ctx.Err()` without touching the
+database, and context errors are never wrapped with the path. The first call
+on a collection opens the file without the context, so it can wait out the
+busy timeout even after a cancel.
 
 ## Example
 
@@ -270,8 +219,6 @@ err := d.Upsert(ctx, "c", []vecdb.Point{
 
 hits, err := d.Search(ctx, "c", []float32{1, 0.1, 0},
     vecdb.Cond{{Field: "kind", Values: []string{"function", "method"}}}, 10)
-
-err = d.Delete(ctx, "c", vecdb.Cond{{Field: "kind", Values: []string{"method"}}})
 ```
 
 ## Testing
@@ -281,11 +228,7 @@ CGO_ENABLED=0 go test ./vecdb/
 CGO_ENABLED=0 go test -run '^$' -bench BenchmarkSearch15k ./vecdb/
 ```
 
-`vecdb_unix_test.go` has the `unix` build tag and is skipped when run as
-root. Tests use `t.TempDir()`; nothing else is needed.
-
 ## See also
 
-- [store](../store/README.md): the `Store` interface built on `vecdb`
-- [index](../index/README.md): owns the other files in each collection directory
-- [RagCode](../README.md): where data lives
+- [store](../store/README.md): the symbol store built on `vecdb`
+- [index](../index/README.md): owns the other files in a collection directory

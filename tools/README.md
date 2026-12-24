@@ -3,16 +3,17 @@
 # tools: the MCP tools
 
 `tools` registers the seven `rag_*` tools on the MCP server and turns each
-call into engine and store queries. It is the only layer an AI client talks
-to.
+call into engine and store queries. An AI client sees nothing of RagCode
+except what this package answers.
 
-Every tool:
+All tools except `rag_server_info` take `workspace_root`, the absolute path of
+the project. A successful call returns one JSON text block,
+`{status, message, data, index}`. A call that cannot be carried out returns a
+tool error: `IsError` is set and the content is plain text, not JSON, that tells
+the model what to do next.
 
-- takes `workspace_root`, the absolute path of the project (except
-  `rag_server_info`, which takes nothing);
-- answers with **one JSON text block** `{status, message, data, index}`, or with
-  a tool error (`IsError`) carrying one plain-text, actionable sentence;
-- reports a dependency that is down (`dependency_down`) instead of hanging.
+No tool waits for a dependency that is down or still downloading. It says so
+and returns.
 
 ## Where it sits
 
@@ -23,166 +24,150 @@ graph LR
     T -->|Filter, Hit, MaxScroll| S[store]
     T -->|Analyze, Normalize, MatchQualified| P[parser]
     T -->|Skip, Secret, GitIgnored, LoadState, ReadStatus| I[index]
-    E --> EM[embed]
+    T -->|Cached, Latest, Less, Replaced| U[internal/update]
+    T -->|Status, ErrLowMemory, ErrFetching| EM[embed]
+    E --> EM
     E --> S
     S --> V[vecdb]
 ```
 
-| Who | How |
-|---|---|
-| [internal/app](../internal/app/README.md) | calls `tools.Register(server, engine, config, version, startedAt)` once at start-up |
+[internal/app](../internal/app/README.md) calls `tools.Register` once at
+start-up. Everything that touches a workspace goes through
+[engine](../engine/README.md), with these exceptions:
 
-| Calls | Why |
-|---|---|
-| [engine](../engine/README.md) | resolves and validates the workspace root, checks readiness, embeds the query and searches, scrolls, reads the index status, queues index runs and file purges, writes the IDE rules |
-| [store](../store/README.md) | `Filter` and `Hit` types, `MaxScroll` |
-| [parser](../parser/README.md) | parses files on the fly (`rag_read_file_context`, the not-indexed search fallback), normalizes qualified names, lists the registered languages |
-| [index](../index/README.md) | the skip rules of its own walk (`Skip`, `Secret`, `GitIgnored`, `IsLinkedWorktree`), the per-root state (`LoadState`, `ReadStatus`, `Running`) |
-| [internal/update](../internal/update/README.md) | `Latest` (the cached release check), `Less` (version order), `Source` (the release URL of this version) |
-| [internal/config](../internal/config/README.md) | `Config` (exclude patterns, `auto_create_ide_rules`, `min_free_memory_mb`) |
+- [parser](../parser/README.md) parses a file on the spot in
+  `rag_read_file_context` and in the search fallback.
+- [index](../index/README.md) lends its skip rules, so that the text search and
+  the fallback see the same files as the index. It also gives the saved state
+  of a root.
+- [embed](../embed/README.md) reports the embedder state for `rag_server_info`.
+
+From [internal/config](../internal/config/README.md) the package reads
+`exclude_patterns`, `auto_create_ide_rules` and `embed_max_tokens`.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| [`tools.go`](tools.go) | package doc, `Response`, `IndexInfo`, `Register` and the tool table; shared helpers: `reply` (an `ok` answer during a run is `indexing`), `answer`, `fail`, `indexInfo`, `resolveRoot`, `open`, `notIndexed`, `storeErr`, `insideRoot`, `live`, `within` (the case-folding root comparison of `insideRoot`), `readLines`, `capLines`, `isTestFile` |
-| [`search.go`](search.go) | `rag_search`: `SearchInput`, `SearchHit`, exact plus semantic search, the bounded not-indexed fallback, `nameScore`, `rank`, `isIdentifier`, `kinds` (validates the kinds filter) |
-| [`grep.go`](grep.go) | the text search run beside the index lookup: `GrepHit`, `startGrep`, `grepRun.add`/`stop`, `grep` (see "The `grep` lines") |
-| [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`: `twinKey`/`twinOf`/`mergeTwins` (one entry per qualified name, file and callable or not, never for doc chunks or routes, used by every tool), `resolveSymbol` (one symbol, twins merged, an equal qualified name before suffix matches, or an `ambiguous` answer), `referrers`, `vueDefault`/`vueTags` (a Vue component's `default` symbol and its tags with no import), `keepWithin` (one limit for distinct direct and via callers), `viaInterfaces` (`phpVia`, `goVia`, and `inheritors`, the down walk both share), `exactRel` (by_name or not), `ambiguousByName`, the hierarchy `walker` (`walk` level by level, `next`), `writeTree` |
-| [`exports.go`](exports.go) | `rag_list_package_exports`: `ExportsInput`, `Export`, `moduleSymbols`, `shortModule` for short package names, `dirModules` for a directory or a source file of the workspace |
-| [`readfile.go`](readfile.go) | `rag_read_file_context`: `ReadInput`, `Outline`, line ranges (`lineRange` streams a file over 8 MiB and returns its first 8 KiB for the binary check), outline, one symbol; line and signature clipping |
-| [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info`: `IndexInput`, `Update`, `KnownRoot`, `embedderStatus`, the release check (through `update.Latest`), `knownRoots` |
+| [`tools.go`](tools.go) | `Register`, the response types, workspace resolution, and the helpers every handler uses |
+| [`search.go`](search.go) | `rag_search`, ranking, and the fallback for a workspace with no index |
+| [`grep.go`](grep.go) | the text search that runs beside an index lookup |
+| [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
+| [`exports.go`](exports.go) | `rag_list_package_exports` |
+| [`readfile.go`](readfile.go) | `rag_read_file_context` |
+| [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info` |
 
-Tests:
+`tools_test.go` holds the test harness, described under [Testing](#testing).
+These test files have names that do not say enough:
 
 | File | What it covers |
 |---|---|
-| [`grep_walk_test.go`](grep_walk_test.go) | the grep file cap counts only files git keeps; an unreadable directory does not end the walk; a word without diacritics finds the text written with them, and the reverse; a file with a NUL byte past its first 8 KiB is searched; a qualified name with a wrong owner lists the symbols of its last name (`match: "name"`). |
-| [`grep_marks_test.go`](grep_marks_test.go) | a symbol made only of combining marks finds no line. |
-| [`go_interface_test.go`](go_interface_test.go) | with the real Go analyzer, `sqlRepo.Find` lists `UseParam`'s `r.Find()` (`r Repo`) via `Repo` in `rag_find_usages` and the incoming hierarchy, also after a files run of the implementation alone; `Repo.Find` lists it without via; a type missing one of the interface's methods gets nothing; two implementations of `Store` both list `Run` via `Store`, with no unresolved relations, and `Run`'s outgoing hierarchy shows `Store.Save`; a method promoted from an embedded struct completes the method set (`BaseTask.Name` and `SessionTask.Execute` via `Task`); an embedded method overridden by the embedder gets no via; a call matched by name alone stays `by_name` without via; gotify's `a.DB.CreateApplication()` through a field typed `ApplicationDatabase` is a via usage of `GormDatabase.CreateApplication` (another package), with no unresolved relations although a handler and a test fake share the name.; `rag_list_package_exports` lists a Go interface's methods as signatures in the `methods` of the interface row, not as rows, also with `kinds: ["interface"]`, and as `method` rows with `kinds: ["method"]` (`TestExportsListGoInterfaceMethodsOnTheInterface`); `rag_find_usages` of a Go interface lists the types that implement it, promoted and embedded methods included, not one with another signature or with an unexported method of another package (`TestUsagesOfGoInterfaceListItsImplementers`, `TestGoShape`); the "not in the text" note names the directory searched (`TestGrepNoteNamesTheDirectory`). |
-| [`go_routes_test.go`](go_routes_test.go) | with the real Go analyzer, an Echo route is found by `rag_search` with `kinds: ["route"]` and is a usage of its handler; the function registering the route `/` (`routes.Load./`) is the one symbol named `routes.Load` in `rag_find_usages`, `rag_call_hierarchy` and `rag_search` (one `exact` hit), a function `users` is not confused with the route `/users`, and `/users` is still found by its path; `GET /users` and `DELETE /users` of one function are two exports and two search hits, an `ambiguous` lookup without the `file_path` advice, and only the GET route calls `ListUsers`. |
-| [`go_value_use_test.go`](go_value_use_test.go) | with the real Go analyzer, `rag_find_usages firmaJSON` counts `mux.HandleFunc(p, s.firmaJSON)` in `main.go` for a method declared in another file of the package; `s.T()` of `struct{ suite.Suite }` is no usage of a workspace `CustomTime.T`, after a full run and after a files run of the caller alone. |
-| [`js_browser_test.go`](js_browser_test.go) | with the real JavaScript and HTML analyzers, `rag_find_usages resolveError` of a function declared inside an IIFE lists the call from another script's ready callback and the `onclick` handler of a template; a helper inside the `describe` of a Jest file without imports is no symbol; `onclick="save()"` is no usage of a class method `Cart.save` nor of an ES module function; after `window.resolveError = handleResolve`, `onclick="resolveError(1)"` is a usage of the global `resolveError`, which is one of `handleResolve`; `<StatusCard />` is a usage of `src/StatusCard.default` of a `<script setup>` without top-level statements; `onclick` calls of a global two scripts declare are in `ambiguous_by_name` of each, not of a module function of that name. |
-| [`js_object_members_test.go`](js_object_members_test.go) | with the real JavaScript analyzer, `rag_find_usages getToken` counts `JwtService.getToken()` calls through `export default { getToken }` in each importer. |
-| [`laravel_test.go`](laravel_test.go) | with the real PHP analyzer, `rag_find_usages` of a controller action lists the route naming it by `'uses' => 'C@m'` inside a namespaced, prefixed group, and not the same action of another controller; `rag_find_usages users.show` lists the controller method returning `view('users.show')` as an exact `imports`; `rag_find_usages` of a model lists the relation method naming it as `belongsTo('App\Lawyer')` and of a listener the event provider's `$listen` property; `$this->mailer->send()` on a property assigned from a typed constructor parameter is an exact usage of that service's `send` only; a route registered inside a method (`App\Providers.map./`) does not make the method `map` ambiguous, and `/about` registered there is found by its path; a property `$items` and a method `items()` of one class: `rag_find_usages` by qualified name or by name picks the method and lists `$cart->items()` as its exact usage; a named route lists `redirect()->route('users.index')` in a controller and `route('users.index')` in a Blade view (`TestUsagesOfNamedLaravelRoute`). |
-| [`lookup_test.go`](lookup_test.go) | usages, hierarchy and exports answer at once from the index with the embedder down, short of memory or still loading (also during a model change) while `rag_search` reports it; without an index they say `not_indexed`; a failing store is named as the store; `rag_search` answers at once, with a retry message, while the model downloads (the index run keeps waiting), also when only the query embed meets the download. |
-| [`roots_test.go`](roots_test.go) | an empty `workspace_root` from a client without the `roots` capability is answered at once, `roots/list` is not sent; a client root `file://<host>/path` is refused outside Windows (naming the URI), `file://localhost/` is local. |
-| [`agent_surface_test.go`](agent_surface_test.go) | what an agent reads: no repeated fields in a search answer, name hits before better scored neighbours, few neighbours next to text lines, the messages for a `path_prefix` without indexed files, for more symbols than `limit` and for a name outside the parsed files, `symbol` winning over a line range, relations listed once |
-| [`tools_test.go`](tools_test.go) | an MCP client and server over in-memory transports with a real engine on `store.NewMemory()`, `embed.Fake` and a fake `.fk` analyzer. Missing and bad roots, the root taken from client roots, every tool, the not-indexed and during-recreate fallbacks, dependency down, tool schemas, helpers, fallback skip rules, edits and deletes keeping results right, no Qdrant left in `rag_server_info`, same-name variants, lookup by declared name with `file_path` as a hard filter, `by_name` usages and hierarchy nodes, the live state of a root being indexed in `rag_server_info`, the last run's error kept after a restart, a deleted root reported as `missing`, overloads and get/set pairs resolved as one symbol, twins as one hierarchy node (both directions, every depth), one export (and count) and one search hit, `ambiguous_by_name` not counting calls that name another symbol's qualified name, the module spelling of a barrel file in `rag_list_package_exports`, an equal qualified name winning over suffix matches, a code symbol winning over a doc chunk of the same name, the no-exact-match message of an identifier query (and its not-indexed-yet variant during a run), a filtered miss during a run named by its filters when the index has the name outside them, the message of a filtered search with no hit, a qualified call bound by name only marked `by_name`, short directory names and file paths in `rag_list_package_exports` with one module per file (`.fkm` analyzer), the export-less file message, an unreadable directory reported as such, an excluded directory and file reported as not indexed, the zero-usage note not claiming imports, an unused object constant naming its called members, the text search beside the index (whole word, hidden directories skipped, none when the index knows the name, the 20-line cut), `indexing` (not `ok`, not the fallback) while a run goes over an existing index, `kinds` validation and the no-such-kinds message, `limit` respected exactly with `truncated` in usages and the hierarchy, a binary file with an unknown extension not dumped, also for a line range, a saved run warning shown as `index.warning` and in the `rag_server_info` root entry |
-| [`vue_auto_import_test.go`](vue_auto_import_test.go) | with the real JavaScript analyzer, a Vue component used by tag with no import (Nuxt auto-import) and by an importer: `rag_find_usages` and incoming `rag_call_hierarchy` (by the component's name and by its `default` symbol) list both parents, the tag with no import marked `by_name`; a recursive component uses itself once |
-| [`vue_limit_test.go`](vue_limit_test.go) | when the importers of a Vue component exactly fill `limit`, a parent using it by tag with no import is not dropped silently: `rag_find_usages` and incoming `rag_call_hierarchy` mark the answer truncated |
-| [`size_test.go`](size_test.go) | the size cap on `rag_search` content and its message; `<`, `>` and `&` stay literal in the answers |
-| [`zz_verify_test.go`](zz_verify_test.go) | verification tests: short package names past the scroll cap, call-hierarchy cycles and the node cap, cancelled contexts, stalled `rag_server_info` endpoints, read-file edge cases (degenerate files, symlink out of the root, ranges, minified files, long lines, secrets), the 200-file fallback cap, multi-byte usage line cut, compact/full output and path boost, the 24 h update cache, a second index call while running, huge limits, `total_lines` and negative line numbers, the breadth-first node cap, a line range of a file over 8 MiB, exports of a workspace directory and `res://` paths, a Godot scene node not making its class ambiguous, the note on zero usages of a constant |
-| [`usages_test.go`](usages_test.go) | `rag_find_usages` `limit` counts live callers: deleted caller files do not shrink the answer below `limit` nor clear `truncated`; usages, incoming hierarchy nodes and `ambiguous_by_name` stay in the symbol's language, while an `html` caller (`.fkh` analyzer) is still a usage; 1000 callers in another language do not mark one real usage `truncated`, and deleted callers filling the store scroll give the grep advice, not "raise limit"; a getter's candidate id selects the merged getter/setter with the outgoing calls of both |
-| [`readfile_test.go`](readfile_test.go) | a line range of a binary file over 8 MiB returns no lines (the first 8 KiB are checked although the file is streamed) |
-| [`source_files_test.go`](source_files_test.go) | the not-indexed fallback and the text search skip a non-hidden `RAGCODE_HOME` inside the root, and find nothing under a `path_prefix` in an excluded, hidden or linked-worktree directory |
-| [`inside_root_test.go`](inside_root_test.go) | `within`: with case folding (Windows) a path differing from the root only in case is inside it and gets the root's spelling; without it, outside; a sibling sharing the root's name prefix is never inside |
-| [`junction_windows_test.go`](junction_windows_test.go) | (Windows only) a file reached through an NTFS junction inside the root that points outside it is refused by `insideRoot` |
-| [`fifo_unix_test.go`](fifo_unix_test.go) | the not-indexed fallback keeps the index skip rules: no symlink out of the root, no fifo, no secret file (Unix only) |
-| [`index_unix_test.go`](index_unix_test.go) | (`//go:build unix`) a known root with no `ended_at` is `interrupted` only when nobody holds its lock |
+| [`agent_surface_test.go`](agent_surface_test.go) | what the agent reads: no repeated fields, order of hits, wording of messages |
+| [`lookup_test.go`](lookup_test.go) | the lookup tools answer while the embedder is down, loading or downloading |
+| [`zz_verify_test.go`](zz_verify_test.go) | edge cases of all tools: caps, cycles, cancelled requests, degenerate files |
+| [`fifo_unix_test.go`](fifo_unix_test.go), [`index_unix_test.go`](index_unix_test.go) | Unix only: skip rules of the fallback, detection of an interrupted run |
+| [`junction_windows_test.go`](junction_windows_test.go) | Windows only: a junction that leaves the root is refused |
 
 ## The response
 
-```go
-type Response struct {
-    Status  string     `json:"status"`
-    Message string     `json:"message,omitempty"`
-    Data    any        `json:"data,omitempty"`
-    Index   *IndexInfo `json:"index,omitempty"`
-}
-
-type IndexInfo struct {
-    State  string `json:"state"`
-    Done   int    `json:"done"`
-    Total  int    `json:"total"`
-    Branch string `json:"branch,omitempty"`
-    Age    string `json:"age,omitempty"`   // time since the last finished run
-    Error  string `json:"error,omitempty"`
-    Watch  string `json:"watch,omitempty"` // set when this root is not watched
-}
-```
+`Response` and `IndexInfo` in `tools.go` define the JSON. `data` depends on the
+tool and `index` describes the state of the workspace index. Empty fields are
+left out. `<`, `>` and `&` are not escaped, because an agent pays for every
+character.
 
 ### Status values
 
 | `status` | Returned by | Meaning |
 |---|---|---|
-| `ok` | every tool | the answer is in `data`. A lookup that finds nothing is still `ok`, with a message such as `no indexed symbol named "X"; try rag_search` |
-| `not_indexed` | search, usages, hierarchy, exports | the workspace has no index yet. `rag_search` still returns fallback results |
-| `indexing` | the same tools, and `rag_index_workspace` | an index run is running or queued; for `rag_index_workspace` it means "run queued". An answer that would be `ok` becomes `indexing`, keeps its `data` and adds `index run in progress: results may be incomplete until it ends` to the message (`rag_read_file_context` parses on the spot and stays `ok`) |
-| `low_memory` | `rag_search` | the machine has less free memory than `min_free_memory_mb` and the embedding server has to be started; the message gives the free and the needed megabytes. Nothing is run until memory is freed |
-| `dependency_down` | every tool except `rag_read_file_context`, `rag_index_workspace` and `rag_server_info` | for `rag_search`, the embedder or the index store cannot be used; the message says what to do (for the embedder, to see its state in `rag_server_info`; while the embedding model is being downloaded, to retry in a few minutes, and the download keeps running). For `rag_find_usages`, `rag_call_hierarchy` and `rag_list_package_exports` only the index store, named as such: they never use the embedder |
-| `ambiguous` | `rag_find_usages`, `rag_call_hierarchy` | several symbols match; `data.candidates` lists them |
+| `ok` | every tool except `rag_index_workspace` | The answer is in `data`. A lookup that finds nothing is also `ok`, and `message` says what to try next. |
+| `not_indexed` | search, usages, hierarchy, exports | The workspace has no index yet. `rag_search` still returns fallback results. |
+| `indexing` | the same tools, and `rag_index_workspace` | A run is queued or in progress. |
+| `low_memory` | `rag_search` | The embedding server is not running and there is too little free memory to start it. The message gives the free and the needed amount. |
+| `dependency_down` | search, usages, hierarchy, exports | The embedder or the index store cannot be used. |
+| `ambiguous` | usages, hierarchy | Several symbols match. `data.candidates` lists them. |
 
-Input errors (empty query, bad mode, unknown `kinds` value, path outside the
-root, missing root, cancelled request) are **tool errors**: `IsError` is set and the content is a
-plain sentence, not JSON.
+During an index run, an answer from the index that would be `ok` becomes
+`indexing`. It keeps its `data`, and the message adds that the results may be
+incomplete. `rag_read_file_context` stays `ok`, since it does not read the
+index.
 
-When the installed binary this server started from was replaced (an
-automatic update or a reinstall), every JSON answer's `message` ends with
-`RagCode was updated on disk: restart this MCP server to use the new version
-(Claude Code: /mcp, then reconnect ragcode)` (`update.RestartNote`, see
-[internal/update](../internal/update/README.md)).
+Only `rag_search` can report `low_memory` or a problem with the embedder. For
+the other three lookup tools `dependency_down` always means the index store.
+
+Bad input is a tool error, not a status. That covers an empty query, an unknown
+mode, kind or language, a missing root, and a path outside the root. A
+cancelled request is a tool error too.
+
+If the installed binary was replaced while this server was running, every JSON
+answer ends its message with a request to restart the server
+([internal/update](../internal/update/README.md#automatic-update)).
 
 ### The `index` block
 
-Every answer tied to a workspace carries `index`:
+Every JSON answer about a workspace carries `index`:
 
 | `index.state` | When |
 |---|---|
-| `indexing` | a run is in progress, in this server or in another process on the same root |
+| `indexing` | a run is in progress, in this server or in another process |
 | `queued` | a run is waiting |
 | `not_indexed` | no run has ever recorded a phase |
-| otherwise | the last recorded phase from the engine status, e.g. `done`, `failed` or `interrupted` |
+| anything else | the last recorded phase, such as `done`, `failed` or `interrupted` |
 
-`done` and `total` count the files of a run that is not finished; a `done`
-state carries neither.
+The other fields appear only when they have something to say:
 
-When the state is `failed` or `interrupted` and the tool set no message, the
-message becomes `last index run <state> (<error>); run rag_index_workspace
-to retry`. After a restart the error comes from the saved
-index status; with none, the parentheses are left out.
+- `done` and `total` count the files of the run. They are left out once the
+  state is `done`.
+- `branch` is the git branch of the run, and `age` the time since the last
+  finished run.
+- `error` is the error of the last run. After a restart it comes from the saved
+  status.
+- `watch` says that edits are not picked up automatically and why: the watcher
+  did not start, or the file system reports no changes. It then asks for
+  `rag_index_workspace` after editing. It stays absent when `watch_enabled` or
+  `auto_index` is off, although edits are not picked up then either.
+- `warning` says that the last run did less than it was asked. Either git
+  refused the repository, so `.gitignore` was not applied, or some files were
+  locked by another process.
 
-`index.watch` is present only when edits to the root are not indexed
-automatically: `off (<reason>): run rag_index_workspace after editing files`.
-The reason is the watcher's start error (a `\\wsl.localhost` root opened by
-the Windows server) or `the 9p file system reports no changes` (a Windows
-drive under `/mnt` in WSL).
-
-`index.warning` is present when the last run went on with less than asked,
-from the saved index status: `git refused the repository (dubious
-ownership): .gitignore rules are not applied` (the server runs as another
-user than the repository owner), so git-ignored files are in the index; or
-`N file(s) locked by another process were not read (<path>); their symbols
-may be out of date until they are indexed again` (Windows: a file held by an
-antivirus scan or a sync client during the run, retried by the engine).
+When the state is `failed` or `interrupted` and the tool has no message of its
+own, the message reports the failed run and suggests `rag_index_workspace`.
 
 ### The `grep` lines
 
-`rag_search` (for an identifier query), `rag_find_usages` and
-`rag_call_hierarchy` start a text search of the source files beside the index
-lookup (`grep.go`, `startGrep`). It looks for the last segment of the name
-(`pkg.Foo` -> `Foo`, `Foo::$bar` -> `$bar`; the whole name when that segment does not start with a letter, `_` or `$`: `model-v3.1`) as a whole word, case-sensitive and without regard to diacritics on
-either side (`Salveaza` finds `Salvează` and the reverse; Latin letters only, `unaccent`),
-in the files an analyzer handles (not one with a NUL byte in its first 8 KiB, binary to the index too), by the
-index skip rules (`sourceFiles`, shared with the not-indexed fallback: no hidden,
-excluded or linked-worktree directory, not RagCode's own home), under
-`path_prefix` when `rag_search` has one (nothing when that directory is itself one the index skips). It is bounded by work, not by a
-clock: 5000 files (counted after git dropped the ignored ones) or 20 lines,
-so a slow disk only takes longer; the request being cancelled ends it. Files
-are read in parallel (GOMAXPROCS at a time) and the lines are joined in file
-order; an unreadable directory is skipped, the walk goes on. On 9p
-(`\\wsl.localhost`, `/mnt/c`) every call still pays one open per file.
+The index has no symbol for a struct field, a local variable or a file that is
+not indexed yet. To cover those names, `rag_search` (with an identifier as the
+query), `rag_find_usages` and `rag_call_hierarchy` start a plain text search
+next to every index lookup.
 
-The search is cancelled when the index knows the name. Otherwise (no symbol
-of that name, or a symbol with zero usages) `data` gains
-`grep: [{file_path, line, text, match: "grep"}]` and `grep_truncated`
-(true when it stopped early), and the message says how many lines were found
-and that they do not come from the index. When it stopped early with
-no line yet (a cancelled request, a tree over the file cap), `grep` is empty, `grep_truncated` is
-true and the message says the search was cut short, not that the name is absent. When it read all of them and found nothing, the message
-says the name is not in the parsed file types either (naming the directory when `path_prefix` limited the search) and lists the languages, so the agent greps the other files. This covers what the index has no
-symbol for: struct fields, locals, object members used by name, files not
-indexed yet.
+The lines are used only when the index has no answer:
+
+- in `rag_search`, when no symbol has the name;
+- in `rag_find_usages`, when no symbol has the name or the symbol has no usages;
+- in `rag_call_hierarchy`, when no symbol has the name.
+
+`data` then gains `grep`, a list of `{file_path, line, text, match: "grep"}`,
+and `grep_truncated`. The message says how many lines were found and that they
+are not from the index. If the search read everything and found nothing, the
+message lists the languages it covered, so the agent knows to grep other files.
+If it was cut short before finding anything, `grep` is an empty list and the
+message says that the name may still exist.
+
+How the text is matched:
+
+- The word is the last segment of the name: `Foo` for `pkg.Foo`. If that
+  segment does not start with a letter, `_` or `$`, the whole name is used, so
+  `model-v3.1` is not a search for `1`.
+- It must match as a whole word, with the same case.
+- Latin diacritics are ignored on both sides. `cafe` finds `café` and the
+  reverse.
+
+The search reads the files the index would read, chosen by the
+[skip rules](../index/README.md#walk-and-skip-rules). In `rag_search` it stays under
+`path_prefix`, but it ignores `language` and `kinds`. A `path_prefix` that the
+index itself skips, such as a hidden directory, gives no lines. The search stops
+after 20 lines, after 5000 files or when the request is cancelled. It has no
+time limit, so a slow disk only makes it slower. Expect that on
+`\\wsl.localhost` and `/mnt/c`, where opening each file is expensive.
 
 ## Workspace root resolution
 
@@ -199,144 +184,109 @@ flowchart TD
     V -->|rejected| E3[tool error with the reason]
 ```
 
-1. A non-empty `workspace_root` is used as given.
-2. An empty one falls back to the client's `roots/list`, but only when the
-   client declared the `roots` capability at initialize (otherwise the
-   missing-root error comes at once, nothing is asked; an unanswered
-   `roots/list` waits until the client cancels the call) and lists
-   **exactly one** root and it is a `file://` URI (on Windows,
-   `/c:/x` becomes `c:/x`). A URI with a host other than `localhost`
-   (`file://wsl.localhost/Ubuntu/x`) is the UNC path `\\wsl.localhost\Ubuntu\x`
-   on Windows; elsewhere it names another machine and is a tool error that
-   names the URI and asks for `workspace_root`.
-3. [engine](../engine/README.md) then validates it and resolves symlinks. It
-   rejects a root that is empty, not absolute, missing, not a directory, a
-   filesystem root (also `/mnt` and a drive mount `/mnt/c` in WSL), the home
-   directory or a parent of it (also the Windows user home
-   `/mnt/c/Users/<name>` in WSL), the temp directory,
-   under `/proc`, `/sys` or `/dev`, exactly one of the broad system directories
-   (`/etc`, `/usr`, `/var`, ...; list in the engine README), a Windows system
-   directory (`%SystemRoot%` and below, exactly `%ProgramFiles%`,
-   `%ProgramFiles(x86)%`, `%ProgramData%`; also under `/mnt/<drive>` in WSL), or outside
-   `allowed_workspace_paths` when that is set.
-4. A root no server has opened before is also refused when it does not look
-   like the top of one project (a subdirectory of a git repository or of a
-   known root, or a directory without a project file that holds several
-   projects): the tool error names the candidates and tells the model to
-   ask the user, then to call again with the chosen path, or with
-   `rag_index_workspace` `confirm: true` for exactly this directory (engine
-   README, root validation).
+An empty `workspace_root` falls back to the client's own roots, but only when
+the client lists exactly one. The client is not asked unless it declared the
+`roots` capability: one that did not declare it may never reply, and the call
+would hang.
 
-Resolving a root through `engine.Workspace` also registers it: the first call
-for a root adds it to `~/.ragcode/roots.json` and, when `watch_enabled` and
-`auto_index` are both on, starts its file watcher. This happens for every
-tool that takes a root, `rag_read_file_context` included.
+A `file://` URI with a host other than `localhost` is a UNC path on Windows
+(`file://wsl.localhost/Ubuntu/x` is `\\wsl.localhost\Ubuntu\x`). On other
+systems it names another machine and is refused.
 
-After the root is resolved, `rag_search` calls `open`, which also runs
-`Workspace.Ready`: when the embedder or the store is unavailable the answer is
-`dependency_down` (`low_memory` for too little memory); while the embedding
-model is being downloaded `Ready` does not wait for it and the answer is at
-once `dependency_down` with a message to retry shortly. A missing index is let
-through so the tool can answer `not_indexed` (or fall back).
-`rag_find_usages`, `rag_call_hierarchy` and `rag_list_package_exports` embed
-nothing and call `openLookup`, which only resolves the root: they read the index
-on disk and answer while the runtime downloads, the model loads, memory is low
-or the embedder is down, also during a re-embed (then `indexing`, the results
-may be incomplete). `rag_read_file_context`, `rag_index_workspace` (it only
-queues a run) and `rag_server_info` call neither. With `auto_index` on (the default), a store call that finds the
-collection missing, or built with another embedding model, also queues an
-index run, so the next answers report `indexing` without an explicit
-`rag_index_workspace`.
+The engine then validates the root. It refuses system directories, the home
+directory and other unsuitable places. It also refuses a new root that does not
+look like the top of one project, and names candidates so the model can ask the
+user. The rules are in [Workspaces and root
+validation](../engine/README.md#workspaces-and-root-validation).
 
-Paths inside the workspace (`file_path`, `path_prefix`, a directory passed
-as `package`) may be absolute, relative to the root, or start with Godot's
-`res://` (relative to the root). `insideRoot` cleans them, follows symlinks and refuses
-anything that ends up outside the root. On Windows the comparison ignores case
-(`within`), so `c:\proj\x` is inside the root `C:\proj` even when `x` does not
-exist, and the path is given back with the root's spelling. NTFS junctions
-(`mklink /J`) are followed like symlinks: Go 1.23+ resolves them in
-`filepath.EvalSymlinks` only with `godebug winsymlink=0`, which `go.mod` sets
-for the binaries and tests, so `linkout\outside.go` through a junction to a
-directory outside the root is refused.
+Resolving a root has a side effect. The first call registers it in `roots.json`
+and may start its file watcher. This is true for every tool that takes a root,
+including `rag_read_file_context`.
 
-**Deleted files.** `live` drops every hit whose file no longer exists on disk
-(deleted with the watcher off, while the server was down, or within the
-debounce) and queues those files for purge from the index.
+What a handler does next depends on what it needs:
+
+- `rag_search` calls `open`, which also checks the embedder and the store. A
+  model being downloaded gives `dependency_down` at once, with advice to retry
+  in a few minutes. If the model only has to be loaded, the call waits for it.
+- Usages, hierarchy and exports call `openLookup`. They embed nothing, so they
+  answer while the embedder is missing, loading or down.
+- `rag_read_file_context` and `rag_index_workspace` only resolve the root.
+
+With `auto_index` on, a query that finds no index also queues the first run.
+The next answers then report `indexing`.
+
+For paths inside the workspace, `insideRoot` accepts absolute paths, paths
+relative to the root, and Godot's `res://`. It follows symlinks and NTFS
+junctions and refuses whatever ends up outside the root. On Windows the
+comparison ignores case, and the result takes the root's spelling. Junctions are
+resolved only because `go.mod` sets `godebug winsymlink=0`; do not remove that
+line.
+
+The index can still hold a file that is gone from disk, because the watcher was
+off or has not caught up. `live` drops such hits and queues the files for removal
+from the index.
 
 ## The tools
 
+The input tables leave out `workspace_root`. JSON field names match the `json`
+tags of the input and output structs.
+
 ### `rag_search`
 
-Searches the indexed code: exact match by (qualified) name when the query
-looks like an identifier, semantic search otherwise.
+Finds code by name or by meaning.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `query` | string, required | an identifier or qualified name, or a natural-language description |
+| `query` | string, required | an identifier, a qualified name or a description |
 | `limit` | int | default 10, at most 100 |
 | `file_path` | string | the file being edited; results near it rank higher |
-| `language` | string | only this language, as `rag_server_info` lists them (`go`, `python`, `php`, `javascript` for JS/TS/Vue, ...); any other is an input error |
-| `path_prefix` | string | only files under this directory; a file is an error (pass its directory) |
-| `kinds` | []string | only these kinds: `function`, `method`, `class`, `interface`, `type`, `variable`, `constant`, `route`, `hook`, `template`, `scene`, `chunk`; any other value is an input error listing them |
-| `full` | bool | always include the symbol content |
+| `language` | string | one language, named as in `rag_server_info`; TypeScript and Vue are `javascript` |
+| `path_prefix` | string | only files under this directory; a file is an error |
+| `kinds` | []string | `function`, `method`, `class`, `interface`, `type`, `variable`, `constant`, `route`, `hook`, `template`, `scene`, `chunk` |
+| `full` | bool | always include the content |
 
-How it works:
+First comes the lookup by name. It runs when the query looks like an identifier:
+no spaces, at least one letter, and only letters, digits and `_ . : / \ $ -`. A
+symbol matches when its qualified name equals the query or ends with it, or when
+its own name is the query. The last test is needed for JavaScript default
+exports, which are qualified `<module>.default`. These hits get score 1 and
+`match: "exact"`.
 
-1. **Exact.** When the query has no whitespace, only letters, digits and
-   `_ . : / \ $ -`, and at least one letter, it scrolls up to 20 symbols (one
-   more than `limit` when that is larger) whose
-   normalized qualified name equals the query or ends with `.query`, plus,
-   for a plain name, up to 20 named the query (a JS default export is named
-   after its declaration but qualified `<module>.default`). They get score 1
-   and `match: "exact"`. Twins (same qualified name and file, as in
-   `rag_find_usages`) are one hit, here and in the semantic step. With no
-   exact hit the message says `no symbol named "<query>"` (struct fields
-   and locals are not symbols), so semantic neighbours
-   are not taken for that name; with `language`, `path_prefix` or `kinds` set
-   it says instead that no symbol of that name matches them (the name may
-   exist outside the filters). While a run is indexing or queued it says
-   instead that the name may be in a file not indexed yet (grep finds it now), unless the index
-   already has the name outside the filters given: then the filters stay the reason. A search with `language`, `path_prefix` or
-   `kinds` that finds nothing says the filters left nothing; under a
-   `path_prefix` with no indexed file it says that, and to use grep there. More
-   symbols of the name than `limit` are announced in the message.
-   A qualified query with no exact match is then looked up by its last
-   segment alone (`Base.Data` -> `Data`): the caller guessed the owner. The
-   symbols of that name come first with `match: "name"`, score 1, and the
-   message says `no symbol named "Base.Data"; 2 symbols are named "Data"
-   under another owner`; no text search is added then.
-2. **Semantic.** The query is embedded and the `2 × limit` nearest symbols
-   are fetched; those scoring at least 0.55 and not already found are added
-   with `match: "semantic"`. For a name that is no symbol but that the text
-   search finds (see "The `grep` lines"), at most 3 are listed (`nearLimit`):
-   the lines are the answer.
-3. **Rank.** With `file_path`, a hit in the same directory is scored ×1.15,
-   one in the same top-level directory ×1.05, and a test file ×0.9 when the
-   current file is not a test. Hits of the name asked for (`exact`, `name`)
-   come first, then the others; each group is sorted by score, then qualified
-   name, and the list is cut to `limit`.
-4. **Trim.** With more than 4 results, `content` is dropped unless
-   `full=true`; otherwise it is capped at 200 lines of 2,000 bytes each and
-   40,000 bytes for the whole answer (`contentBudget`): clients refuse a larger
-   answer whole. A result whose content does not fit comes without it, and
-   `message` says how many did.
+If a qualified name matches nothing, the caller probably guessed the owner
+wrong. The last segment is then looked up alone, and its hits get
+`match: "name"`. For `Base.Data` that finds every symbol called `Data`.
 
-**Not indexed yet.** When the collection is missing or was built with
-another embedding model, or the search finds
-nothing while an index run is in progress or queued and the collection is
-still empty (a first run, a recreate or a model change refilling it), the tool
-parses up to 200 files under the root (or
-`path_prefix`; the file cap bounds it, not a clock), applying the index skip rules, and scores
-symbols by name: exact name 1.0, qualified suffix 0.9, substring 0.7,
-otherwise 0.6 × the share of query words of 3 letters or more found in the name. These hits have
-`match: "fallback"` and the status is `not_indexed` or `indexing`.
+Then comes the search by meaning. The query is embedded and the `2 × limit`
+nearest symbols are fetched. Those with a score of at least 0.55 are added as
+`match: "semantic"`. When the name is unknown to the index but the text search
+found lines, at most 3 hits are returned, because the lines are the real answer.
 
-Output `data`: `{results: [SearchHit]}`; each `SearchHit` has
-`qualified_name, name?, kind, file_path, start_line, end_line, signature?,
-score, match, content?`. What the agent already has is not repeated: `name` is
-there only when `qualified_name` does not end with it, `signature` only when
-`content` does not hold it.
+Ranking uses `file_path` when it is given. A hit in the same directory gets its
+score multiplied by 1.15, and one in the same top-level directory by 1.05. A hit
+in a test file is multiplied by 0.9, unless `file_path` is a test too. Scores
+can therefore exceed 1. With or without `file_path`, hits by name always come
+before semantic ones, whatever their score.
+
+Last, the answer is trimmed. With more than 4 results the content is left out,
+unless `full` is set. Two caps apply in every case, also with `full`: 200 lines
+of at most 2,000 bytes per result, and 40,000 bytes of content per answer.
+Clients refuse a larger answer as a whole. The message says how many results
+lost their content.
+
+When nothing has the name, the message says so, so that semantic neighbours are
+not mistaken for it. It also separates a name excluded by the filters from one
+that may sit in a file not indexed yet.
+
+Without an index, the tool parses up to 200 files under the root or
+`path_prefix` and scores their symbols by name. An exact name scores 1.0, a
+qualified suffix 0.9 and a substring 0.7. Otherwise the score is 0.6 times the
+share of query words found in the name; words under 3 bytes do not count. These
+hits have `match: "fallback"`, and the status is `not_indexed` or `indexing`.
+The same happens when the index was built with another embedding model, and while
+a run fills an index that is still empty.
+
+`data` is `{results: [...]}`. A result has `name` only when `qualified_name`
+does not end with it, and `signature` only when `content` does not contain it.
 
 ```json
 {"name": "rag_search", "arguments": {
@@ -349,150 +299,14 @@ there only when `qualified_name` does not end with it, `signature` only when
 
 ### `rag_find_usages`
 
-Every indexed reference to a symbol (calls, extends, implements, uses),
-grouped by file, with the referencing symbol and the line; for a Go interface
-also the types that implement it. It needs the index
-but not the embedder.
+Lists the indexed references to a symbol, grouped by file, with the source line
+of each.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `symbol` | string, required | name or qualified name, e.g. `User.find` or `App\Models\User::find`, or the `id` of a candidate from an `ambiguous` answer (the only way to pick one of several routes of one URI in one file) |
-| `file_path` | string | the file that defines the symbol, to pick it when several share the name |
-| `limit` | int | maximum referencing symbols, default 100, at most 999 (one store scroll); when it cut, `data.truncated` is `true` and the message says to raise it, or, at 999, to grep the name for the rest; callers in files deleted from disk are not counted (the store is scrolled again up to its cap when they took rows), and when they still fill that scroll the answer is `truncated` with fewer than `limit` callers and the message says to grep, not to raise `limit` |
-
-A Vue component's name resolves to the `template` symbol of its `.vue`
-file; its usages (`import X from './X.vue'`, `<X />`) are those of the file's
-`default` symbol, so `rag_find_usages` answers for that one. A tag of the
-component with no import (a Nuxt auto-import or a globally registered
-component) stays an unresolved bare name in the index; the tags of `.vue`
-files naming the component (the `template` symbol's name, PascalCase) with
-no target are added as its usages, marked `by_name` (another component of
-that name, in another folder, may be the one registered). They count toward
-`limit`. A `.vue` file without a script has no `default` symbol, so its
-tags are not listed.
-
-The symbol is resolved first (`resolveSymbol`): up to 50 symbols whose
-qualified name ends with the query, plus, for a plain name, up to 50 named
-the query. None gives `ok` with a "try rag_search" message. `file_path` keeps
-only the symbols defined in that file; none there gives `ok` with a message
-naming the file, never a symbol from elsewhere. Symbols sharing both the
-qualified name and the file (TypeScript overload signatures and their
-implementation, a getter/setter pair, a merged declaration) are twins, one
-symbol (`mergeTwins`): the one with the widest line span (the
-implementation) is kept, then the first line, then the lowest id, the rule
-the index uses to pick a call's target, carrying the relations of all, so
-the outgoing hierarchy covers every twin and usages (matched by qualified
-name) cover them all. Doc chunks and routes (`GET` and `DELETE` of one path
-registered in one function) are never twins, nor a function or method
-and a symbol of another kind of one name (a PHP property `$items` and its
-method `items()`); of those two the method is taken, since reads of a
-property are not tracked. When several are left and
-exactly one has a normalized qualified name equal to the query, it is taken
-over those that only end with it (`components.zzalert` against
-`zzprobe.card.components.zzalert`). Several left give `ambiguous`
-with `data.candidates` (`id, qualified_name, kind, file_path, start_line`), and the message says a candidate's `id` can be passed as `symbol` (32 hex digits, taken as an id only when no symbol has that name; its twins join it, so a getter's id carries the setter's relations as its qualified name does);
-when all of them share the qualified name and the file, the message says so
-instead of advising a fuller name or `file_path`.
-
-The references are the symbols with a relation whose resolved `target_id` is
-the symbol's id or whose `target_qualified_name` is its qualified name. A
-relation naming the qualified name counts only from the symbol's own language,
-or from `html` and `docs` files, as the index resolves: a Python `utils.parse`
-and a JavaScript `utils.parse` do not share callers; each of those languages
-is scrolled on its own, so another language's callers never fill the scroll
-and mark the answer `truncated`. The
-source line of each reference is read from disk and cut at 200 bytes.
-
-Output `data`: `{symbol, files: [{file_path, usages: [{caller, kind, line,
-text, caller_start_line, by_name?, via?}]}], total, ambiguous_by_name,
-by_name, truncated}`. A usage with `by_name: true` was matched by name only: the index
-did not resolve it by qualified name (its `resolution` is not `exact`) and it
-does not name the symbol's qualified name itself. Either the call has no
-import, qualified name or known type linking it (`x.Close()` on a local or
-parameter), or the qualified name it names does not exist and the index fell
-back to the one symbol with that name (`User::backWithError()` when `User`
-has no such method), so it may be another symbol of that name (a stdlib
-cursor, a file). `data.by_name` counts them and the message says so.
-When several symbols match and one is a Godot scene node sharing the
-qualified name of its script's class, the class is taken; when code symbols
-and documentation chunks match (a README heading `### CleanupTask`), the code
-symbols are kept. Zero usages of a
-constant or variable add a note: reads of values are not tracked, only calls,
-type uses and inheritance (an import is not a usage). A Go function or
-method named as a value (`mux.HandleFunc(p, s.firmaJSON)`) is a usage of
-kind `call` when the index linked it exactly; it also shows as an outgoing
-call in `rag_call_hierarchy`. When the constant is an
-object whose members are symbols (`export const api = { list: ... }`) and
-something calls them through an exact link (not by name only), the note names the called members instead (at most
-10), so the object is not taken for dead code (`usedMembers`).
-`ambiguous_by_name` counts relations of the symbol's language that name the symbol but were left
-unresolved because several symbols share the name, and that cannot be
-attributed elsewhere: they name no qualified name, or one no indexed symbol
-has; the message mentions them. Calls naming the symbol's own qualified name
-(its twins, build-tagged variants such as `lock_unix.go` / `lock_windows.go`)
-are listed as usages, and calls naming another indexed symbol's qualified
-name are that symbol's; neither is counted here. For a JavaScript browser
-global it also counts the html inline handlers (`onclick="f()"`) that call a
-name several globals share: they bind to none, and each of those globals
-reports them.
-
-A Laravel route with a name (`->name('users.index')`) lists the PHP and
-Blade code that calls `route('users.index')` (also `to_route`,
-`redirect()->route`, `URL::route`), as `imports` usages: the index links
-those by the route's name, not its URI.
-
-A PHP method of a class that implements a workspace interface (directly,
-through a parent class, or through an interface extending it) also lists the
-callers of that interface's method of the same name (`viaInterfaces`); a
-method of a trait counts for every class that uses the trait (`use T;`), and
-an inherited method for every subclass that implements an interface with it
-(`Repo extends BaseRepo implements Finder` lists `Finder::find`'s callers for
-`BaseRepo::find`), unless that class declares its own method of that name,
-which overrides it: a call
-on a variable typed with the interface (`UserRepositoryInterface $repo;
-$repo->find()`) targets only the interface's method. Those usages carry
-`via` (the interface's qualified name) and the message counts them; the object
-may be another implementation. The interface's own method answers as before,
-and an interface outside the workspace adds nothing.
-
-A Go method gets the same `via` usages from method sets, worked out at query
-time: for each workspace interface declaring a method of its name (metadata
-`interface`; none, the common case, costs one scroll), the interface's methods
-plus those of the workspace interfaces it embeds must all be methods of
-the method's type, declared or promoted from a type it embeds, or of a type
-embedding it that does not declare its own method of that name
-(`SessionTask{BaseTask}` makes `BaseTask.Name` reach `Task.Name`'s callers).
-A method matches by name and by its parameter and result types (`goShape`:
-written without parameter names and package qualifiers, so `a.Task` and
-`b.Task` are one type); a method of a generic interface or type, and a
-signature that does not parse, match by name only. An unexported method counts
-only in its own package. A call on an operand typed with an
-interface that embeds another (`s Store`, `s.Find()` with `Find` declared in
-the embedded `Finder`) is a `via` usage of every type that satisfies `Finder`,
-also one that is no `Store`; the methods of an embedded external
-interface (`io.Closer`) are not required; at most `MaxScroll` methods of the
-name are read. Other languages are not
-walked; `limit` counts the direct and the via referencing symbols together
-(direct ones first, a symbol calling both ways counted once), and a cut through the via ones is reported like any
-other (`truncated`, raise `limit`).
-
-A Go interface lists the types that implement it (`goImplementers`), since Go
-has no `implements` clause the index could hold: the same method sets are
-asked which workspace types have every method the interface and the workspace
-interfaces it embeds declare, starting from the needed method the fewest
-types have. Each is a usage of kind `implements` on the line the type is
-declared; the message counts them and says they were worked out, not
-declared. A type that has the methods only with a pointer receiver counts; an
-interface that embeds it is an `extends` usage instead, and an empty
-interface lists none. The message names the embedded interfaces whose
-methods were not checked: those from outside the workspace (`net.Conn`; the
-`Error` of an embedded `error` is known) and those behind another name
-(`type R = io.Reader`). A type that gets a method from two embedded types at
-one depth is listed too, though Go calls it ambiguous. They come first within `limit`. Checked against the Go
-type checker on two repositories (187 interfaces): precision 0.99, recall
-0.99; the wrong ones come from what `via` does not know either (methods of
-embedded external interfaces, equal type names of two packages).
+| `symbol` | string, required | a name, a qualified name (`User.find`, `App\Models\User::find`), or the `id` of a candidate from an `ambiguous` answer |
+| `file_path` | string | the file that defines the symbol, when several share the name |
+| `limit` | int | maximum number of referencing symbols, default 100 |
 
 ```json
 {"name": "rag_find_usages", "arguments": {
@@ -501,46 +315,156 @@ embedded external interfaces, equal type names of two packages).
 }}
 ```
 
+`data` has these fields:
+
+| Field | Content |
+|---|---|
+| `symbol` | the symbol the query resolved to |
+| `files` | `[{file_path, usages: [{caller, kind, line, text, caller_start_line, by_name?, via?}]}]` |
+| `total` | number of usages; one caller can have several |
+| `by_name` | how many of them were matched by name only |
+| `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not listed |
+| `truncated` | `true` when there are, or may be, more callers than listed |
+
+`kind` is `call`, `extends`, `implements`, `uses_type` or `imports`.
+
+#### Which symbol is meant
+
+`resolveSymbol` serves this tool and `rag_call_hierarchy`. It looks up at most
+50 symbols by qualified name and, for a plain name, 50 more by name. Then it
+narrows them down in this order:
+
+1. `file_path` is a hard filter. If the name exists only in other files, the
+   answer says so and never returns a symbol from elsewhere.
+2. A class wins over a Godot scene node with the same qualified name.
+3. Code wins over documentation. A README heading `### CleanupTask` does not hide
+   the type.
+4. Twins are merged into one symbol.
+5. A method wins over a property with the same qualified name in the same file,
+   because reads of a property are not tracked.
+6. A symbol whose qualified name equals the query wins over those that only end
+   with it, if there is exactly one.
+
+If several remain, the status is `ambiguous`. Each entry of `data.candidates` has
+`id`, `qualified_name`, `kind`, `file_path` and `start_line`. The caller can pass
+an `id` as `symbol`. That is the only way to choose between symbols that share a
+qualified name and a file, such as the routes of one path.
+
+Twins are symbols that share a qualified name and a file: overload
+signatures with their implementation, a getter and its setter, a merged
+declaration. `mergeTwins` keeps the widest one, which is normally the
+implementation, and gives it the relations of all. The index picks call targets
+by the same rule. Doc chunks and routes are never twins, nor are a function and
+something of another kind. All tools that read the index merge twins.
+
+#### What counts as a usage
+
+A symbol is a usage when one of its relations points to the target's id or names
+its qualified name. A qualified name counts only from the target's own language
+or from `html` and `docs` files, because a Python `utils.parse` and a JavaScript
+`utils.parse` are different things.
+
+`by_name: true` marks a guess. The index found one symbol with that name but had
+no import, qualified name or known type to confirm it. `x.Close()` on an unknown
+`x` is the typical case. Another is `User::save()` when `User` has no such method
+and one other class does. Check these before relying on them.
+
+Some symbols get special treatment:
+
+- Reads of constants and variables are not tracked, and the message says so
+  when there are no usages. If the constant is an object whose members are
+  called, the message names up to 10 of them, so the object is not taken for
+  dead code.
+- Go functions used as values, such as `mux.HandleFunc(p, s.handler)`, are
+  usages of kind `call` when the index linked them exactly.
+- Named Laravel routes list the code that calls `route('users.index')` or an
+  equivalent, with kind `imports`.
+- The name of a Vue component belongs to the `template` symbol, but
+  importers point to the file's `default` symbol, so the tool answers for that
+  one. Tags in `.vue` files with no import, as with Nuxt auto-imports, are
+  added and marked `by_name`.
+- An `onclick="f()"` whose name several JavaScript browser globals share is
+  counted in `ambiguous_by_name` of each.
+
+#### Usages through an interface
+
+A call on a variable typed with an interface points to the interface's method,
+not to an implementation. For PHP and Go methods the tool adds those calls.
+`via` holds the interface's qualified name. The object at run time may be a
+different implementation. A query for the interface's own method lists the same
+calls without `via`.
+
+*PHP* follows the declared `implements` and `extends`, including parent classes
+and interfaces that extend others. A trait method or an inherited method also
+counts for every class that has it unchanged.
+
+*Go* has no `implements` clause, so the method sets are compared at query time.
+A type satisfies an interface when it has every method of the interface and of
+the workspace interfaces embedded in it, declared or promoted from an embedded
+type. `goShape` compares signatures without parameter names and package
+qualifiers. Methods of generic types and interfaces are compared by name only,
+and an unexported method counts only in its own package. A type also counts when
+it has a method only on its pointer.
+
+The same comparison lets `rag_find_usages` on a Go interface list the types that
+implement it, as usages of kind `implements`. The message says they were
+worked out rather than declared, and names the embedded interfaces it could not
+check.
+
+The comparison is not the Go type checker, and it can be wrong in these cases:
+
+- Methods of an embedded interface from outside the workspace, such as
+  `io.Closer`, are not required. The one method of `error` is.
+- `a.Task` and `b.Task` count as the same type.
+- If an interface `Store` embeds `Finder`, a call to `Find` on a `Store` is
+  listed for every type that satisfies `Finder`, even one that is not a `Store`.
+- A method that two embedded types provide at the same depth counts, although Go
+  calls it ambiguous.
+- Only the first 1000 methods of a name are read, and a method is checked against
+  at most 50 interfaces.
+
+#### Limits
+
+`limit` counts distinct referencing symbols. It is filled with implementing types
+first, then direct callers, Vue tags and callers through an interface. Callers in
+deleted files do not count. Within a group the store returns symbols by id, a
+hash, so a cut answer is an arbitrary sample and not the most relevant callers.
+
+`limit` has no fixed maximum, but each lookup of callers returns at most 999
+symbols, because one store scroll holds 1000. When raising `limit` cannot help,
+the message says to grep instead. Source lines are cut at 200 bytes.
+
 ### `rag_call_hierarchy`
 
-Callers (incoming) and callees (outgoing) of a function as a tree. It needs the
-index but not the embedder.
+Shows the callers and callees of a function as a tree.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `symbol` | string, required | name or qualified name of the function or method, or a candidate `id` from an `ambiguous` answer |
-| `direction` | string | `incoming` (default), `outgoing` or `both` |
+| `symbol` | string, required | as in `rag_find_usages` |
+| `direction` | string | `incoming` (callers, default), `outgoing` (callees) or `both` |
 | `depth` | int | levels to expand, default 2, at most 4 |
-| `file_path` | string | the defining file, to pick the symbol when several share the name |
+| `file_path` | string | as in `rag_find_usages` |
 
-- The symbol is resolved as in `rag_find_usages`, overloads and get/set
-  pairs included.
-- Incoming uses the same reference lookup as `rag_find_usages` (up to 50 per
-  node), at every level: a Vue component's `template` symbol answers for the
-  file's `default` symbol, and the tags with no import (Nuxt auto-import) are
-  callers marked `by_name` (`vueDefault`, `vueTags`). Outgoing follows `call` relations that have a resolved target id; an
-  ambiguous call naming a qualified name lists every symbol with that name.
-- Twins (as in `rag_find_usages`) are one node in both directions and at
-  every depth, whether calls target one representative id or name the twins'
-  qualified name; the node carries the relations of all twins.
-- The tree is filled level by level and capped at 100 nodes per direction,
-  so the cap drops the deepest levels first (incoming lists at most 50
-  direct callers, so never one of them);
-  `data.<direction>_truncated` is then `true`. It is also `true`, with the
-  text line `… some nodes list only their first 50 callers`, when a node had
-  more than 50 callers. A symbol already expanded
-  elsewhere is listed again but not re-walked, so cycles end.
-- Resolution errors are the same `ok` / `ambiguous` answers as above.
+The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
+and `ambiguous` answers.
 
-Output `data`: `{symbol, direction, depth, incoming?, outgoing?}`. Each
-tree node has `id, qualified_name, kind, file_path, start_line, by_name?,
-via?, children`; `via` marks an incoming node that calls an interface's
-method its parent implements, as in `rag_find_usages`; `by_name` marks a node linked to its parent only by name, as in
-`rag_find_usages` (outgoing: a call the index resolved by name only; a
-call naming a qualified name shared by several symbols is exact). The message
-says when a direction was capped at 100 nodes or a node lists only its first 50
-callers.
+Incoming uses the reference lookup of `rag_find_usages` at every level, with
+`via`, `by_name` and the Vue rules. It takes every kind of reference, so a
+subclass or an importer can appear next to real callers. The implementers of a Go
+interface are not included. Each node lists at most 50 callers.
+
+Outgoing follows only `call` relations that the index resolved. A call to a
+qualified name that several symbols share, such as build-tagged variants, lists
+all of them.
+
+The tree is filled level by level and stops at 100 nodes per direction,
+counting the root. The deepest levels are lost first. A symbol that was already
+expanded is listed again but not followed, which is how cycles end.
+
+`data` is `{symbol, direction, depth, incoming?, outgoing?}`. Each node has the
+fields of a candidate plus `by_name?`, `via?` and `children?`.
+`incoming_truncated` or `outgoing_truncated` is `true` when a limit was reached,
+and the message says which one.
 
 ```json
 {"name": "rag_call_hierarchy", "arguments": {
@@ -553,63 +477,46 @@ callers.
 
 ### `rag_list_package_exports`
 
-The exported symbols of a package or module, grouped by kind. It needs the
-index but not the embedder.
+Lists the exported symbols of a package or module, grouped by kind.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `package` | string, required | full module path (`github.com/x/y/pkg`, `App\Models`, `app.models`) or a short package name |
-| `kinds` | []string | only these kinds (same values as `rag_search`; any other is an input error) |
+| `package` | string, required | a module path, a short package name, or a directory or source file of the workspace |
+| `kinds` | []string | as in `rag_search` |
 
-- First it scrolls symbols whose `module` equals `package` (one page of
-  `MaxScroll`).
-- The methods of a Go interface are not rows of their own (as rows they
-  filled the 300 cap of a large package): the interface row lists their
-  signatures in `methods`, in source order, also when `kinds` asks for
-  `interface` without `method`. When `kinds` leaves the interfaces out
-  (`["method"]`), they are `method` rows.
-- When nothing matches and the name has no `/`, `\` or `.`, `shortModule`
-  looks for modules ending in `/name`, `.name` or `\name`: symbols named
-  `name`, plus the indexed directories and files called `name` (from the
-  index state), each read with one filtered scroll, at most 50 scrolls. The
-  workspace root itself is never such a directory, even when it is called
-  `name`. Each module found this way is then read whole (one `module`
-  scroll), so a package spread over files not named `name` (Go's root package
-  found through `cobra.go`) lists all its files. A
-  directory called `name` contributes the files directly in it whatever
-  their module (a JS module such as `components/ui/button` is a file of
-  `ui`).
-- Only `exported` symbols are kept, at most 300; twins (overload
-  signatures, a get/set pair, a merged `interface`) are one export, as in
-  `rag_find_usages`, and count once.
+`moduleSymbols` tries these readings of `package` and stops at the first that
+finds symbols:
 
-Output `data`: `{package, modules, exports: {<kind>: [{name, qualified_name,
-signature, file_path, start_line, methods}]}, truncated}` (`methods` only on a
-Go interface that has methods). `truncated` is true when a
-scroll hit `MaxScroll` or there were more than 300 exports. No match gives `ok`
-with `no indexed module or directory matches "X"; pass the full module path or
-a directory of the workspace`. When no module matches, a directory inside the
-workspace (relative, `./x`, or Godot `res://x`) lists the exports of the files
-directly in it, since a JS, Vue or GDScript module is one file. A source file
-of the workspace (one a parser handles), also spelled as a module (the
-root-relative path without its extension, `src/index` for `src/index.ts`,
-matched against the indexed files), lists its own exports; with none the
-message is `<file> has no exported symbols of its own (it may only re-export
-others)`, as for a barrel file. A module whose indexed symbols are all
-unexported (a Python module of `_private` functions, `pkg.priv`) answers
-`"X" has no exported symbols (only unexported ones)`, not the no-match
-message. When `kinds` leaves nothing but the module,
-directory or file has exported symbols of other kinds, the message is `"X" has
-no exported symbols of kinds [..]; drop kinds to list them all`. A directory
-of the workspace whose files export nothing (Laravel `config/`) answers
-`directory X has no exported symbols in the files directly in it`, not the
-no-match message. A directory the server cannot read answers `directory X is
-unreadable (<error>), so its files are not indexed`. When the index has files (state.json is
-not empty) but none of them is that file, or none lies directly in that
-directory although source files lie directly in it, because `.gitignore`,
-`exclude_patterns` or the skip rules leave them out, the answer is `<file> is not indexed (...)` or `directory X has no
-indexed files directly in it (...)` instead of the no-exports messages.
+1. The full module path (`github.com/x/y/pkg`, `App\Models`, `app.models`).
+2. A short name without `/`, `\` or `.`. The candidates are the symbols, indexed
+   directories and indexed files with that name. Modules that end in the name
+   match, and so do the files directly in a directory of that name. Directory
+   names are compared ignoring case. The workspace root does not count as such a
+   directory. At most 50 candidates are read, then the modules they belong to.
+3. A directory of the workspace. Only files directly in it count, because in
+   JavaScript, Vue and GDScript every file is a module of its own.
+4. A source file, also without its extension: `src/index` for `src/index.ts`.
+
+A Go interface is one row, with the signatures of its methods in `methods`. As
+rows of their own they would use up the limit of a large package. They become
+`method` rows when `kinds` asks for methods without interfaces.
+
+`data` is `{package, modules, exports, truncated}`. `exports` maps a kind to
+`[{name, qualified_name, signature?, file_path, start_line, methods?}]`. At most
+300 symbols are listed, twins counting once. Which ones are kept depends on the
+symbol id, a hash, and not on the name. `truncated` is also `true` when a store
+scroll was full. Use `kinds` to narrow a large package.
+
+When nothing is listed, the message gives the reason, since each calls for a
+different next step:
+
+- no module or directory matches;
+- all symbols are unexported, or none is of the kinds asked for;
+- the file or directory exports nothing itself, as with a barrel file that only
+  re-exports;
+- the files are left out of the index by `.gitignore`, `exclude_patterns` or the
+  skip rules;
+- the directory cannot be read.
 
 ```json
 {"name": "rag_list_package_exports", "arguments": {
@@ -621,45 +528,41 @@ indexed files directly in it (...)` instead of the no-exports messages.
 
 ### `rag_read_file_context`
 
-Reads a file of the workspace. It parses the file on the spot, so it needs
-neither the index nor the embedder.
+Reads a file of the workspace and parses it on the spot. It needs neither the
+index nor the embedder.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `file_path` | string | file to read, absolute or relative to the root |
-| `symbol` | string | return only this symbol (name or qualified name) with its relations |
-| `start_line` | int | first line (1-based) |
-| `end_line` | int | last line; default `start_line + 119` |
+| `file_path` | string, required | absolute, relative to the root or `res://` |
+| `symbol` | string | return only this symbol, by name or qualified name |
+| `start_line` | int | first line, counted from 1 |
+| `end_line` | int | last line, default `start_line + 119` |
 
-Modes:
-
-| Arguments | Returns |
+| Arguments | `data`, besides `file_path` and `total_lines` |
 |---|---|
-| `start_line` and/or `end_line`, no `symbol` | the numbered line range (end clamped to the file; start past the end, end before start, or a negative number is an error) |
-| `symbol` (the line arguments are then ignored) | every symbol in the file whose name equals it or whose qualified name matches it (`data.symbols`: `qualified_name, kind, start_line, end_line, signature, doc, content, relations, metadata`; a relation is `<kind> <target>`, e.g. `call store.Open`, each one once); function overload signatures and get/set pairs are all returned (class method overload signatures are not symbols, see the JavaScript parser README) |
-| neither | the outline (`name, qualified_name, kind, start_line, end_line, signature, exported`) plus the first 120 numbered lines |
+| a line range | `start_line`, `end_line`, `lines` |
+| `symbol` | `symbols`: every match in the file, with content, doc, relations and metadata |
+| neither | `outline`, plus the first 120 lines as in a range |
 
-Refused with a tool error: paths outside the root, non-regular files, files
-over 8 MiB without a line range (with one, the file is streamed and only the
-range is kept), and files the index treats as secrets (keys, tokens,
-credentials). A file the index would skip (minified, binary, over the index
-size cap) or of a type RagCode does not parse is not parsed: without `symbol` it returns the first 120 lines and
-the message `no outline: the file is not parsed (<reason>)`; with `symbol` it
-is a tool error that asks for `start_line` and `end_line`. A binary file (a NUL
-byte in the first 8 KiB), whatever its extension, returns no lines: the
-message is `no outline: the file is not parsed (binary); its content is not
-returned`; a line range of it returns none either (`the file is binary; its
-content is not returned`). A `symbol` not
-found in the file is a tool error too. Each returned
-line is cut at 2000 bytes (`… (+N more bytes)`), signatures at 200 bytes.
+`symbol` takes precedence over the line numbers. A relation is written as
+`<kind> <target>`, for example `call store.Open`, and each appears once.
+`language` is added in the last two modes when the parser found symbols. Lines
+are cut at 2000 bytes and signatures at 200 bytes.
 
-`total_lines` does not count the newline that ends the last line, as `wc -l`.
-A `file_path` starting with Godot's `res://` is relative to the root.
+These are tool errors:
 
-Output `data`: `{file_path, total_lines}` plus, depending on the mode,
-`start_line, end_line, lines` (range and outline modes), `outline`,
-`symbols`, and `language` when the file was parsed into at least one symbol.
+- a path outside the root, or something that is not a regular file;
+- a file that looks like a secret (keys, tokens, credentials);
+- a file over 8 MiB, unless a line range is given. The file is then streamed;
+- a range that is negative, reversed or past the end of the file;
+- a `symbol` that is not in the file, or a file that is not parsed.
+
+A file the index skips, for example because it is minified or too large, is not
+parsed here either, because parsing a large bundle takes too much time and
+memory. Without `symbol` the answer has the first 120 lines and a message with
+the reason. A file of a type RagCode has no parser for returns an empty `outline`
+and the lines, with no message. A binary file, one with a NUL byte in its first
+8 KiB, never returns lines.
 
 ```json
 {"name": "rag_read_file_context", "arguments": {
@@ -671,31 +574,27 @@ Output `data`: `{file_path, total_lines}` plus, depending on the mode,
 
 ### `rag_index_workspace`
 
-Indexes the workspace.
+Queues an index run and returns `indexing` at once.
 
 | Input | Type | Description |
 |---|---|---|
-| `workspace_root` | string | absolute project path |
-| `mode` | string | `incremental` (default, changed files only) or `recreate` (drop the collection and re-embed everything) |
-| `confirm` | bool | records `workspace_root` as confirmed by the user (`engine.ConfirmRoot`); set only after a tool answered that the root is doubtful and the user chose exactly this directory |
+| `mode` | string | `incremental` (default) indexes only what changed, `recreate` drops the index and embeds everything again |
+| `confirm` | bool | accept a root the engine is unsure about; only after the user chose exactly this directory |
 
-- When `auto_create_ide_rules` is on, writes the IDE rules
-  (`<root>/.ragcode/RAGCODE.md` and the pointers, see
-  [engine](../engine/README.md)); a failure there is added to the message, not
-  fatal. Then it queues the run and answers `indexing` right away; no
-  confirmation step. It does not wait for the embedder, which on first use
-  downloads its runtime and loads the model: an embedder that cannot start
-  (also `low_memory`) is the failure of the queued run, seen in the `index`
-  block and in `rag_server_info`, not a `dependency_down` answer here. When the existing index has another `Format`, or was
-  embedded up to another `embed_max_tokens`, an
-  `incremental` request also carries `data.full_reindex`: every file is
-  re-indexed anyway. Progress is visible in `rag_server_info`, which answers
-  at once, and in the `index` block of any later call. While the runtime or
-  model downloads, `rag_search` answers `dependency_down` at once with a
-  message to retry shortly and waits only for a model load; the three lookup
-  tools never wait for the embedder.
+In the [engine's queue](../engine/README.md#job-queue) an `incremental` request is
+a full run.
 
-Output `data`: `{root, collection, mode, full_reindex?}`.
+The tool does not wait for the embedder, which on first use has to download its
+runtime and model. If the embedder cannot start, the queued run fails, and the
+error shows up in the `index` block of later answers.
+
+With `auto_create_ide_rules` on, the tool first writes the
+[IDE rules files](../engine/README.md#ide-rules-files). A failure there is
+mentioned in the message and does not stop the run.
+
+`data` is `{root, collection, mode, full_reindex?}`. `full_reindex` explains why
+an incremental run will still go over every file: the index has another `Format`,
+or `embed_max_tokens` changed. `rag_server_info` shows the progress.
 
 ```json
 {"name": "rag_index_workspace", "arguments": {
@@ -706,39 +605,30 @@ Output `data`: `{root, collection, mode, full_reindex?}`.
 
 ### `rag_server_info`
 
-Server version, uptime, embedder state, update availability, registered
-languages and known workspaces. It takes no input and has no `index` block.
+Describes the server. It has no input and no `index` block, and it never waits.
 
-Output `data`:
-
-| Key | Content |
+| Key in `data` | Content |
 |---|---|
 | `version`, `pid`, `uptime` | this server process |
-| `embedder` | `{model, runtime, state, error?, idle_stop?}`: the embedder's own report, which starts and downloads nothing and does not wait for a start in progress. `state` is `running` (the model is loaded), `starting` (the files are being fetched or the model is loading, also after the call that began it gave up), `stopped` (it starts on the next call) or `not_installed` (the next call downloads the runtime and model first). `error` is why the last start failed. `idle_stop` is how long the loaded model outlives the last call (e.g. `30m0s`, or `never`). `runtime` is e.g. `llama.cpp b12359 (cpu)`; `model` is the name the index stores |
-| `update` | `{current, latest, available}` (see below) |
-| `languages` | the languages of the registered parsers |
-| `roots` | every root in `~/.ragcode/roots.json` with `{root, state, last_run_files, total?, ended_at, warning?}` from its saved index status (`warning` as `index.warning`). A root that no longer exists on disk (its status outlives it under `~/.ragcode`) is reported as `missing`. A status without `ended_at` whose lock nobody holds is reported as `interrupted`. A root this process is indexing or has queued shows its live state instead, as the `index` block does: `queued` or `indexing`, with `last_run_files` the files done so far and `total` the files of the run |
+| `embedder` | `{model, runtime, state, error?, idle_stop?}` |
+| `update` | `{current, latest, available}` |
+| `languages` | the languages with a registered parser |
+| `roots` | `[{root, state, last_run_files, total?, ended_at?, warning?}]` for every root in `roots.json` |
 
-**Update check.** `update.Latest` gives the latest release tag: from
-`$RAGCODE_HOME/cache/update.json` when it was checked in the last 24 hours,
-otherwise from the GitHub API
-(`/repos/doITmagic/rag-code-mcp/releases/latest`, or the list of releases,
-pre-releases included, when this server is a pre-release: `update.Source`),
-written back to the cache.
-When the check fails, `latest` is `"unknown"` and `available` is `false`; the
-failure is cached for one hour, so an offline machine does not wait on GitHub
-at every call (a request canceled by the client is not cached). `available`
-is `update.Less(version, latest)`: `vMAJOR.MINOR.PATCH` tags, a pre-release
-older than its final release and than a later pre-release of it (`rc2` <
-`rc3`), a dev build never outdated (see
-[internal/update](../internal/update/README.md)). The automatic update of the
-server shares this cache.
+The values of `embedder.state` and the meaning of `error` are in
+[embed](../embed/README.md#llama). `idle_stop` is how long the loaded model stays
+in memory after the last call, or `never`.
 
-No clock decides how long a probe may take. `rag_server_info` never waits for
-GitHub: it answers from the cache (`update.Cached`), and a missing or old
-cache, or one another release source wrote, is refreshed in the background for the next answer, so the first
-answer after a day says the old tag, or `unknown` when there is none. The
-embedder state needs no wait at all.
+`roots` normally shows the saved status of each root. A root that this server is
+indexing or has queued shows live numbers instead. `missing` means that the
+directory no longer exists. `interrupted` means that a run started, never ended
+and is no longer running.
+
+`update.latest` comes from the cached release check. If the cache is old, this
+answer still uses it and a background request refreshes it for the next one. So
+the first answer after a day can show the previous tag. `latest` is `unknown`
+when no check has finished yet or the last one failed. The rules are in
+[internal/update](../internal/update/README.md#key-types-and-functions).
 
 ```json
 {"name": "rag_server_info", "arguments": {}}
@@ -746,48 +636,56 @@ embedder state needs no wait at all.
 
 ## Known limitations
 
-- `rag_list_package_exports` never lists the workspace root as a directory
-  (`.`, `./` or the absolute root path answer "no indexed module or directory
-  matches"): the root's own files are reached through their module path (a
-  Go module path, a Python module name) or file by file.
-- A short directory name resolves only through indexed files: an unreadable
-  directory, or one whose files export nothing, answers "no match" by its
-  short name; its path gives the precise message.
-- After a crash, `rag_find_usages` leaves out the "interrupted" hint when it
-  already returns its own message.
-- `rag_server_info` lists a `roots.json` entry that the engine now refuses (for
-  example one inside RagCode's own home) as `not_indexed`, without the reason,
-  and a `missing` root with `last_run_files: 0`, without reading its saved
-  status.
-- `rag_read_file_context` reads any workspace file except secrets, including
-  files under a non-hidden `RAGCODE_HOME` inside the root, which the index
-  skips.
+- `rag_list_package_exports` does not accept the workspace root as a directory.
+  Files directly in the root are reached through their module path or one by one.
+- When a package has more than 300 exports, a Go interface row can lack some of its
+  `methods`, because the loop stops at the limit. Nothing in the row shows it.
+  Asking for `kinds: ["interface"]` avoids the problem in most packages.
+- A nested directory is found by its short name only through indexed files. One
+  that is unreadable, or whose files hold no symbols, gives "no match". Its path
+  gives the precise reason.
+- With a `limit` over 999, a cut answer of `rag_find_usages` can blame deleted
+  files when there are simply more callers.
+- A Vue component whose `.vue` file has no script does not get its tags listed as
+  usages, because that file has no `default` symbol.
+- The hint about a failed or interrupted run is left out when a tool has its own
+  message, which `rag_find_usages` and `rag_list_package_exports` always do.
+  `index.state` still shows it.
+- `rag_server_info` shows a root that the engine now refuses with its saved state
+  or `not_indexed`, without the reason. A `missing` root always has
+  `last_run_files: 0`.
+- `rag_read_file_context` reads any file of the workspace except secrets. That
+  includes RagCode's own data when `RAGCODE_HOME` is a visible directory inside
+  the root.
 
 ## Adding a tool
 
-Follow the pattern of the existing handlers:
-
-1. An input struct with `json` and `jsonschema` tags; include
-   `WorkspaceRoot`.
-2. A handler `func (t *tools) x(ctx, req, in) (*mcp.CallToolResult, any, error)`
-   registered in `register` with `mcp.AddTool`.
-3. Validate the input first and return `fail(...)` with one actionable
-   sentence.
-4. Call `t.open` (or `t.resolveRoot` when no dependency is needed).
-5. Map store errors with `storeErr`, filter hits through `live`, and answer
-   with `reply(status, message, data, w)`.
+1. Define an input struct with `json` and `jsonschema` tags. Include
+   `WorkspaceRoot`. The `jsonschema` text is what the model reads.
+2. Write the handler as a method of `tools` and add it in `register`.
+3. Check the input first. Return `fail(...)` with one sentence the model can act
+   on.
+4. Get the workspace. Use `open` if the tool embeds a query, `openLookup` if it
+   only reads the index, and `resolveRoot` if it needs neither.
+5. Map store errors with `storeErr` after `open` and with `lookupErr` after
+   `openLookup`. The second never blames the embedder.
+6. Pass every hit through `live` and every path from the client through
+   `insideRoot`.
+7. Answer with `reply`. Use `answer` with `partial` set to false if the result
+   does not depend on the index.
 
 ## Testing
 
 ```bash
 CGO_ENABLED=0 go test ./tools/
-CGO_ENABLED=0 go test -short ./tools/   # skips the ~9 s stalled-endpoint test
 ```
 
-`index_unix_test.go` has the `unix` build tag. `TestMain` points
-`RAGCODE_HOME` at a temporary directory so no test writes to the real
-`~/.ragcode`; no embedding model or network is needed (the release URL points at a
-closed local port).
+The tests need no model and no network. `newEnv` in `tools_test.go` connects an
+MCP client and server in memory, over a real engine with `store.NewMemory()` and
+`embed.Fake`. Most tests index `.fk` files, a tiny language with its own fake
+analyzer; the Go, PHP, JavaScript and Vue tests use the real ones. `TestMain`
+points `RAGCODE_HOME` at a temporary directory, so no test writes to your
+`~/.ragcode`.
 
 ## See also
 
@@ -796,4 +694,3 @@ closed local port).
 - [parser](../parser/README.md): the symbol and relation contract
 - [index](../index/README.md): walk, skip rules and index status
 - [internal/app](../internal/app/README.md): where `Register` is called
-- [RagCode](../README.md)

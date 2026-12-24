@@ -2,91 +2,129 @@
 
 # config
 
-Package `config` owns the one user-facing configuration file of RagCode,
-`~/.ragcode/config.yaml`, and the process logger. It:
+Package `config` loads RagCode's one configuration file,
+`~/.ragcode/config.yaml`. It also provides the process logger and the log
+file, which several server processes can write at the same time.
 
-- defines `Config` and its built-in defaults;
-- finds the global RagCode directory (`$RAGCODE_HOME` or `~/.ragcode`);
-- loads the YAML on top of the defaults, writes the file from the embedded
-  `default.yaml` when it is missing, applies environment overrides and
-  validates the result;
-- creates the `slog` text logger and an append-only log file with size-based
-  rotation that several server processes can share.
-
-There is one configuration for the whole machine. Nothing per workspace lives
-here; per-workspace data is written by the [`engine`](../../engine/README.md)
-and the [`store`](../../store/README.md).
+One file serves the whole machine. There are no settings per workspace. The
+server reads the file once, at start, so a change takes effect after the MCP
+client restarts it.
 
 ## Where it sits
 
 ```mermaid
 graph LR
-    MAIN[cmd/rag-code-mcp] -->|Load, NewLogger, OpenLogFile, HomeDir| CFG[config]
+    MAIN[cmd/rag-code-mcp] -->|Load, NewLogger, OpenLogFile| CFG[config]
+    INST[internal/install] -->|Load, HomeDir| CFG
     APP[internal/app] -->|Config, HomeDir| CFG
-    INST[internal/install] -->|HomeDir, DefaultPath, Load| CFG
-    UN[internal/uninstall] -->|HomeDir| CFG
+    LL[internal/llama] -->|Config, HomeDir| CFG
     ENG[engine] -->|Config, HomeDir| CFG
     TOOLS[tools] -->|Config| CFG
+    REST[index, internal/update,<br/>internal/uninstall] -->|HomeDir| CFG
 ```
 
-- **Called by:** [`cmd/rag-code-mcp`](../../cmd/rag-code-mcp/README.md),
-  [`app`](../app/README.md), [`install`](../install/README.md),
-  [`uninstall`](../uninstall/README.md), [`engine`](../../engine/README.md),
-  [`tools`](../../tools/README.md).
-- **Calls:** only the standard library and `gopkg.in/yaml.v3`. It imports no
-  other package of the module, so anything can depend on it.
+`config` imports no other package of the module, so that all of them can
+import it.
 
 ## Files
 
 | File | Contents |
 |:---|:---|
-| `config.go` | `Config`, `Default`, `HomeDir`, `DefaultPath`, `Load`, environment overrides (`applyEnv`), `Validate`, `Redacted` (a URL with its password shown as `xxxxx`, for messages and logs). Embeds `default.yaml`. |
-| `default.yaml` | The commented configuration written to `config.yaml` on first run. Mirrors `Default()` (a test checks it). |
-| `log.go` | `NewLogger` and `OpenLogFile` with the rotating `logFile` writer. |
+| `config.go` | `Config`, its defaults, loading and validation, `HomeDir`, `Redacted`. |
+| `default.yaml` | The commented file written to `config.yaml` on first run. It is embedded in the binary. |
+| `log.go` | The logger and the rotating log file. |
 
-Tests:
-
-| File | Covers |
-|:---|:---|
-| `config_test.go` | `default.yaml` equals `Default()`; loading a file; a missing file is written from the default; invalid YAML; environment overrides; every `Validate` rule; `HomeDir`/`DefaultPath` with and without `RAGCODE_HOME`; logger levels; log rotation on open, every 1000 writes, failed rotation keeps writing, following a rotation done by another process; old Qdrant keys from v1 are ignored; `embed_threads` default and `0`; the `embed_max_tokens` bounds (256..32768, at most 8192 without `embed_model`); `Redacted` hides only a URL's password. |
-| `zz_verify_test.go` | Verification tests: odd inputs (empty file, wrong types, ...) error or load but never panic; path is a directory; missing file with an unwritable parent; environment values on a fresh file are validated; empty environment values do not override; YAML tags are snake_case; exact defaults; logger levels; `OpenLogFile` errors; concurrent writes across rotations; the logger through the log file. |
+A new key goes into three places: `Config`, `Default()` and `default.yaml`. A
+test fails when the last two disagree.
 
 ## Configuration keys
 
-All keys are optional; a missing key keeps the default. Unknown keys are
-ignored (so a v1 `config.yaml` with Qdrant settings, or a v2.0 one with
-`ollama_base_url` and `ollama_embed`, still loads; those keys no longer do anything).
+A missing key keeps its default. Unknown keys are ignored, so the config file
+of an older RagCode still loads, but a mistyped key goes unnoticed too.
 
-| YAML key | Go field | Default | Meaning / used by |
-|:---|:---|:---|:---|
-| `embed_runtime` | `EmbedRuntime` | `auto` | Which llama.cpp build runs the model: `auto`, `cpu` or `vulkan`. `auto` picks Vulkan when an NVIDIA driver and a Vulkan loader are found, else CPU; macOS has one build (Metal). Anything else is invalid. See [`llama`](../llama/README.md). |
-| `embed_model` | `EmbedModel` | empty | Absolute path of a `.gguf` embedding model to use instead of the downloaded one. The index names the model after the file name without `.gguf`, then `@` and a 12-character fingerprint of the file (its size and its first and last MiB), e.g. `my-embed@3fa9c01b77d2`, so another file, even under the same name, re-embeds every workspace after a restart. A file replaced while RagCode runs is refused (indexing and search fail with an error naming both labels) until RagCode is restarted or the old file is put back. |
-| `llama_server` | `LlamaServer` | empty | Absolute path of a `llama-server` binary to use instead of the downloaded one. |
-| `embed_threads` | `EmbedThreads` | `max(2, NumCPU/3)` | CPU threads llama.cpp may use for embeddings (`-t`, `-tb`). `0` lets llama.cpp choose (every performance core). Must not be negative. |
-| `embed_max_tokens` | `EmbedMaxTokens` | `8192` | How much of a function, class or section the model reads, in tokens (about 3 bytes of code each, so 8192 tokens are roughly 24 KB). A longer symbol is embedded by its first part only; its stored content is whole. `8192` is the context window of the built-in model. A lower value makes long symbols faster to index and bounds the memory of the embedding server (on one laptop's CPU a 24 KB symbol took 61 s and 1.5 GB; a 12 KB one 23 s and 0.9 GB). Between `256` and `32768`, and at most `8192` without `embed_model`. With your own `embed_model`, set it to that model's context length: a model trained for less is cut to its own limit anyway, but every long symbol then costs one refused request first. Changing it makes the next index run of each workspace re-embed every file. |
-| `embed_idle_stop` | `EmbedIdleStop` | `30m` | How long the loaded embedding model stays in memory after the last search or index run; the next one loads it again. At least `1m`. `0` never stops it while RagCode runs (a RagCode killed on Windows or macOS then leaves its model server until the next RagCode start removes it). A bare `0` is read as a duration. |
-| `embed_warm_start` | `EmbedWarmStart` | `false` | `true` loads the model in the background at start. It downloads nothing, needs twice `min_free_memory_mb` free, and gives up silently. |
-| `min_free_memory_mb` | `MinFreeMemoryMB` | `750` | Free memory needed to start the embedding server (measured: the model holds 0.3 GB of RAM on a GPU and up to 0.9 GB on CPU for inputs up to 12 KB, 1.5 GB on CPU for a symbol at the 8192-token limit; a load with under 600 MB free failed). The check covers loading only: on a CPU machine short of memory, lower `embed_max_tokens`, since a long symbol raises the peak. With less, a call that has to start the server answers `low_memory`; a server already running is not checked. `0` turns the check off. Must not be negative. |
-| `log_level` | `LogLevel` | `info` | `debug`, `info`, `warn` or `error`. |
-| `log_max_size_mb` | `LogMaxSizeMB` | `10` | Size at which `ragcode.log` is rotated. Must be positive. |
-| `exclude_patterns` | `ExcludePatterns` | `node_modules`, `vendor`, `target`, `build`, `dist`, `__pycache__` | Directory names skipped while indexing and watching. Hidden directories are always skipped. Setting the key replaces the whole list. |
-| `max_files` | `MaxFiles` | `20000` | A workspace whose full walk finds more indexable files is not indexed: the run fails with the count and the tools show it as `index.error`, so a wrong root (a folder of many projects) does not cost hours of embedding. Watcher runs on an indexed workspace are not counted. `0` = no limit. Must not be negative. Read at server start. |
-| `allowed_workspace_paths` | `AllowedWorkspacePaths` | empty | When set, only workspaces under one of these directories can be used. Entries must be absolute. Checked by the [`engine`](../../engine/README.md). |
-| `auto_index` | `AutoIndex` | `true` | Index a workspace on its own (first use, catch-up at start, watcher). `false` leaves indexing to an explicit `rag_index_workspace`, and no watcher starts. |
-| `watch_enabled` | `WatchEnabled` | `true` | Watch indexed workspaces for file changes (only when `auto_index` is also on). |
-| `watch_debounce` | `WatchDebounce` | `1s` | Go duration the watcher waits for changes to settle. Must not be negative. |
-| `auto_create_ide_rules` | `AutoCreateIDERules` | `true` | Let `rag_index_workspace` write `<workspace>/.ragcode/RAGCODE.md` and the IDE pointer lines. |
-| `auto_update` | `AutoUpdate` | `true` | At server start, install a newer release over `~/.ragcode/bin/rag-code-mcp` (GitHub asked at most once a day). See [update](../update/README.md). |
-| `update_source` | `UpdateSource` | empty | Where releases come from: empty is GitHub; a directory with the release archive and `checksums.txt`, or a URL answering like the GitHub latest-release API, for testing. |
+| YAML key | Default | Meaning |
+|:---|:---|:---|
+| `embed_runtime` | `auto` | Which llama.cpp build runs the model: `auto`, `cpu` or `vulkan`. |
+| `embed_model` | empty | Absolute path of your own `.gguf` model, instead of the downloaded one. See [below](#embed_model). |
+| `llama_server` | empty | Absolute path of your own `llama-server` binary, instead of the downloaded one. |
+| `embed_threads` | a third of the logical CPUs, at least 2 | CPU threads for the model. `0` lets llama.cpp choose, which means every performance core. |
+| `embed_max_tokens` | `8192` | How much of one symbol the model reads, from `256` to `32768` tokens. See [below](#embed_max_tokens). |
+| `embed_idle_stop` | `30m` | How long the model stays loaded after the last use. At least `1m`, or `0` for never stopping. |
+| `embed_warm_start` | `false` | Load the model in the background at start. It downloads nothing, and needs twice `min_free_memory_mb` of free memory. |
+| `min_free_memory_mb` | `750` | Free memory needed to load the model. See [below](#min_free_memory_mb). |
+| `log_level` | `info` | `debug`, `info`, `warn` or `error`. |
+| `log_max_size_mb` | `10` | Size at which the log file is rotated. Must be positive. |
+| `exclude_patterns` | `node_modules`, `vendor`, `target`, `build`, `dist`, `__pycache__` | Directories that are not indexed or watched, at any depth. These are exact names, not glob patterns. Hidden directories are always skipped. |
+| `max_files` | `20000` | A workspace with more indexable files than this is not indexed. `0` means no limit. |
+| `allowed_workspace_paths` | empty | When set, only workspaces under these absolute paths can be used. |
+| `auto_index` | `true` | Index a workspace on first use, at server start and when files change. With `false`, indexing is left to `rag_index_workspace`. |
+| `watch_enabled` | `true` | Watch indexed workspaces for changes. Needs `auto_index`. |
+| `watch_debounce` | `1s` | How long the watcher waits for changes to settle. |
+| `auto_create_ide_rules` | `true` | Let `rag_index_workspace` write `.ragcode/RAGCODE.md` in the workspace, and a pointer line to it in the rule files of the AI clients. |
+| `auto_update` | `true` | Install newer releases at server start. See [update](../update/README.md). |
+| `update_source` | empty | Where releases come from. Empty means GitHub. For testing, a directory with the release archive and `checksums.txt`, or a URL that answers like the GitHub release API. |
 
-`embed_threads`, `embed_model` and `llama_server` are commented out in
-`default.yaml` on purpose: the written file does not pin a CPU count or a
-path, so the defaults keep following the machine.
+Some behaviour is easy to trip over:
+
+- A list in the file replaces the default list. To add one directory to
+  `exclude_patterns`, repeat the others. An empty `exclude_patterns:` turns
+  off all exclusions by name except hidden directories.
+- Durations need a unit: `30m`, `1s`. A bare `0` works for `embed_idle_stop`
+  only. For `watch_debounce` write `0s`.
+- Numbers must not be negative.
+- `embed_threads`, `embed_model` and `llama_server` are commented out in
+  `default.yaml`. The file would otherwise pin the CPU count or a path of the
+  machine it was written on.
+
+`auto` picks Vulkan when it finds an NVIDIA driver and a Vulkan loader, and
+the CPU otherwise. macOS has a single build, with Metal. See
+[llama](../llama/README.md).
+
+With `embed_idle_stop: 0`, a RagCode killed on Windows or macOS leaves its
+model server running until the next RagCode start removes it.
+
+`max_files` protects against a wrong root, such as a home directory, which
+could cost hours of embedding. Only a [full run](../../engine/README.md#job-queue)
+counts the files. A files run, which the watcher queues for an edit, does not.
+
+### `embed_model`
+
+The index stores which model made it. A different model file therefore
+re-embeds every workspace after a restart, even under the same file name.
+[llama](../llama/README.md#model-name-and-the-index) explains how RagCode tells
+two files apart, and which edits it misses.
+
+Change the file while RagCode is stopped. If it is replaced while RagCode runs,
+[loading it is refused](../../embed/README.md#model-check) until you restart
+RagCode or put the old file back.
+
+### `embed_max_tokens`
+
+One token is about 3 to 4 bytes of code, so the default covers a function,
+class or section of roughly 24 KB. A longer symbol is found by its first part
+only. Its stored content stays complete.
+
+The built-in model takes at most 8192 tokens, so a higher value is refused
+unless `embed_model` is set. With your own model, use its context length. A
+higher value is harmless for the result, but each long symbol then costs an
+extra refused request.
+
+A lower value makes long symbols faster to index and lowers the peak memory of
+the embedding server, which matters on a CPU. The
+[embed README](../../embed/README.md#speed-on-one-machine) has measurements.
+
+Changing the value re-embeds each workspace on its next index run.
+
+### `min_free_memory_mb`
+
+With less free memory than this, a call that has to load the model answers
+`low_memory` instead of making the machine swap. `0` turns the check off.
+
+The check covers loading only. A model already loaded is not checked again,
+and a long symbol can raise its memory later. On a CPU machine short of
+memory, lower `embed_max_tokens` as well.
 
 ### Environment overrides
-
-Applied after the file, before validation. An empty variable does not
-override.
 
 | Variable | Overrides |
 |:---|:---|
@@ -95,82 +133,71 @@ override.
 | `RAGCODE_LLAMA_SERVER` | `llama_server` |
 | `MCP_LOG_LEVEL` | `log_level` |
 | `RAGCODE_UPDATE_SOURCE` | `update_source` |
-| `RAGCODE_ALLOWED_PATHS` | `allowed_workspace_paths`, as an OS path list (`:` on Linux/macOS, `;` on Windows); blank entries are dropped |
-| `RAGCODE_HOME` | not a key: moves the whole global directory (see `HomeDir`) |
+| `RAGCODE_ALLOWED_PATHS` | `allowed_workspace_paths`, as a list separated by `:`, or by `;` on Windows |
+| `RAGCODE_HOME` | No key. It moves the whole `~/.ragcode` directory. |
 
-Priority, highest first: environment, `config.yaml`, `Default()`. The server's
-`-log-level` flag is applied after `Load`, so it wins over all of them.
+The environment wins over the file, and the server's `-log-level` flag wins
+over both. An empty variable changes nothing.
+
+`RAGCODE_ALLOWED_PATHS` is an exception to watch for: a value with only
+separators or spaces is not empty. It clears the list from the file, and with
+it the restriction.
 
 ## Key functions
 
 ### `HomeDir() string` and `DefaultPath() string`
 
-`HomeDir` returns `$RAGCODE_HOME` when set, otherwise `<user home>/.ragcode`
-(falling back to `.ragcode` in the working directory if the user home cannot
-be determined). The result is always absolute: a relative `RAGCODE_HOME` is
-resolved against the working directory, because `llama-server` runs from its
-own directory and would not find a relative path.
-`DefaultPath` is `HomeDir()/config.yaml`. Every other package builds its paths
-(`bin/`, `index/`, `logs/`, `roots.json`) from `HomeDir`.
+`HomeDir` returns `$RAGCODE_HOME` or `~/.ragcode`. Build every path under the
+RagCode directory from it, never from the user's home. The result is always
+absolute, because `llama-server` runs in its own directory and would not find
+a relative path.
 
 ### `Load(path string) (Config, error)`
 
-```go
-cfg, err := config.Load(config.DefaultPath())
-if err != nil {
-    return err // "config: ..." with the file and field
-}
-```
+`Load` starts from `Default()`, applies the file, then the environment, and
+validates the result. When the file is missing, it writes `default.yaml`
+there and creates the directory.
 
-1. Start from `Default()`.
-2. If `path` does not exist, create its directory (`0755`) and write the
-   embedded `default.yaml` there (`0644`); the defaults are used as is.
-   Otherwise unmarshal the YAML over the defaults.
-3. Apply the environment overrides.
-4. `Validate`.
-
-Errors are prefixed `config:`: `create dir`, `write default`, `read <path>`,
-`parse <path>`, or the first invalid field. On error the partially filled
-`Config` is returned too.
+On error it also returns the partly filled `Config`. Do not use it.
 
 ### `Validate() error`
 
-Returns the first invalid field: `embed_model` not an absolute path ending in
-`.gguf`, `embed_runtime` other than `auto`, `cpu` or `vulkan`, `llama_server`
-not an absolute path, unknown `log_level`, negative `embed_threads`,
-`embed_max_tokens` outside 256..32768 or over 8192 with the built-in model,
-`embed_idle_stop` negative or under one minute (other than 0),
-negative `max_files`, negative `min_free_memory_mb`,
-non-positive `log_max_size_mb`, negative `watch_debounce`, or a relative
-`allowed_workspace_paths` entry.
+Returns the first invalid field. `Load` already calls it. Call it again after
+you change a field by hand, as the server does for `-log-level`.
+
+### `Redacted(raw string) string`
+
+Hides the password in a `user:password@` URL. Use it for `update_source` in
+every message and log line. In a mistyped URL that cannot be parsed, it hides
+everything before the last `@`. A token written as the user name, as in
+`https://<token>@host`, is not hidden.
 
 ### `NewLogger(level string, w io.Writer) *slog.Logger`
 
-A `slog` text handler at `level`. An unknown level falls back to `info`
-(`Load` has already rejected unknown levels from the file and environment).
+Returns a text logger. An unknown level becomes `info` without an error, so
+validate the level first.
 
 ## Log file and rotation
 
-`OpenLogFile(path, maxMB)` returns an `io.WriteCloser` used by
-[`cmd/rag-code-mcp`](../../cmd/rag-code-mcp/README.md) for
-`$RAGCODE_HOME/logs/ragcode.log`.
+`OpenLogFile(path, maxMB)` opens the file for appending. A file over the limit
+is renamed to `<path>.1`, which replaces the previous backup. The size is
+checked at open and then every 1000 writes, so the file can grow past the
+limit in between.
 
-- On open: if the file is larger than `maxMB`, it is renamed to
-  `path + ".1"` (one backup; an older `.1` is replaced), then `path` is
-  opened for appending (`0644`).
-- Every 1000 writes the current size is checked; over the limit the file is
-  closed, rotated and reopened.
-- **Several processes share the file.** Before each write the writer checks
-  that `path` is still the file it holds open (`os.SameFile`). If another
-  server rotated it, this one reopens `path`, so it never keeps appending to
-  an unlinked file.
-- **Windows:** renaming a file another process holds open fails. During
-  writes the rename error is ignored and writing continues to the oversized
-  file; the rotation is retried 1000 writes later. The rotation at open is
-  not forgiving: `OpenLogFile` returns the error, and the server then logs
-  to stderr (`logging to stderr: ...`).
-- Writes are serialised with a mutex, so the writer is safe for concurrent
-  use within one process.
+Several server processes write to the same file, and any of them may rotate
+it. Before each write, the writer checks that the path still leads to the file
+it holds open, and reopens it if not. Otherwise it would go on writing to the
+renamed backup. This does not cover a log file that was deleted and not created
+again: a running server keeps writing to the deleted file, and those lines are
+lost. Restart the server after deleting the log.
+
+On Windows, a file that another process holds open cannot be renamed. The two
+moments of rotation handle this differently:
+
+- During writes the failure is ignored. The file keeps growing, and the
+  rotation is tried again 1000 writes later.
+- At open, `OpenLogFile` returns the error. The server then logs to stderr
+  for as long as it runs.
 
 ## Testing
 
@@ -178,13 +205,11 @@ A `slog` text handler at `level`. An unknown level falls back to `info`
 go test ./internal/config/
 ```
 
-No build tags. Tests use `t.TempDir()` and `t.Setenv`, so they do not touch
-the real `~/.ragcode`.
+`zz_verify_test.go` holds the odd inputs: wrong types, unwritable directories,
+concurrent writes during a rotation. No test touches the real `~/.ragcode`.
 
 ## See also
 
-- [internal](../README.md)
 - [cmd/rag-code-mcp](../../cmd/rag-code-mcp/README.md): loads the config and opens the log
-- [engine](../../engine/README.md): `auto_index`, `watch_*`, `allowed_workspace_paths`, `exclude_patterns`
-- [embed](../../embed/README.md): `embed_runtime`, `embed_model`, `llama_server`, `embed_threads`, `embed_max_tokens`, `min_free_memory_mb`
-- [install](../install/README.md): writes the config on install
+- [engine](../../engine/README.md): indexing, watching and allowed paths
+- [embed](../../embed/README.md): what the `embed_*` keys do to `llama-server`

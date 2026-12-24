@@ -2,31 +2,28 @@
 
 # Internal Packages
 
-Application-level packages that only the two RagCode binaries need. Go's
-`internal/` rule means nothing outside the `github.com/doITmagic/rag-code-mcp/v2`
-module can import them.
+These packages put RagCode on a machine, configure it and assemble the server.
+The indexing and search code is in the top-level packages (`parser`, `index`,
+`engine`, `embed`, `store`, `vecdb`, `tools`).
 
-The split is simple:
-
-- **Top-level packages** (`parser`, `index`, `engine`, `embed`, `store`,
-  `vecdb`, `tools`) are the indexing and search machinery.
-- **`internal/`** is everything around it: reading the user's configuration,
-  wiring the machinery into an MCP server, and putting the program on (or
-  taking it off) a machine.
+Go does not let code outside the `github.com/doITmagic/rag-code-mcp/v2` module
+import anything from `internal/`.
 
 ## Sub-packages
 
-| Package | What it does | Used by |
+| Package | What it does | Imported by |
 |:---|:---|:---|
-| [`app`](./app/README.md) | Wires config, embedder, store, engine, parsers and MCP tools into one `*mcp.Server`. | [`cmd/rag-code-mcp`](../cmd/rag-code-mcp/README.md), tests |
-| [`config`](./config/README.md) | Loads `~/.ragcode/config.yaml` (written from `default.yaml` on first run), applies environment overrides, validates; builds the logger and the rotating log file. | almost everything |
-| [`idepaths`](./idepaths/README.md) | The table of 14 IDE MCP config files and the code that adds or removes the `ragcode` entry in them. | `install`, `uninstall` |
-| [`install`](./install/README.md) | The installer: binary copy, config, download of the embedding runtime and model, IDE configs, PATH, removal of a RagCode v1 install and of an old `ragcode-ollama` container. | [`cmd/rag-code-install`](../cmd/rag-code-install/README.md) |
-| [`llama`](./llama/README.md) | The embedding runtime on disk: pinned llama.cpp `llama-server` and GGUF model, downloaded once and checked by SHA-256. | [`app`](./app/README.md), `install`, `uninstall`, [`embed`](../embed/README.md) |
-| [`update`](./update/README.md) | The release check (cached a day), version order, and the update that installs a newer release over `~/.ragcode/bin/rag-code-mcp` after checking its SHA-256. | [`cmd/rag-code-mcp`](../cmd/rag-code-mcp/README.md), [`tools`](../tools/README.md) |
-| [`uninstall`](./uninstall/README.md) | The uninstaller: stop running servers, remove IDE entries, per-workspace data, `~/.ragcode`, the PATH line and optionally the Docker containers of earlier versions. | `cmd/rag-code-install -uninstall`, `cmd/rag-code-mcp -uninstall`, `install` (for `Binary` and `StopProcess`) |
+| [`app`](./app/README.md) | Builds the MCP server from the configuration: embedder, store, engine, parsers and tools. | `cmd/rag-code-mcp` |
+| [`config`](./config/README.md) | Loads and validates `~/.ragcode/config.yaml`. Provides the logger and the rotating log file. | `cmd/rag-code-mcp`, `engine`, `index`, `tools` and every package here except `idepaths` |
+| [`idepaths`](./idepaths/README.md) | Knows the MCP config file of 14 AI clients, and adds or removes the `ragcode` entry. | `install`, `uninstall` |
+| [`install`](./install/README.md) | Installs RagCode and removes what v1 left behind. | `cmd/rag-code-install` |
+| [`llama`](./llama/README.md) | Downloads and checks the pinned `llama-server` and embedding model. | `app`, `install`, `uninstall` |
+| [`uninstall`](./uninstall/README.md) | Removes RagCode. Also finds and removes the old `ragcode-ollama` container. | both commands, `install` |
+| [`update`](./update/README.md) | Checks for a newer release and installs it over the server binary. | `cmd/rag-code-mcp`, `install`, `tools` |
 
 ## Dependency graph
+
+An arrow means "imports". The imports between top-level packages are left out.
 
 ```mermaid
 graph TD
@@ -34,45 +31,62 @@ graph TD
     MCP --> CFG[config]
     MCP --> UN[uninstall]
     MCP --> UPD[update]
-    TOOLS --> UPD
-    UPD --> CFG
     INST[cmd/rag-code-install] --> IN[install]
     INST --> UN
     APP --> CFG
+    APP --> LL[llama]
+    APP --> TOP["embed, store, parser/*"]
     APP --> ENG[engine]
     APP --> TOOLS[tools]
-    APP --> STORE[store]
-    APP --> EMBED[embed]
-    APP --> PARSERS[parser/*]
     IN --> CFG
     IN --> IDE[idepaths]
+    IN --> LL
     IN --> UN
+    IN --> UPD
     UN --> CFG
     UN --> IDE
+    UN --> LL
     UN --> ENG
+    LL --> CFG
+    LL --> IDX[index]
+    UPD --> CFG
+    UPD --> IDX
+    TOOLS --> CFG
+    TOOLS --> UPD
+    ENG --> CFG
+    IDX --> CFG
 ```
 
-`config` imports nothing from the module, so any package (including
-[`engine`](../engine/README.md) and [`tools`](../tools/README.md)) can depend
-on it without cycles. `uninstall` imports `engine` only for
-`engine.ReadRoots` (the workspaces to clean), `engine.PointerFiles` and
-`engine.IDEPointer`, so it removes exactly what `engine.WriteIDERules` added.
+Some of these arrows are not obvious:
+
+- `config` imports nothing from the module, so any package can import it
+  without a cycle. Keep it that way.
+- `embed` does not import `llama`. It declares a `Runtime` interface, and
+  `app` passes it the one from `llama`.
+- `llama` and `update` import `index` only for its file lock and its atomic
+  write.
+- `uninstall` imports `engine` for the list of known workspaces and for the
+  exact line `engine.WriteIDERules` added to their rule files, so that it
+  removes that line and nothing else.
 
 ## Files on disk owned by these packages
 
-| Path | Written by | Removed by |
-|:---|:---|:---|
-| `~/.ragcode/config.yaml` | `config.Load` (when missing) | `uninstall` |
-| `~/.ragcode/logs/ragcode.log`, `ragcode.log.1` | `config.OpenLogFile` | `uninstall` |
-| `~/.ragcode/bin/rag-code-mcp[.exe]` | `install`; replaced by `update` | `uninstall` |
-| `~/.ragcode/cache/update.json`, `update.lock`, `bin/rag-code-mcp.exe.old` (Windows) | `update` | `uninstall` |
-| IDE MCP configs (see [idepaths](./idepaths/README.md)) | `install` via `idepaths` | `uninstall` via `idepaths` |
-| `~/.bashrc` or `~/.zshrc` PATH line | `install` | `uninstall` |
+| Path | Written by |
+|:---|:---|
+| `~/.ragcode/config.yaml` | `config.Load`, when the file is missing |
+| `~/.ragcode/logs/ragcode.log`, `ragcode.log.1` | `config.OpenLogFile` |
+| `~/.ragcode/bin/rag-code-mcp` (`.exe` on Windows) | `install`, then `update` |
+| `~/.ragcode/llama/`, `~/.ragcode/models/`, `~/.ragcode/cache/llama.lock` | `llama` |
+| `~/.ragcode/cache/update.json`, `update.lock` | `update` |
+| `~/.ragcode/cache/ollama-volume-pending`, `ollama-removed` | `cmd/rag-code-mcp`; `install` writes only the first |
+| MCP configs of the AI clients | `idepaths`, called by `install` |
+| the PATH line in `~/.bashrc` or `~/.zshrc` | `install`, not on Windows |
 
-`~/.ragcode` is `$RAGCODE_HOME` when that variable is set. The index under
-`~/.ragcode/index/` and `~/.ragcode/roots.json` are written by the
-[`store`](../store/README.md) and [`engine`](../engine/README.md); the
-uninstaller deletes them with the rest of `~/.ragcode`.
+`~/.ragcode` moves to `$RAGCODE_HOME` when that variable is set. The
+[root README](../README.md#where-data-lives) lists every file there, including
+those of the other packages. [`uninstall`](./uninstall/README.md) removes them.
+From the client configs and the shell files it takes out only RagCode's own
+entry.
 
 ## Testing
 
@@ -80,14 +94,11 @@ uninstaller deletes them with the rest of `~/.ragcode`.
 go test ./internal/...
 ```
 
-Each package has `zz_verify_test.go` files with independent verification
-tests next to the regular `*_test.go` files. The installer and uninstaller
-tests use a temporary `HOME`, a fake `docker` shell script on `PATH` and a
-stubbed download; they skip on Windows. A fake `codex` script is used only by
-the idepaths tests.
+The tests do not touch your installation: they use temporary directories, a
+fake `docker` script and stubbed downloads. Tests that need a shell script are
+skipped on Windows.
 
 ## See also
 
-- [RagCode overview](../README.md)
 - [cmd](../cmd/README.md): the binaries built on these packages
-- [engine](../engine/README.md), [tools](../tools/README.md): what `app` wires together
+- [engine](../engine/README.md) and [tools](../tools/README.md): what `app` puts together

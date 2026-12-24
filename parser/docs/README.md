@@ -2,76 +2,68 @@
 
 # Documentation and Data Analyzer
 
-The `docs` package makes prose and configuration searchable next to code. It
-splits Markdown and reStructuredText into sections, JSON / YAML / TOML into
-keys, and any other text into fixed line windows. Every output symbol has
-kind `chunk`.
+This package makes prose and configuration searchable next to code. It cuts
+Markdown and reStructuredText into sections, JSON, YAML and TOML into keys,
+and plain text into windows of lines. Every symbol it returns has the kind
+`chunk`.
 
-No tree-sitter here: Markdown, reST and TOML use line scanners (the package
-notes that the tree-sitter Markdown grammar cost about 1 s per MB on flat
-CHANGELOG-style files), JSON uses `encoding/json`'s token decoder and YAML
-uses `gopkg.in/yaml.v3`.
+It does not use tree-sitter. The Markdown grammar is too slow on long flat files
+such as changelogs, so Markdown, reST and TOML have line scanners.
+JSON goes through `encoding/json` and YAML through `gopkg.in/yaml.v3`.
 
 ## Where it sits
 
-- **Registered** from `init()`; the binary pulls it in through a blank import
-  in [`internal/app`](../../internal/app/README.md).
-- **Called** by [`index`](../../index/README.md) and
-  [`tools`](../../tools/README.md) through `parser.Analyze`.
-- **Calls** `RelModule` and `Finalize` from [parser](../README.md). No file
-  system access.
+The package registers itself from `init()`, and
+[`internal/app`](../../internal/app/README.md) imports it. It works on the
+bytes it is given and never reads another file.
 
-| Property | Value |
-|----------|-------|
-| Language | `docs` |
-| Extensions | `.md`, `.mdx`, `.markdown`, `.json`, `.yaml`, `.yml`, `.toml`, `.txt`, `.rst` |
-
-| Extension | Handler | Fallback |
-|-----------|---------|----------|
-| `.md`, `.mdx`, `.markdown` | `markdown` (ATX headings) | line windows when there is no heading |
-| `.rst` | `rst` (underlined titles) | line windows when there is no title |
-| `.json` | `json` | line windows for invalid JSON or a non-object top level |
-| `.yaml`, `.yml` | `yaml` | line windows when the first document fails to decode or yields no keys |
-| `.toml` | `toml` | line windows when no table or key is found |
-| `.txt` | `plain` (200-line windows) | |
+| Extension | Cut by | Falls back to line windows when |
+|-----------|--------|---------------------------------|
+| `.md`, `.mdx`, `.markdown` | headings | there is no heading |
+| `.rst` | underlined titles | there is no title |
+| `.json` | keys | a key or value does not decode, there are comments, or the top level is not an object with keys |
+| `.yaml`, `.yml` | keys | the first document is invalid, or no document is a mapping |
+| `.toml` | tables and keys | there is no table or key |
+| `.txt` | 200-line windows | |
 
 ## Common shape of a chunk
 
 | Field | Value |
 |-------|-------|
-| `Kind` | `chunk` |
-| `Module` | Path relative to the root without extension (`docs/guide`); the stem for a file outside the root |
+| `Module` | Path relative to the root, without extension (`docs/guide`) |
 | `Name` | Heading, title, key, or file stem |
-| `Owner` | Parent heading (Markdown) or parent key / table (data files) |
-| `Signature` | The first line of the chunk (the heading or key line), at most 200 bytes |
-| `Content` | The chunk's lines |
-| `Exported` | always true |
-| `Metadata` | `doc=readme` for files whose name starts with `README.` |
+| `Owner` | Parent heading (Markdown), parent key (JSON, YAML) or table (TOML). Only its name, not a path. |
+| `Signature` | First line of the chunk, at most 200 bytes |
+| `Exported` | Always true |
+| `Metadata` | `doc=readme` when the file name starts with `README.`, in any case |
 
-A file emits at most 500 symbols.
+A file gives at most 500 symbols. The rest are dropped without a warning.
 
 ## Markdown
 
-- One chunk per ATX heading (`#` to `######`). A heading spans to the line
-  before the next heading of the same or a higher level, so a chunk includes
-  its subsections.
-- The **owner** is the nearest enclosing heading of a lower level (its name
-  only, not a path).
-- Lines inside fenced blocks (```` ``` ```` or `~~~`) and lines indented
-  more than three spaces are never headings.
-- A closing `#` sequence is stripped only when a space precedes it
-  (`Guide #` -> `Guide`, `C#` stays `C#`). An empty heading is named after
-  the file stem.
-- Text before the first heading becomes a chunk named after the file stem.
-- A section longer than 400 lines (trailing blank lines dropped) is split
-  into parts named `Name (1/3)`, `Name (2/3)`, ...; every part keeps the
-  heading as its signature.
-- **Links**: every non-image local link in a section's own text (before its
-  first subsection) adds an `imports` relation on the part holding the line.
-  The target qualified name is the linked file's module when the link stays
-  inside the root and points at a documented extension (`.md .mdx .markdown
-  .rst .txt .json .yaml .yml .toml`); `""` otherwise. Anchors (`#x`),
-  absolute paths (`/x`) and URLs (anything containing `:`) are skipped.
+Each `#` to `######` heading becomes one chunk. It runs to the next heading of
+the same or a higher level, so it includes its subsections. Its owner is the
+nearest heading above it with a lower level. An empty heading takes the name
+of the file.
+
+Lines inside fenced blocks, or indented by more than three spaces, are not
+headings. A closing `#` is removed only after a space: `Guide #` becomes
+`Guide`, and `C#` stays `C#`. Text before the first heading becomes a chunk
+named after the file.
+
+A section over 400 lines is split into `Name (1/3)`, `Name (2/3)` and so on.
+Every part keeps the heading as its signature.
+
+Each local link adds an `imports` relation to the section that contains it,
+not to the parent sections. The target is the module of the linked file
+(`specs/spec`) when that file is inside the root and has one of the extensions
+above. For any other local link the target is empty. Images, anchors (`#x`),
+absolute paths (`/x`) and anything with a `:` are skipped.
+
+The target names a file, not a chunk, so the indexer normally stores the relation
+without linking it. It links only when the path happens to match the qualified
+name of a symbol. A link to `api/server.md` can then point at a function `server`
+in a module `api`.
 
 ### Example
 
@@ -95,78 +87,86 @@ Steps.
 | `README.Project` | | 3-9 |
 | `README.Project.Install` | `Project` | 7-9 |
 
-`README.Project` has an `imports` relation to `specs/spec.md#rules` with target
-`specs/spec`. All three carry `Metadata["doc"] = "readme"`.
+`README.Project` has an `imports` relation to `specs/spec.md#rules` with the
+target `specs/spec`.
 
 ## reStructuredText
 
-A title is a text line followed by a line of one repeated punctuation
-character (`= - ~ ^ " ' * + # : . _`, at least 3 long and at least as long
-as the title). An overline equal to the underline is folded into the section.
-Each title spans to the next one. Owners are not tracked, and links are not
-extracted. Long sections are split like Markdown.
+A title is a line of text followed by an underline: one of
+`= - ~ ^ " ' * + # : . _` repeated, at least 3 long and at least as long as
+the title. An equal line above the title belongs to the section. Each section
+runs to the next title, whatever its level, and long ones are split as in
+Markdown.
+
+Text before the first title becomes a chunk named after the file. Sections have
+no owner, because in reST the level depends on the order in which the underline
+characters first appear, and the scanner does not track it. Links are not read.
 
 ## JSON
 
-Top-level members become chunks; members of a nested object become chunks
-owned by their parent key. Deeper levels stay inside the parent's content and
-arrays are never expanded. A chunk spans from the key's line to the value's
-last line, but its content is the exact `"key": value` source, so a minified
-one-line file does not repeat the whole file in every chunk. Content is
-capped at 100 lines and 16 KiB.
+The top-level members become chunks. When a member is an object, its own
+members become chunks too, owned by the parent key. Deeper levels stay in the
+content, and arrays are never expanded.
+
+The lines of a chunk run from the key to the end of the value, but `Content`
+is only the `"key": value` source. In a minified file every key is on the same
+line, and each chunk would otherwise repeat the whole file.
+
+For all three data formats, `Content` stops at 100 lines or 16 KiB. The line
+range stays the real one.
 
 ## YAML
 
-Every document of a multi-document file is decoded into a `yaml.Node` tree.
-Mapping keys of the top level become chunks, and keys of a nested mapping
-become chunks owned by their parent key; deeper levels stay in the content.
-Because `yaml.v3` records only start lines, a key spans to the line before
-the next key (or the next document's `---`). Content is capped at 100 lines
-and 16 KiB.
+The keys of every document become chunks, two levels deep as in JSON. The
+library reports only where a key starts, so a chunk runs to the line before the
+next key or the next `---`. If a later document is invalid, the ones before it
+are still used.
 
 ## TOML
 
-`[table]` and `[[table]]` headers become chunks, and keys become chunks
-owned by the current table (the owner is the table name as written, e.g.
-`tool.poetry`). A key spans to the line before the next key or header, so
-multi-line values stay attached; a table spans to the next header. Content is
-capped at 100 lines and 16 KiB.
+`[table]` and `[[table]]` headers become chunks that run to the next header.
+Keys become chunks owned by the current table, whose name is kept as written
+(`tool.poetry`). A key runs to the line before the next key or header, so
+multi-line values stay with it.
+
+For `/ws/config.toml` this gives `config.server` and `config.server.port`:
 
 ```toml
 [server]
 port = 8080
 ```
 
-For `/ws/config.toml`: `config.server` and `config.server.port`.
-
 ## Plain text
 
-`.txt` files (and every fallback) are cut into 200-line windows; blank
-windows are skipped. A single window is named after the file stem, several
-are named `stem (1/k)`, `stem (2/k)`, ...
+Text is cut into windows of 200 lines, and blank windows are skipped. A single
+window takes the name of the file. Several are named `stem (1/3)`,
+`stem (2/3)` and so on.
 
 ## Known limitations visible in the code
 
-- The TOML scanner is line based: a line inside a multi-line string that
-  looks like `k = v` is read as a key.
-- A one-line YAML flow mapping gives every key up to 16 KiB of the shared
-  line as content.
-- reST sections have no owners and no link relations.
-- Data files are indexed two levels deep; arrays are not expanded.
+- Markdown headings underlined with `===` or `---` are not recognized.
+- Front matter is read as text, so a `# comment` in it becomes a heading.
+- Markdown links inside fenced blocks count as links. Reference links
+  (`[text][ref]`) do not.
+- JSON cut off after a complete member still gives its keys, and text after the
+  top-level object is ignored.
+- The TOML scanner reads line by line. A line `k = v` inside a multi-line
+  string is taken for a key. A row `[1, 2]` of a nested array without a
+  trailing comma is taken for a table, which then owns the keys after it.
+- A one-line YAML mapping gives every key up to 16 KiB of that line.
+- reST titles underlined with backticks are not recognized. Lengths are
+  compared in bytes, so a title with accented letters needs an underline
+  longer than the text.
 
 ## Files
 
 | File | Contents |
 |------|----------|
-| `docs.go` | Package doc, registration, limits, extension dispatch, the per-call `doc` state, chunk building and splitting, plain-text windows, the Markdown heading scanner with link relations, the reST title scanner, byte-offset-to-line helpers. |
-| `data.go` | Data files: the JSON member walker (`jsonObject`, `jsonValue`), the YAML node walker, the TOML line scanner, and content capping. |
+| `docs.go` | Registration, limits, dispatch by extension, chunks, Markdown, reST and plain text. |
+| `data.go` | JSON, YAML and TOML. |
 
-### Tests
-
-| File | Covers |
-|------|--------|
-| `docs_test.go` | A README with fences, nesting and links; splitting of long sections; Markdown without headings; JSON (nested objects, invalid and non-object input, long values capped); YAML (and invalid YAML falling back); TOML; a 2000-line text file; reST; malformed and edge inputs; the symbol cap; registration; concurrency. |
-| `zz_verify_test.go` | Verification tests: links and headings, nested TOML arrays, minified JSON content size, keys on their own line, YAML comments after `---`, timing, robustness, a CHANGELOG-style file, data edge cases, Markdown owners and spans, JSON / YAML / TOML nesting, reST and module names, determinism and the cap, content-size guards for minified JSON and split sections. |
+`docs_test.go` covers each format. `zz_verify_test.go` holds the edge cases,
+with checks on parse time and content size.
 
 ## Testing
 

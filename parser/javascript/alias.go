@@ -1,6 +1,7 @@
 package javascript
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path"
@@ -200,7 +201,7 @@ func readConfig(root, cfg string) []byte {
 	if err != nil {
 		return nil
 	}
-	return raw
+	return bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) // some Windows editors write a byte order mark
 }
 
 func fileExists(p string) bool {

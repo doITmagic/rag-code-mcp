@@ -32,7 +32,7 @@ type pkg struct {
 	exports []pathAlias // in the order Node tries them
 }
 
-// maxGlobDirs bounds the directories the globs of one workspace visit.
+// maxGlobDirs bounds the directories the globs of one workspace read, and those its "!" globs read.
 // shortcut: packages past it stay unresolved, raise it for a repository that needs more.
 const maxGlobDirs = 20000
 
@@ -41,14 +41,26 @@ var (
 	unindexed = map[string]bool{"node_modules": true, "vendor": true, "target": true, "build": true, "dist": true}
 	// outputs are the directories builds write to: x.js there is the source only when there is no src/x.
 	outputs = map[string]bool{"dist": true, "build": true, "lib": true, "out": true, "es": true, "esm": true, "cjs": true}
+	// builtins are Node's modules without the node: prefix: they win over a package of that name.
+	builtins = map[string]bool{}
 )
+
+func init() {
+	for _, m := range strings.Fields(`assert assert/strict async_hooks buffer child_process cluster console constants crypto
+		dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises
+		module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl
+		stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty
+		url util util/types v8 vm wasi worker_threads zlib`) {
+		builtins[m] = true
+	}
+}
 
 // packageSpec resolves "name" or "name/sub" of a package of the workspace to
 // its source module, "" when there is no such package or file. The targets a
 // package.json names are mostly build output, so every condition is tried and
 // a target counts when its source exists, then the usual src/index and index.
 func (c *fileCtx) packageSpec(spec string) string {
-	if c.root == "" {
+	if c.root == "" || builtins[spec] {
 		return ""
 	}
 	parts := strings.SplitN(spec, "/", 3)
@@ -62,39 +74,46 @@ func (c *fileCtx) packageSpec(spec string) string {
 		return ""
 	}
 	sub := "." + spec[len(name):]
-	var try, late, decls []string
+	var try, built, decls []string
+	add := func(t string) {
+		t, decl := strings.CutSuffix(path.Clean(t), ".d.ts")
+		head, tail, _ := strings.Cut(t, "/")
+		if outputs[head] {
+			try = append(try, path.Join("src", tail))
+		} else {
+			try = append(try, t)
+		}
+		switch {
+		case unindexed[head]:
+		case decl:
+			decls = append(decls, t+".d")
+		case outputs[head]:
+			built = append(built, t)
+		}
+	}
 	for _, a := range p.exports {
 		star, ok := a.match(sub)
 		if !ok {
 			continue
 		}
 		for _, t := range a.targets {
-			if a.wildcard && !strings.Contains(t, "*") {
-				continue // one bundle for every subpath
-			}
-			t, decl := strings.CutSuffix(path.Clean(strings.ReplaceAll(t, "*", star)), ".d.ts")
-			head, tail, _ := strings.Cut(t, "/")
-			if outputs[head] {
-				try = append(try, path.Join("src", tail))
-			} else {
-				try = append(try, t)
-			}
-			switch {
-			case unindexed[head]:
-			case decl:
-				decls = append(decls, t+".d")
-			case outputs[head]:
-				late = append(late, t)
+			if !a.wildcard || strings.Contains(t, "*") { // else one bundle for every subpath
+				add(strings.ReplaceAll(t, "*", star))
 			}
 		}
 		break
 	}
-	if sub == "." {
-		try, late = append(try, "src/index"), append(late, "index")
-	} else {
-		try = append(try, sub, path.Join("src", sub))
+	usual := []string{"src/index", "index"}
+	switch src := filepath.Join(c.root, filepath.FromSlash(p.dir), "src", "index"); {
+	case sub != ".":
+		add(sub)
+		usual = []string{path.Join("src", sub)}
+	case len(try) == 0: // no field names an entry: Node loads index
+		slices.Reverse(usual)
+	case fileExists(src+".ts") || fileExists(src+".tsx"): // lib/x.js is compiled from it, else it may be the source itself
+		try = append(try, "src/index")
 	}
-	for _, t := range slices.Concat(try, late, decls) {
+	for _, t := range slices.Concat(try, built, usual, decls) {
 		if m := c.existing(path.Join(p.dir, t)); m != "" {
 			return m
 		}
@@ -152,20 +171,17 @@ type packageJSON struct {
 func readPackages(root, dir string) *packages {
 	ps := &packages{decl: path.Join(dir, "pnpm-workspace.yaml"), byName: map[string]pkg{}}
 	var globs struct{ Packages []string }
-	if raw := readConfig(root, ps.decl); raw != nil {
-		_ = yaml.Unmarshal(raw, &globs)
-	} else {
+	_ = yaml.Unmarshal(readConfig(root, ps.decl), &globs)
+	if len(globs.Packages) == 0 { // no such file, or pnpm settings only
 		ps.decl = path.Join(dir, "package.json")
 		var j packageJSON
-		if raw = readConfig(root, ps.decl); raw == nil || json.Unmarshal(raw, &j) != nil || j.Workspaces == nil {
-			return nil
-		}
+		_ = json.Unmarshal(readConfig(root, ps.decl), &j)
 		if json.Unmarshal(j.Workspaces, &globs.Packages) != nil {
 			_ = json.Unmarshal(j.Workspaces, &globs) // yarn: {"packages": [...], "nohoist": [...]}
 		}
 	}
-	if len(globs.Packages) == 0 { // pnpm settings only
-		return ps
+	if len(globs.Packages) == 0 { // yarn's nohoist alone, in a member package
+		return nil
 	}
 	found := map[bool]map[string]bool{false: {dir: true}, true: {}} // negated: directories; the declaring package counts too
 	seen := map[bool]map[string]bool{false: {}, true: {}}
@@ -197,23 +213,24 @@ func readPackages(root, dir string) *packages {
 // name. Like the index walk it enters no hidden, unindexed or symlinked one.
 // shortcut: {a,b} is not expanded, add it when a repository needs it.
 func expand(root, dir string, segs []string, seen, found map[string]bool) {
-	key := dir + "\x00" + strings.Join(segs, "/")
-	if seen[key] || len(seen) >= maxGlobDirs {
-		return
-	}
-	seen[key] = true
 	if len(segs) == 0 {
 		found[dir] = true
 		return
 	}
-	if segs[0] == "**" {
-		expand(root, dir, segs[1:], seen, found)
-	} else if !strings.ContainsAny(segs[0], "*?[") {
+	if !strings.ContainsAny(segs[0], "*?[") {
 		d := path.Join(dir, segs[0])
 		if fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(d))); err == nil && fi.IsDir() {
 			expand(root, d, segs[1:], seen, found)
 		}
 		return
+	}
+	key := dir + "\x00" + strings.Join(segs, "/")
+	if seen[key] || len(seen) >= maxGlobDirs {
+		return
+	}
+	seen[key] = true
+	if segs[0] == "**" {
+		expand(root, dir, segs[1:], seen, found)
 	}
 	entries, _ := os.ReadDir(filepath.Join(root, filepath.FromSlash(dir)))
 	for _, e := range entries {
@@ -283,10 +300,13 @@ func leaves(raw json.RawMessage, depth int) (out []string) {
 		}
 		for d.More() {
 			var v json.RawMessage
-			if _, err := d.Token(); err != nil || d.Decode(&v) != nil {
+			k, err := d.Token()
+			if err != nil || d.Decode(&v) != nil {
 				return out
 			}
-			out = append(out, leaves(v, depth+1)...)
+			if k != "test" { // a mock, never what importers get
+				out = append(out, leaves(v, depth+1)...)
+			}
 		}
 	}
 	return out

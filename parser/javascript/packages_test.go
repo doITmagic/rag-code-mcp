@@ -3,6 +3,7 @@ package javascript
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
@@ -95,6 +96,74 @@ func TestWorkspaceDeclarations(t *testing.T) {
 	writeAll(t, ws, map[string]string{"pnpm-workspace.yaml": "packages:\n  - libs/*\n", "docs/pnpm-workspace.yaml": "packages: ['.']\n"})
 	assert.Equal(t, "libs/lib/src/index.f", callTarget(t, ws, "app/a.ts", src, "app/a.run"))
 	assert.Equal(t, "lib.f", callTarget(t, ws, "docs/a.ts", src, "docs/a.run"))
+}
+
+// A file with workspace settings but no globs declares no workspace: the one
+// beside it or above it counts.
+func TestWorkspaceSettingsOnly(t *testing.T) {
+	src := "import { f } from 'lib';\nexport function run() { f(); }\n"
+	for name, files := range map[string]map[string]string{
+		"nohoist in a member": {"packages/app/package.json": `{"name": "app", "workspaces": {"nohoist": ["react-native/**"]}}`},
+		"pnpm in a member":    {"packages/app/pnpm-workspace.yaml": "onlyBuiltDependencies: [esbuild]\n"},
+		"pnpm at the root":    {"pnpm-workspace.yaml": "onlyBuiltDependencies: [esbuild]\n"},
+	} {
+		ws := t.TempDir()
+		writeAll(t, ws, map[string]string{"package.json": `{"workspaces": ["packages/*"]}`,
+			"packages/lib/package.json": `{"name": "lib"}`, "packages/lib/src/index.ts": "export function f() {}\n"})
+		writeAll(t, ws, files)
+		assert.Equal(t, "packages/lib/src/index.f", callTarget(t, ws, "packages/app/a.ts", src, "packages/app/a.run"), name)
+		assert.NotEmpty(t, analyzer{}.ProjectKey(parser.File{Path: filepath.Join(ws, "package.json"), Root: ws}), name)
+	}
+}
+
+// Which file a package's entry is, when several could be it.
+func TestWorkspaceEntryOrder(t *testing.T) {
+	const f = "export function f() {}\n"
+	for _, c := range []struct {
+		name, spec, want string
+		files            map[string]string
+	}{
+		{"committed lib beside another src", "lib", "p/lib/server.f",
+			map[string]string{"package.json": `{"name": "lib", "main": "lib/server.js"}`, "lib/server.js": f, "src/index.js": f}},
+		{"lib built from TypeScript", "lib", "p/src/index.f",
+			map[string]string{"package.json": `{"name": "lib", "main": "lib/bundle.js"}`, "lib/bundle.js": f, "src/index.ts": f}},
+		{"no entry field: index, as Node", "lib", "p/index.f",
+			map[string]string{"package.json": `{"name": "lib"}`, "index.js": f, "src/index.js": f}},
+		{"a test condition is not the source", "lib", "p/src/index.f",
+			map[string]string{"package.json": `{"name": "lib", "exports": {".": {"test": "./src/mocks.ts", "default": "./dist/index.js"}}}`, "src/mocks.ts": f, "src/index.ts": f}},
+		{"subpath in the build", "lib/lib/util", "p/src/util.f",
+			map[string]string{"package.json": `{"name": "lib", "main": "lib/index.js"}`, "lib/util.js": f, "src/util.ts": f}},
+		{"subpath in an unindexed build", "lib/dist/util", "p/src/util.f",
+			map[string]string{"package.json": `{"name": "lib"}`, "dist/util.js": f, "src/util.ts": f}},
+		{"subpath only in an unindexed build", "lib/dist/util", "lib/dist/util.f",
+			map[string]string{"package.json": `{"name": "lib"}`, "dist/util.js": f}},
+		{"Node builtin", "util", "util.f",
+			map[string]string{"package.json": `{"name": "util"}`, "src/index.ts": f}},
+		{"Node builtin subpath", "fs/promises", "fs/promises.f",
+			map[string]string{"package.json": `{"name": "fs"}`, "promises.ts": f}},
+		{"subpath no builtin has", "util/more", "p/more.f",
+			map[string]string{"package.json": `{"name": "util"}`, "more.ts": f}},
+		{"byte order mark", "lib", "p/src/index.f",
+			map[string]string{"../package.json": "\ufeff" + `{"workspaces": ["p"]}`, "package.json": "\ufeff" + `{"name": "lib"}`, "src/index.ts": f}},
+	} {
+		ws := t.TempDir()
+		writeAll(t, ws, map[string]string{"package.json": `{"workspaces": ["p"]}`})
+		for rel, body := range c.files {
+			writeAll(t, ws, map[string]string{"p/" + rel: body})
+		}
+		assert.Equal(t, c.want, callTarget(t, ws, "app/a.ts", "import { f } from '"+c.spec+"';\nexport function run() { f(); }\n", "app/a.run"), c.name)
+	}
+}
+
+// The limit of the globs counts each directory once.
+func TestWorkspaceGlobLimit(t *testing.T) {
+	ws := t.TempDir()
+	for i := range maxGlobDirs/2 + 100 {
+		require.NoError(t, os.MkdirAll(filepath.Join(ws, "a", strconv.Itoa(i)), 0o755))
+	}
+	writeAll(t, ws, map[string]string{"pnpm-workspace.yaml": "packages: ['**']\n",
+		"z/lib/package.json": `{"name": "lib"}`, "z/lib/index.js": "export function f() {}\n"})
+	assert.Equal(t, "z/lib/index.f", callTarget(t, ws, "app/a.ts", "import { f } from 'lib';\nexport function run() { f(); }\n", "app/a.run"))
 }
 
 // Globs and package.json files that lead out of the root are not followed.

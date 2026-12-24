@@ -178,22 +178,27 @@ A bare specifier that no alias explains may name a package of the workspace
 of `packages/common`, and is followed through its re-exports.
 
 The packages are those of the nearest directory, from the importing file up to the
-root, that has a `pnpm-workspace.yaml` or a `package.json` with `workspaces`. Each
-directory its globs match, and the declaring directory itself, counts when it has
-a `package.json` with a `name`. A nested workspace does not see the packages of
-the one around it.
+root, that has a `pnpm-workspace.yaml` with `packages` or a `package.json` with
+`workspaces`. A file that lists no globs, only settings such as yarn's `nohoist`,
+declares no workspace. Each directory the globs match, and the declaring directory
+itself, counts when it has a `package.json` with a `name`. A nested workspace does
+not see the packages of the one around it. The names of Node's own modules
+(`util`, `fs/promises`) are never packages of the workspace.
 
 The entry points of a `package.json` mostly name build output, which is not
 indexed. The first of these whose source file exists is taken:
 
 1. The targets of the matching `exports` key, in the order they are written and
-   under any condition. For the bare name, then those of `source`, `types`,
-   `module` and `main`. A target in `dist`, `build`, `lib`, `out`, `es`, `esm` or
-   `cjs` stands for the same path in `src`.
-2. For the bare name `src/index`. For a subpath, `pkg/sub`, the file `sub` or
-   `src/sub`.
-3. A target in `lib`, `out`, `es`, `esm` or `cjs` itself, then `index`, then a
-   declaration file.
+   under any condition but `test`. For the bare name, then those of `source`,
+   `types`, `module` and `main`. For a subpath, `pkg/sub`, then the file `sub`. A
+   target in `dist`, `build`, `lib`, `out`, `es`, `esm` or `cjs` stands for the same
+   path in `src`.
+2. For the bare name, `src/index` when it is a `.ts` or `.tsx` file: the target is
+   then compiled from it.
+3. A target in `lib`, `out`, `es`, `esm` or `cjs` itself.
+4. For the bare name `src/index`, then `index`; the other way round when no field
+   names an entry point. For a subpath `src/sub`.
+5. A declaration file.
 
 ### Re-exports
 
@@ -410,9 +415,12 @@ components (`<router-view>`) and of Nuxt auto-imports.
   not for the members of a class.
 - In the globs of a workspace, `{a,b}` is not expanded, and hidden, symlinked,
   `node_modules`, `vendor`, `target`, `build` and `dist` directories are not
-  entered. The globs of one workspace visit at most 20,000 directories.
+  entered. The globs of one workspace read at most 20,000 directories, and those
+  with `!` as many again. `.gitignore` is not applied here, so ignored directories
+  count. Packages past the limit are not resolved.
 - A package whose entry has another name in the source than in the build
   (`dist/index.js` from `src/main.ts`) resolves only when a field names the source.
+  When the source has another `src/index.ts`, imports resolve to that one.
 - `imports` of a `package.json` (`#internal`) and a package that imports itself
   outside a monorepo are not resolved.
 - Package `extends` (`@tsconfig/node20`), an inherited `baseUrl` and the

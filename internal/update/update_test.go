@@ -87,11 +87,14 @@ func TestInstallFromDirectory(t *testing.T) {
 	skipWindows(t)
 	src, target := t.TempDir(), installed(t)
 	makeRelease(t, src, "v2.1.0")
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(target), ".rag-code-mcp-update-123"), []byte("killed half way"), 0o600))
 	v, err := Install(context.Background(), src, target, "v2.0.0-rc1+b6f25e7")
 	require.NoError(t, err)
 	assert.Equal(t, "v2.1.0", v)
 	body, _ := os.ReadFile(target)
 	assert.Contains(t, string(body), "rag-code-mcp v2.1.0")
+	left, _ := os.ReadDir(filepath.Dir(target))
+	assert.Len(t, left, 1, "nothing of this update or of a killed one stays")
 }
 
 func TestInstallRefusesOlderOrSame(t *testing.T) {

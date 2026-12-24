@@ -57,7 +57,8 @@ It calls [`index`](../../index/README.md) for `WriteAtomic` (the cache) and
 2. **Checksum.** The archive's SHA-256 must match its line in
    `checksums.txt`. A mismatch or a missing line is an error.
 3. **Extract.** `rag-code-mcp` (`rag-code-mcp.exe` on Windows) is read from
-   the `.tar.gz` or `.zip` and written to a temporary file next to `target`.
+   the `.tar.gz` or `.zip` and written to a temporary file next to `target`
+   (`.rag-code-mcp-update-*`); one left by a killed update is removed first.
 4. **Run it.** The new binary must answer `-version` within 10 seconds, with
    a version newer than `current`. A binary built for another platform, a
    broken one or an older one (downgrade) is not installed.

@@ -87,27 +87,6 @@ changelog:
   # v2 rewrites v1: notes generated from the last v1 tag would list the abandoned
   # dev line, so the release text is the header and footer only.
   disable: true
-  sort: asc
-  use: github
-  filters:
-    exclude:
-      - '^docs:'
-      - '^test:'
-      - '^ci:'
-      - Merge pull request
-      - Merge branch
-  groups:
-    - title: 'New Features'
-      regexp: "^.*feat[(\\w)]*:+.*$"
-      order: 0
-    - title: 'Bug Fixes'
-      regexp: "^.*fix[(\\w)]*:+.*$"
-      order: 1
-    - title: 'Performance Improvements'
-      regexp: "^.*perf[(\\w)]*:+.*$"
-      order: 2
-    - title: 'Other Changes'
-      order: 999
 
 release:
   github:

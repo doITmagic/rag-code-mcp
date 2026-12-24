@@ -231,6 +231,11 @@ func Install(ctx context.Context, source, target, current string) (string, error
 	if err != nil {
 		return "", err
 	}
+	// What an update killed before its defer ran left behind: 40 MB each time.
+	old, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".rag-code-mcp-update-*"))
+	for _, f := range old {
+		_ = os.Remove(f)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".rag-code-mcp-update-*"+filepath.Ext(target))
 	if err != nil {
 		return "", err

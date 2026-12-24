@@ -108,11 +108,13 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	if update.Replaced() {
 		r.Message = strings.TrimPrefix(r.Message+"; "+update.RestartNote, "; ")
 	}
-	b, err := json.Marshal(r)
-	if err != nil {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // an agent reads this: \u003c for every < costs 6 characters
+	if err := enc.Encode(r); err != nil {
 		return fail("cannot encode the response: " + err.Error())
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(b.String(), "\n")}}}, nil, nil
 }
 
 // fail is a tool error: one actionable sentence, IsError set.
@@ -346,13 +348,20 @@ func readLines(root, path string) []string {
 	return strings.Split(string(data), "\n")
 }
 
-// capLines keeps the first n lines of s.
+// capLines keeps the first n lines of s, each cut at maxLineBytes.
 func capLines(s string, n int) string {
 	lines := strings.SplitN(s, "\n", n+1)
-	if len(lines) <= n {
-		return s
+	more := len(lines) > n
+	if more {
+		lines = lines[:n]
 	}
-	return strings.Join(lines[:n], "\n") + "\n… (truncated)"
+	for i, l := range lines {
+		lines[i] = capLine(l)
+	}
+	if more {
+		lines = append(lines, "… (truncated)")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func isTestFile(path string) bool {

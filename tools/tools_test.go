@@ -849,7 +849,7 @@ func TestHelpers(t *testing.T) {
 		{QualifiedName: "same", FilePath: "/w/pkg/b.go", Score: 0.7},
 		{QualifiedName: "top", FilePath: "/w/other/c.go", Score: 0.75},
 	}
-	got := rank(hits, "/w", "/w/pkg/x.go", 2, false)
+	got, _ := rank(hits, "/w", "/w/pkg/x.go", 2, false)
 	require.Len(t, got, 2)
 	assert.Equal(t, "same", got[0].QualifiedName) // 0.7*1.15 beats 0.75*1.05 and 0.6*1.15*0.9
 	assert.Equal(t, "top", got[1].QualifiedName)

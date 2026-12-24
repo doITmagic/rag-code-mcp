@@ -25,7 +25,8 @@ const (
 	exactLimit     = 20
 	maxSearchLimit = 100
 	compactAbove   = 4
-	contentCap     = 200 // lines
+	contentCap     = 200    // lines per result
+	contentBudget  = 40_000 // bytes of content per answer: clients refuse a larger one whole
 	fallbackFiles  = 200
 )
 
@@ -148,7 +149,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 			hits = append(hits, toHit(h.Symbol, h.Score, "semantic"))
 		}
 	}
-	hits = rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
+	hits, left := rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
 	// A recreate (or a model change) refills the collection from empty: no
 	// hit yet means "not indexed so far", not "does not exist". A run over an
 	// index that has symbols (the start-up catch-up) is not that case.
@@ -164,6 +165,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 	if len(hits) == 0 && (len(ks) > 0 || in.Language != "" || in.PathPrefix != "") {
 		msg = emptyFilterMsg
 	}
+	msg = contentLeftOut(msg, left)
 	data := map[string]any{"query": in.Query, "results": hits, "count": len(hits)}
 	return reply("ok", g.add(msg, data), data, w)
 }
@@ -174,13 +176,12 @@ func (t *tools) searchErr(ctx context.Context, w *engine.Workspace, in SearchInp
 	if !errors.Is(err, engine.ErrNotIndexed) {
 		return storeErr(ctx, w, err)
 	}
-	hits := t.fallback(ctx, w.Root, in, f)
-	hits = rank(hits, w.Root, in.FilePath, in.Limit, in.Full)
+	hits, left := rank(t.fallback(ctx, w.Root, in, f), w.Root, in.FilePath, in.Limit, in.Full)
 	status, msg := "not_indexed", "no index yet: results come from a bounded on-the-fly parse of up to 200 files; run rag_index_workspace"
 	if s := w.Status(); s.Running || s.Queued {
 		status, msg = "indexing", "index in progress: results come from a bounded on-the-fly parse of up to 200 files; retry when the index is done"
 	}
-	return reply(status, msg, map[string]any{"query": in.Query, "results": hits, "count": len(hits)}, w)
+	return reply(status, contentLeftOut(msg, left), map[string]any{"query": in.Query, "results": hits, "count": len(hits)}, w)
 }
 
 // fallback parses up to fallbackFiles files under the root (or path prefix)
@@ -306,8 +307,17 @@ func nameScore(s parser.Symbol, query string, words []string) float32 {
 	return 0.6 * float32(n) / float32(len(words))
 }
 
-// rank applies the path boost, sorts, cuts and trims the content.
-func rank(hits []SearchHit, root, current string, limit int, full bool) []SearchHit {
+// contentLeftOut adds to msg that left results came without their content.
+func contentLeftOut(msg string, left int) string {
+	if left == 0 {
+		return msg
+	}
+	return strings.TrimPrefix(fmt.Sprintf("%s; content of %d results left out, the answer would be too large: read them with rag_read_file_context or lower limit", msg, left), "; ")
+}
+
+// rank applies the path boost, sorts, cuts and trims the content; left counts
+// the results whose content did not fit contentBudget.
+func rank(hits []SearchHit, root, current string, limit int, full bool) (ranked []SearchHit, left int) {
 	if current != "" {
 		if p, err := insideRoot(root, current); err == nil {
 			current = p
@@ -337,17 +347,22 @@ func rank(hits []SearchHit, root, current string, limit int, full bool) []Search
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
+	budget := contentBudget
 	for i := range hits {
-		if len(hits) > compactAbove && !full {
-			hits[i].Content = ""
-		} else {
-			hits[i].Content = capLines(hits[i].Content, contentCap)
+		c := ""
+		if len(hits) <= compactAbove || full {
+			if c = capLines(hits[i].Content, contentCap); len(c) > budget {
+				c = ""
+				left++
+			}
 		}
+		hits[i].Content = c
+		budget -= len(c)
 	}
 	if hits == nil {
 		hits = []SearchHit{}
 	}
-	return hits
+	return hits, left
 }
 
 // topDir is the first path segment of path under root, "" when outside.

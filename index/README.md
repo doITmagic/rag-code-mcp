@@ -412,7 +412,7 @@ The text of a symbol is its kind, qualified name, signature, doc and content,
 wrapped with the document prefix of the model (`embed.DocText`). The indexer does
 not guess whether the text fits the model. The [embedder](../embed/README.md)
 cuts a text the model refuses. The only cut here is a memory bound of 64 bytes
-per token of the limit. With the default limit of 8192 tokens that is 512 KiB, so
+per token of the limit. With a limit of 8192 tokens that is 512 KiB, so
 it matters only for a symbol that is most of a very large file. The stored content
 is always whole.
 

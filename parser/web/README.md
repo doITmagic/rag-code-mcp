@@ -116,8 +116,7 @@ empty target.
 
 The indexer links the third kind by name, to a JavaScript function `f` that is a
 browser global: declared at the top level of a classic script, or assigned to
-`window.f`. An import target names a file, so it links only when the path happens
-to match the qualified name of a symbol. A call never links to a symbol of kind
+`window.f`. An import target names a file, so it is never linked to a symbol. A call never links to a symbol of kind
 `template`.
 `rag_find_usages` still finds a `{{template}}` call by its qualified name, when
 the template is defined in the same file.
@@ -133,12 +132,10 @@ first one found gets the call.
   qualified name. Both are stored, but the tools treat them as one symbol.
 - Inline `<script>` blocks are not parsed. Their functions are not symbols and
   their calls are not usages.
-- A handler whose attribute value has no quotes (`onclick=save()`) is not read.
 - The code inside a template literal in a handler (`${f()}`) is skipped with
   the rest of the string.
 - A template defined in another file is recorded by name only.
-- Template names in backquotes are not read. Hugo's `{{ partial }}` is not
-  tracked.
+- Hugo's `{{ partial }}` is not tracked.
 - Template actions inside HTML comments count, since the scan does not look at
   the markup.
 

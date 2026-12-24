@@ -14,6 +14,21 @@ var routeMethods = map[string]bool{
 	"view": true, "redirect": true,
 }
 
+// chainedVerbs are the route methods Laravel accepts after route attributes,
+// Route::middleware('auth')->get(...), and routeAttrs those attributes.
+var (
+	chainedVerbs = map[string]bool{
+		"get": true, "post": true, "put": true, "patch": true, "delete": true, "options": true,
+		"any": true, "match": true, "resource": true, "apiResource": true,
+	}
+	routeAttrs = map[string]bool{
+		"as": true, "can": true, "controller": true, "domain": true, "middleware": true, "missing": true,
+		"name": true, "namespace": true, "prefix": true, "scopeBindings": true, "where": true,
+		"whereAlpha": true, "whereAlphaNumeric": true, "whereIn": true, "whereNumber": true, "whereUlid": true,
+		"whereUuid": true, "withoutMiddleware": true, "withoutScopedBindings": true,
+	}
+)
+
 // eloquentRelations are the Eloquent methods whose first argument (and second
 // for the *Through ones) is a model class.
 var eloquentRelations = map[string]bool{
@@ -47,7 +62,7 @@ func frameworkSymbols(calls []rawCall) []parser.Symbol {
 		}
 		s.Signature, _, _ = strings.Cut(call.content, "\n")
 		switch {
-		case isRouteRecv(call.recv, call.recvFQN) && routeMethods[call.name]:
+		case isRouteRecv(call.recv, call.recvFQN) && routeMethods[call.name] && call.name != "group":
 			s.Kind = parser.KindRoute
 			s.Metadata = map[string]string{"framework": "laravel", "method": call.name}
 			var name string
@@ -218,19 +233,32 @@ func (c *collector) arrayElems(arr *gotreesitter.Node) (map[string]*gotreesitter
 // ->...->group(fn) as a group rawCall spanning the closure, so the routes
 // inside take its prefix and controller.
 func (c *collector) fluentGroup(n *gotreesitter.Node) {
+	if ri, ok := c.routeChain(n, false); ok {
+		c.calls = append(c.calls, rawCall{recv: "Route", name: "group", from: n.StartByte(), to: n.EndByte(), route: ri})
+	}
+}
+
+// routeChain reads what the calls before n in a Route::...->...->n() chain
+// set, false when the chain does not start at Route or, with attrsOnly, has a
+// call that is no route attribute (Route::getRoutes()->get('x')).
+func (c *collector) routeChain(n *gotreesitter.Node, attrsOnly bool) (routeInfo, bool) {
 	var prefixes, nss []string
 	var ctrl, names string
 	for o := c.field(n, "object"); ; {
 		t := c.typ(o)
 		if t != "member_call_expression" && t != "scoped_call_expression" {
-			return
+			return routeInfo{}, false
 		}
-		switch arg := c.stringArg(o, 0); c.text(c.field(o, "name")) {
+		name := c.text(c.field(o, "name"))
+		if attrsOnly && !routeAttrs[name] {
+			return routeInfo{}, false
+		}
+		switch arg := c.stringArg(o, 0); name {
 		case "prefix":
 			prefixes = append([]string{arg}, prefixes...)
 		case "namespace":
 			nss = append([]string{arg}, nss...)
-		case "name":
+		case "name", "as":
 			names = arg + names
 		case "controller":
 			if args := c.args(o); len(args) > 0 {
@@ -239,11 +267,8 @@ func (c *collector) fluentGroup(n *gotreesitter.Node) {
 		}
 		if t == "scoped_call_expression" {
 			recv := c.text(c.field(o, "scope"))
-			if isRouteRecv(recv, c.resolve(recv, c.classes, "")) {
-				c.calls = append(c.calls, rawCall{recv: "Route", name: "group", from: n.StartByte(), to: n.EndByte(),
-					route: routeInfo{prefix: strings.Join(prefixes, "/"), ns: strings.Join(nss, `\`), ctrlFQN: ctrl, name: names}})
-			}
-			return
+			return routeInfo{prefix: strings.Join(prefixes, "/"), ns: strings.Join(nss, `\`), ctrlFQN: ctrl, name: names},
+				isRouteRecv(recv, c.resolve(recv, c.classes, ""))
 		}
 		o = c.field(o, "object")
 	}

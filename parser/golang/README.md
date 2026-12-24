@@ -79,12 +79,13 @@ changes, the [index](../../index/README.md#3-scan) parses the files below it aga
 - **Blank names.** `_` is a symbol only when its spec has relations.
   `var _ = Describe(...)` in a Ginkgo test and `var _ I = (*T)(nil)` would lose
   their calls and type uses otherwise.
-- **Groups.** In a `type (...)`, `var (...)` or `const (...)` block with several
-  specs, the content of each symbol is its own spec. A declaration with one spec
-  uses the whole declaration, keyword included. Every name in a `var` or `const`
-  spec shares the relations of that spec.
+- **Groups.** In a `type (...)`, `var (...)` or `const (...)` block, the content of
+  each symbol is its own spec. A declaration without parentheses uses the whole
+  declaration, keyword included. Every name in a `var` or `const` spec shares the
+  relations of that spec.
 - **Doc** is the comment that ends on the line right above the symbol's content,
-  without its markers and without `//go:` directives.
+  without its markers and without `//go:` directives. The only spec of a block
+  takes the comment above the block when it has none.
 - **Exported** needs an upper-case name, an upper-case owner for methods, and a
   file that is not a `_test.go` file.
 
@@ -203,17 +204,21 @@ The file must show that the receiver is a router. These count:
 - the `http` package itself and `http.DefaultServeMux`
 
 A receiver keeps the framework it came from, and only that framework's methods
-and path rules apply to it. For a top-level var or a struct field the framework
-is not tracked. There every imported framework is tried, `net/http` last, so in a
-file that imports both Gin and Echo the route can carry the wrong `framework`.
+and path rules apply to it. A top-level var or a struct field has the framework
+of its type or constructor. Fields are matched by name, so when two structs of
+the file give one field name routers of different frameworks, every imported
+framework is tried, `net/http` last.
+
+A parameter or local that is none of the above hides a top-level router var, or
+the `http` import, of the same name in the whole function.
 
 **Path.** The path must be a string literal, a string const declared at the top
 of the same file, or `path.Join` of those. The same holds for group prefixes and
 `Mount` paths. It is empty or starts with `/`, with two exceptions:
 
 - Gin and Echo accept any string, since both add a missing leading slash. When
-  the framework of the receiver is not tracked and the file also imports Chi,
-  such a path gives no route, because Chi panics on it.
+  the framework of the receiver is not known and the file also imports Chi, such
+  a path gives no route, because Chi panics on it.
 - A `net/http` path may be a Go 1.22 pattern and is split as `ServeMux` does it.
   `"GET /items/{id}"` has the name `/items/{id}` and the method `GET`. A host in
   front of the first `/` stays in the name, as in `"example.com/"`.
@@ -238,12 +243,13 @@ A few rules decide which prefix a variable has:
   ends with its block.
 - A group passed to a function of the same file gives that function's parameter
   its prefix, if every call in the file passes the same one. If they disagree,
-  the path stays as written.
+  the path stays as written. Chains of such calls are followed 16 calls deep. A
+  function that calls itself with a longer prefix gets none.
 - A Chi sub-router built with `chi.NewRouter()` or `chi.NewMux()` and mounted in
   the same function body or closure gets the path of the `Mount`. Nested mounts
-  add up. `Mount` refers to the last router assigned to that name before it. A
-  sub-router mounted at two paths keeps its paths as written, and so does one
-  created before the local router it is mounted on.
+  add up, in whatever order the routers are created. `Mount` refers to the last
+  router assigned to that name before it. A sub-router mounted at two paths keeps
+  its paths as written.
 
 **The symbol.** `Owner` is the name of the enclosing function or method, so
 `admin.GET("/users", h)` in `func Load` of `example.com/app/routes` is
@@ -264,11 +270,7 @@ General:
 
 - A file with syntax errors keeps the declarations tree-sitter recovered. If it
   recovered none, for example because an unclosed struct swallowed the rest of
-  the file, the result is an empty list and no error. The Python and PHP
-  analyzers report such a file as failed.
-- A group with a single spec, `const (` newline `X = 1` newline `)`, gets the
-  signature `const (`. Its doc is the comment above the group. The comment above
-  `X` is only part of the content.
+  the file, the file is reported as failed (`syntax errors left no declaration`).
 - Methods whose receiver type cannot be read give no symbol.
 - An imported package whose real name differs from the goimports guess is not
   recognized, and calls to it have an empty target. Only the parsed file is read,
@@ -310,12 +312,8 @@ Routes:
   `h.RegisterRoutes(apiRouter)` elsewhere, the route in `RegisterRoutes` is
   `/health` and not `/api/health`. Joining them would need the receiver's type
   from another file.
-- Prefixes follow at most three same-file calls in a row. In a longer chain the
-  route further down gets a path that lacks the first prefixes.
 - Struct fields are matched by name only. If one struct in the file has a router
   field `api`, every `x.api` counts as a router.
-- A local that shadows a top-level router var, or the `http` import, is still
-  taken for that router (`shortcut:` in `router`).
 
 ## Files
 

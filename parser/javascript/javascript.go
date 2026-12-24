@@ -633,13 +633,18 @@ func (c *fileCtx) scan(n *gotreesitter.Node) {
 				c.addRequire(name, c.resolveSpec(spec))
 				continue
 			}
+			c.esm = c.esm || c.startsWithRequire(value) // require('fs').promises: a module, x stays a constant
 			if name != nil && name.Type(c.lang) == "identifier" {
 				c.defs[parser.Text(name, c.src)] = parser.KindVariable
+				if value != nil && isFunc(value.Type(c.lang)) {
+					c.defs[parser.Text(name, c.src)] = parser.KindFunction
+				}
 				c.addProps(parser.Text(name, c.src), value)
 			}
 		}
 	case "expression_statement":
 		if n.NamedChildCount() > 0 {
+			c.esm = c.esm || c.startsWithRequire(n.NamedChild(0))
 			c.scanExportsAssign(n.NamedChild(0))
 		}
 	}
@@ -690,6 +695,25 @@ func (c *fileCtx) requireSpec(v *gotreesitter.Node) string {
 		return ""
 	}
 	return unquote(parser.Text(args.NamedChild(0), c.src))
+}
+
+// startsWithRequire reports a call or member chain that begins with a
+// require('x') call: require('fs').promises, require('express')().
+func (c *fileCtx) startsWithRequire(v *gotreesitter.Node) bool {
+	for v != nil {
+		switch v.Type(c.lang) {
+		case "call_expression":
+			if c.requireSpec(v) != "" {
+				return true
+			}
+			v = parser.Field(v, c.lang, "function")
+		case "member_expression":
+			v = parser.Field(v, c.lang, "object")
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // addRequire binds `const x = require(m)` to m and `const {a, b: c} = require(m)` to m.a, m.b.
@@ -1003,7 +1027,7 @@ func (c *fileCtx) class(n, decl *gotreesitter.Node, name string, exported bool, 
 		switch m.Type(c.lang) {
 		case "method_definition", "abstract_method_signature":
 			c.method(m, m, name, s.Exported, out)
-		case "public_field_definition":
+		case "public_field_definition", "field_definition": // typescript, javascript
 			if v := parser.Field(m, c.lang, "value"); v != nil && isFunc(v.Type(c.lang)) {
 				c.method(m, v, name, s.Exported, out)
 			}
@@ -1017,6 +1041,9 @@ func (c *fileCtx) method(m, fn *gotreesitter.Node, owner string, ownerExported b
 	name := parser.Text(parser.Field(m, c.lang, "name"), c.src)
 	if name == "" {
 		name = parser.Text(parser.Field(m, c.lang, "key"), c.src)
+	}
+	if name == "" { // javascript's field_definition
+		name = parser.Text(parser.Field(m, c.lang, "property"), c.src)
 	}
 	private := strings.HasPrefix(name, "#") || child(m, c.lang, "accessibility_modifier") != nil && parser.Text(child(m, c.lang, "accessibility_modifier"), c.src) == "private"
 	s := c.symbol(fn, m, owner, name, parser.KindMethod, ownerExported && !private)
@@ -1212,8 +1239,19 @@ func (c *fileCtx) calls(fn *gotreesitter.Node, owner string) []parser.Relation {
 
 // relsUnder collects the call, construction, type and JSX relations under
 // root; a callee whose first segment is in locals is unresolved.
-func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals map[string]bool, owner string) []parser.Relation {
+func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals locals, owner string) []parser.Relation {
 	var rels []parser.Relation
+	uses := func(name string, line int) { // new X(), <X/>
+		first, _, _ := strings.Cut(name, ".")
+		if locals.decls[name] {
+			return
+		}
+		r := c.typeRel(parser.RelUsesType, name, line)
+		if locals.names[first] {
+			r.TargetQualifiedName = ""
+		}
+		rels = append(rels, r)
+	}
 	parser.Walk(root, func(n *gotreesitter.Node) bool {
 		line, _ := parser.Lines(n)
 		switch n.Type(c.lang) {
@@ -1230,8 +1268,11 @@ func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals map[string]bool, own
 			switch callee.Type(c.lang) {
 			case "identifier":
 				name := parser.Text(callee, c.src)
+				if locals.decls[name] {
+					return true // no symbol; its own calls are here too
+				}
 				qn := c.resolveDotted(name)
-				if locals[name] {
+				if locals.names[name] {
 					qn = ""
 				}
 				rels = append(rels, parser.Relation{Kind: parser.RelCall, TargetName: name, TargetQualifiedName: qn, Line: line})
@@ -1240,17 +1281,19 @@ func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals map[string]bool, own
 				obj, name := parser.Field(callee, c.lang, "object"), parser.Text(prop, c.src)
 				line, _ := parser.Lines(prop) // a chain split over lines: the method name's line
 				qn := c.resolveMember(obj, name, owner)
-				if first, _, _ := strings.Cut(parser.Text(obj, c.src), "."); obj.Type(c.lang) != "this" && locals[first] {
+				if first, _, _ := strings.Cut(parser.Text(obj, c.src), "."); obj.Type(c.lang) != "this" && locals.names[first] {
 					qn = ""
 				}
 				rels = append(rels, parser.Relation{Kind: parser.RelCall, TargetName: name, TargetQualifiedName: qn, Line: line})
 			}
 		case "new_expression":
 			if ctor := parser.Field(n, c.lang, "constructor"); ctor != nil {
-				rels = append(rels, c.typeRel(parser.RelUsesType, parser.Text(ctor, c.src), line))
+				uses(parser.Text(ctor, c.src), line)
 			}
 		case "type_identifier", "nested_type_identifier":
-			rels = append(rels, c.typeUses(n)...)
+			if !locals.decls[parser.Text(n, c.src)] { // also the name of a nested class
+				rels = append(rels, c.typeUses(n)...)
+			}
 			return false
 		case "jsx_opening_element", "jsx_self_closing_element":
 			if n.NamedChildCount() == 0 {
@@ -1258,7 +1301,7 @@ func (c *fileCtx) relsUnder(root *gotreesitter.Node, locals map[string]bool, own
 			}
 			name := parser.Text(n.NamedChild(0), c.src)
 			if r := []rune(name); len(r) > 0 && (unicode.IsUpper(r[0]) || strings.Contains(name, ".")) {
-				rels = append(rels, c.typeRel(parser.RelUsesType, name, line))
+				uses(name, line)
 			}
 		}
 		return true
@@ -1285,12 +1328,23 @@ func (c *fileCtx) typeUses(n *gotreesitter.Node) []parser.Relation {
 	return rels
 }
 
-// locals returns the parameter and let/const/var names bound anywhere in fn,
-// nested functions included.
+// locals are the names a function binds: names is all of them, decls the
+// functions and classes declared inside it, which are no symbols.
+type locals struct{ names, decls map[string]bool }
+
+// locals returns the parameter, let/const/var, function and class names bound
+// anywhere in fn, nested functions included.
 // shortcut: one set for the whole function, so a local shadows an import everywhere in it, not only after its declaration.
-func (c *fileCtx) locals(fn *gotreesitter.Node) map[string]bool {
-	set := map[string]bool{}
+func (c *fileCtx) locals(fn *gotreesitter.Node) locals {
+	set, decls := map[string]bool{}, map[string]bool{}
 	parser.Walk(fn, func(n *gotreesitter.Node) bool {
+		switch n.Type(c.lang) {
+		case "function_declaration", "generator_function_declaration", "class_declaration":
+			if n != fn {
+				name := parser.Text(parser.Field(n, c.lang, "name"), c.src)
+				set[name], decls[name] = true, true
+			}
+		}
 		switch n.Type(c.lang) {
 		case "variable_declarator":
 			c.bind(parser.Field(n, c.lang, "name"), set)
@@ -1300,7 +1354,7 @@ func (c *fileCtx) locals(fn *gotreesitter.Node) map[string]bool {
 		}
 		return true
 	})
-	return set
+	return locals{set, decls}
 }
 
 // bind adds the names declared by a parameter list or binding pattern,

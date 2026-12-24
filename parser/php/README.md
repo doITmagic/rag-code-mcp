@@ -203,7 +203,8 @@ uses Laravel or WordPress.
 | WordPress | `add_action`, `add_filter` | `framework=wordpress`, `kind=action` or `filter` |
 
 The receiver must be written `Route` or resolve to
-`Illuminate\Support\Facades\Route`. The symbol is named by the first argument,
+`Illuminate\Support\Facades\Route`. Route attributes may stand between it and any
+verb except `view` and `redirect`: `Route::middleware('auth')->get('/x', ...)`. The symbol is named by the first argument,
 or by the second for `Route::match`. That argument must be a plain string
 literal: `add_action($tag, 'cb')` gives no symbol, so a callback name never ends
 up as the name of a hook.
@@ -216,7 +217,8 @@ The owner is the name of the enclosing function or method, without the class.
 A route takes the prefix, controller namespace, name prefix and controller of
 the groups around it. Both the array form (`Route::group(['prefix' => 'admin'],
 fn)`) and the fluent form (`Route::prefix('admin')->group(fn)`) are read, also
-when nested. A group is not a symbol.
+when nested. A group is not a symbol. Attributes chained before the verb, as in
+`Route::prefix('admin')->get(...)`, count as a group around that route.
 
 The name of the symbol is the path Laravel registers. Slashes around each part
 are trimmed, the parts are joined with `/`, and a leading `/` is added. In the
@@ -226,7 +228,7 @@ both `/admin/users`.
 The route name in the metadata comes from `'as' => 'x'` and from `->name('x')`
 anywhere in the chain. As in Laravel, each `->name()` appends:
 `->name('users.')->name('index')` is `users.index`. The name prefixes of the
-groups go in front.
+groups go in front. `as('admin.')` is the same as `name('admin.')`.
 
 The argument after the URI links the route to its handler:
 
@@ -310,10 +312,8 @@ keeps the comments.
 
 ### Laravel and WordPress
 
-- A route whose verb is not called directly on `Route` is not found:
-  `Route::middleware('auth')->get('/x', ...)`, `$router->get(...)`. Neither are
+- A route registered on a variable, `$router->get(...)`, is not found. Neither are
   `Route::resources`, `singleton` and `fallback`.
-- `Route::as('admin.')` is not read as a name prefix. `Route::name('admin.')` is.
 - What a provider wraps around `routes/*.php` (prefix, namespace, controller) is
   in another file and is not added.
 - The routes and names that `resource` and `apiResource` generate are not stored.

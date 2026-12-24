@@ -256,3 +256,10 @@ func TestVoidElementLines(t *testing.T) {
 	assert.Equal(t, [2]int{4, 4}, got["c"])
 	assert.Equal(t, `<input id="a" name="a">`, content["a"])
 }
+
+// Go templates accept a raw string as a template name.
+func TestGoTemplateBackquotedName(t *testing.T) {
+	m := byQN(analyze(t, "/ws/lay.html", "{{define `x`}}a{{end}}{{template `x`}}"))
+	assert.Contains(t, m, "lay.x")
+	assert.Equal(t, []rel{{"x", "lay.x", 1}}, rels(m["lay.lay"], parser.RelCall))
+}

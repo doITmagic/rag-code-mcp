@@ -121,7 +121,6 @@ func TestVerifyImportTable(t *testing.T) {
 		"deep":   "pkg.sub.mod.Child.deep", // self.deep() inside nested def
 		"cb":     "",                       // comprehension inside nested def
 		"range":  "",                       // builtin in comprehension
-		"inner":  "",                       // local nested def, not module-level
 	}, targets(go_, parser.RelCall))
 
 	// Both loc.l() and L2.l() resolve, and no "super" call is reported.

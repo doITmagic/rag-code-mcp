@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 )
 
@@ -40,6 +42,7 @@ type doc struct {
 	module string
 	stem   string
 	lines  []string
+	fenced map[int]bool // Markdown: 1-based lines inside a fenced block
 	meta   map[string]string
 }
 
@@ -195,8 +198,12 @@ func (d *doc) markdown() []parser.Symbol {
 		name        string
 	}
 	var hs []heading
-	fence, fenceLen := byte(0), 0
+	d.fenced = map[int]bool{}
+	fence, fenceLen, front := byte(0), 0, d.frontMatter()
 	for i, line := range d.lines {
+		if i < front { // a "# comment" there is YAML
+			continue
+		}
 		t := strings.TrimLeft(line, " ")
 		if len(line)-len(t) > 3 {
 			continue // indented code
@@ -205,6 +212,7 @@ func (d *doc) markdown() []parser.Symbol {
 			if n := len(t) - len(strings.TrimLeft(t, string(fence))); n >= fenceLen && strings.TrimSpace(t[n:]) == "" {
 				fence = 0
 			}
+			d.fenced[i+1] = true
 			continue
 		}
 		if c := t[:min(3, len(t))]; c == "```" || c == "~~~" {
@@ -258,6 +266,25 @@ func (d *doc) markdown() []parser.Symbol {
 	return syms
 }
 
+// frontMatter is how many lines the YAML front matter takes: a leading "---"
+// up to the next "---" or "...", 0 when what is between them is no mapping (a
+// thematic break).
+func (d *doc) frontMatter() int {
+	if strings.TrimRight(d.lines[0], " \t\r") != "---" {
+		return 0
+	}
+	for i, line := range d.lines[1:] {
+		if l := strings.TrimRight(line, " \t\r"); l == "---" || l == "..." {
+			var m map[string]any
+			if yaml.Unmarshal([]byte(d.text(2, i+1)), &m) != nil || len(m) == 0 {
+				return 0
+			}
+			return i + 2
+		}
+	}
+	return 0
+}
+
 // headingText trims an ATX heading's optional closing sequence ("Guide #" ->
 // "Guide"); CommonMark only strips it when a space precedes it, so "C#" stays.
 func headingText(s string) string {
@@ -280,6 +307,9 @@ var docExts = map[string]bool{".md": true, ".mdx": true, ".markdown": true, ".rs
 func (d *doc) links(parts []parser.Symbol, start, end int) {
 	start, end = d.clamp(start, end)
 	for line := start; line <= end; line++ {
+		if d.fenced[line] {
+			continue // code, not a link
+		}
 		for _, m := range linkRe.FindAllStringSubmatch(d.lines[line-1], -1) {
 			dest := m[1]
 			if dest == "" || dest[0] == '#' || dest[0] == '/' || strings.Contains(dest, ":") {
@@ -324,7 +354,7 @@ func (d *doc) rst() []parser.Symbol {
 	var titles []title
 	for i := 1; i < len(d.lines); i++ {
 		t, u := strings.TrimSpace(d.lines[i-1]), strings.TrimSpace(d.lines[i])
-		if t == "" || !isUnderline(u) || isUnderline(t) || len(u) < len(t) {
+		if t == "" || !isUnderline(u) || isUnderline(t) || len(u) < utf8.RuneCountInString(t) {
 			continue
 		}
 		start := i

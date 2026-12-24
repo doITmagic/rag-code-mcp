@@ -67,3 +67,17 @@ func TestInlineHandlerInCommentNoCall(t *testing.T) {
 		{"also", "window.also", 5},
 	}, rels(syms["t/page.bar"], parser.RelCall))
 }
+
+// An attribute value needs no quotes; the same text outside a tag is no handler.
+func TestInlineHandlerUnquoted(t *testing.T) {
+	src := `<html><body>
+<a id="home" onclick=save()>x</a>
+<p id="p">set onclick=nope() here</p>
+<script>var a = 1; var onload=start(); if (a > 0) { let onDone=fetch(1) }</script>
+</body></html>
+`
+	syms := byQN(analyze(t, "/ws/t/page.html", src))
+	assert.Equal(t, []rel{{"save", "window.save", 2}}, rels(syms["t/page.home"], parser.RelCall))
+	assert.Empty(t, rels(syms["t/page.p"], parser.RelCall))
+	assert.Empty(t, rels(syms["t/page.page"], parser.RelCall))
+}

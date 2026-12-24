@@ -275,11 +275,10 @@ children that start at column 0. An indented one may be a method of a class
 the error swallowed, and it would come out with the wrong owner.
 
 `Swallowed` detects a file whose declarations disappeared into an `ERROR`
-node. The Python and PHP analyzers call it when they found no symbol, and
-JavaScript has its own version. The file then fails with `syntax errors left
-no declaration`. The Go and GDScript analyzers have no such check, so a badly
-broken file of theirs can be indexed as empty. A broken file that passes these
-checks and still yields some symbols keeps them, without an error.
+node. The Go, Python, PHP and GDScript analyzers call it when they found no
+symbol, and JavaScript has its own version. The file then fails with `syntax
+errors left no declaration`. A broken file that still yields some symbols keeps
+them, without an error.
 
 `Walk`, `Field`, `Text` and `Lines` are small wrappers. `Walk` visits named
 nodes only, and `Lines` is 1-based.

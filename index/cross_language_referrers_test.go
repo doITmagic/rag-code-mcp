@@ -131,3 +131,22 @@ func TestFilesRunCrossLanguageCallerAfterGlobalChanged(t *testing.T) {
 		assert.Equal(t, src != "func f", page.TargetID != "", src)
 	}
 }
+
+// A link or a script src names a file: a path that reads like module.symbol
+// (api/server) is not the function server of api.js.
+func TestResolveFileImportIsNoSymbol(t *testing.T) {
+	fakeCrossLanguage(t)
+	e := newEnv(t)
+	e.write(t, "api.js", "func server")
+	page := e.write(t, "page.fkh", "src api/server.js")
+	doc := e.write(t, "guide.fkd", "src api/server.markdown")
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	for path, name := range map[string]string{page: "page", doc: "guide"} {
+		rels := e.symbols(t, path)[name].Relations
+		require.Len(t, rels, 1, path)
+		assert.Equal(t, "api/server", rels[0].TargetQualifiedName)
+		assert.Empty(t, rels[0].TargetID, path)
+		assert.Empty(t, rels[0].Resolution, path)
+	}
+}

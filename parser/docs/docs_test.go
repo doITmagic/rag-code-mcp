@@ -456,3 +456,33 @@ func TestConcurrentAnalyze(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// What looks like a heading, a link, a table or a title only out of its
+// context is none; what the format accepts is.
+func TestLookalikes(t *testing.T) {
+	fence := "```"
+	for _, c := range []struct {
+		name, file, src string
+		want            []string
+	}{
+		{"front matter comment", "a.md", "---\ntitle: x\n# comment\n---\n# H\n", []string{"a", "H"}},
+		{"thematic break is no front matter", "a.md", "---\n\n# One\n\n---\n\n# Two\n", []string{"a", "One", "Two"}},
+		{"unclosed front matter", "a.md", "---\ntitle: x\n# H\n", []string{"a", "H"}},
+		{"last array row", "c.toml", "m = [\n  [1, 2]\n]\nn = 1\n", []string{"m", "n"}},
+		{"row that is a valid table name", "c.toml", "m = [ # rows [\n  [1],\n  [\"a]\"]\n]\n[t]\nn = 1\n", []string{"m", "t", "n"}},
+		{"unclosed array keeps the keys after it", "c.toml", "m = [\n  [1]\nn = 1\n[t]\n", []string{"m", "n", "t"}},
+		{"bracket in a string", "c.toml", "m = \"[\"\n[t]\nk = '''[\n'''\n[u]\n", []string{"m", "t", "k", "u"}},
+		{"accented reST title", "b.rst", "Überblick\n=========\n\ntext\n\nPlain\n=====\n", []string{"Überblick", "Plain"}},
+		{"JSON cut after a member", "tr.json", `{"a": 1`, []string{"tr"}},
+		{"JSON with a broken tail", "tr.json", `{"a": 1} trailing [`, []string{"tr"}},
+		{"JSON with a second value", "tr.json", "{\"a\": 1}\n{\"b\": 2}\n", []string{"tr"}},
+		{"JSON", "ok.json", "{\"a\": 1}\n\n", []string{"a"}},
+	} {
+		assert.Equal(t, c.want, names(analyze(t, c.file, c.src)), c.name)
+	}
+
+	h := byName(analyze(t, "a.md", "# H\n"+fence+"\n[x](foo.md)\n"+fence+"\n[y](bar.md)\n"), "H")
+	require.NotNil(t, h)
+	require.Len(t, h.Relations, 1, "a link in a fenced block is text")
+	assert.Equal(t, "bar", h.Relations[0].TargetQualifiedName)
+}

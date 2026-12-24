@@ -481,3 +481,38 @@ function run() {
 	}
 	assert.Equal(t, []string{"route:users.edit"}, refs)
 }
+
+// A verb called on a chain of route attributes registers a route with them;
+// the same verb on another object of Route does not.
+func TestLaravelChainedVerbs(t *testing.T) {
+	syms := analyze(t, "/root/routes/web.php", `<?php
+use App\C;
+Route::middleware('auth')->get('/chained', [C::class, 'm'])->name('own');
+Route::prefix('adm')->name('adm.')->post('x', 'C@n')->name('x');
+Route::name('solo')->match(['get', 'post'], '/s', 'C@o');
+Route::as('g.')->prefix('p')->group(function () {
+    Route::get('q', 'C@m')->name('q');
+    Route::controller(C::class)->prefix('in')->put('r', 'act')->name('r');
+});
+Route::getRoutes()->get('/no');
+Route::get('/one', 'C@m')->where('a', 'b')->get('/no2');
+Route::group('grp', fn () => 1);
+`)
+	got := map[string][]string{}
+	for k, s := range syms {
+		if s.Kind == parser.KindRoute {
+			got[k] = []string{s.Metadata["method"], s.Metadata["name"]}
+			for _, target := range targets(s) {
+				got[k] = append(got[k], target)
+			}
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"route /chained": {"get", "own", `App.C.m`},
+		"route /adm/x":   {"post", "adm.x", `C.n`},
+		"route /s":       {"match", "solo", `C.o`},
+		"route /p/q":     {"get", "g.q", `C.m`},
+		"route /p/in/r":  {"put", "g.r", `App.C.act`},
+		"route /one":     {"get", "", `C.m`},
+	}, got)
+}

@@ -556,3 +556,62 @@ func TestChainedCallLine(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int{"where": 3, "first": 4}, lines)
 }
+
+// A def or class nested in a function hides the import or module-level name
+// it shares: a call to it names no symbol. A nested class's method does not.
+func TestNestedDefHidesModuleName(t *testing.T) {
+	syms, err := analyzer{}.Analyze(parser.File{Path: "/ws/app/p.py", Root: "/ws", Language: "python", Source: []byte(`from x import go
+
+def helper(): pass
+
+def outer():
+    @deco
+    def helper(): pass
+    class go: pass
+    helper()
+    go()
+    go.run()
+
+def method():
+    class X:
+        def helper(self):
+            helper()
+
+class K:
+    def helper(): pass
+    def m(self):
+        helper()
+`)})
+	require.NoError(t, err)
+	got := map[string][]string{}
+	for _, s := range syms {
+		for _, r := range s.Relations {
+			got[s.QualifiedName] = append(got[s.QualifiedName], r.TargetName+"="+r.TargetQualifiedName)
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"app.p.outer":  {"run="},
+		"app.p.method": {"helper=app.p.helper"},
+		"app.p.K.m":    {"helper=app.p.helper"},
+	}, got)
+}
+
+// A base that is a call has no name of its own: with_metaclass passes the
+// real bases on, any other call gives none.
+func TestCallAsBaseClass(t *testing.T) {
+	syms, err := analyzer{}.Analyze(parser.File{Path: "/ws/p.py", Root: "/ws", Language: "python", Source: []byte(`import six
+from b import Base, Meta, Mixin
+from collections import namedtuple
+
+class Q(six.with_metaclass(Meta, Base, Mixin)): pass
+class P(namedtuple("P", "x y"), Base): pass
+`)})
+	require.NoError(t, err)
+	got := map[string][]string{}
+	for _, s := range syms {
+		for _, r := range s.Relations {
+			got[s.Name] = append(got[s.Name], string(r.Kind)+" "+r.TargetQualifiedName)
+		}
+	}
+	assert.Equal(t, map[string][]string{"Q": {"extends b.Base", "extends b.Mixin"}, "P": {"extends b.Base"}}, got)
+}

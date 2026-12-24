@@ -569,8 +569,8 @@ func Load() {
 	assert.Equal(t, []string{"echo GET api.Load./users -> api.eh", "echo GET api.Load./ok -> api.eh"}, routeList(t, "api/r.go", withChi),
 		"e comes from echo.New: echo's path rule, whatever else the file imports")
 
-	// A router whose framework the file does not show (a struct field) needs
-	// every imported router to serve a path without the "/" (chi panics on it).
+	// A router whose framework the file does not show (two structs give the
+	// field different ones) needs every imported router to serve a path without the "/" (chi panics on it).
 	untied := `package api
 
 import (
@@ -580,12 +580,13 @@ import (
 
 type S struct{ e *echo.Echo }
 
+type T struct{ e *chi.Mux }
+
 func eh(c echo.Context) error { return nil }
 
 func (s *S) Load() {
 	s.e.GET("users", eh)
 	s.e.GET("/ok", eh)
-	_ = chi.NewRouter()
 }
 `
 	assert.Equal(t, []string{"echo GET api.Load./ok -> api.eh"}, routeList(t, "api/r.go", untied))
@@ -841,4 +842,97 @@ func V2(r chi.Router, debug bool) {
 		"chi Get routes.V2./m/set -> routes.h", // assigned with = in the block: the outer variable
 		"chi Mount routes.V2./m ->",
 	}, routeList(t, "routes/r.go", src))
+}
+
+// A group's prefix follows same-file calls to the end of the chain; a
+// function that calls itself with a longer one gets none.
+func TestGroupPrefixLongChain(t *testing.T) {
+	src := `package web
+
+import "github.com/gin-gonic/gin"
+
+func root(r *gin.Engine) { f1(r.Group("/a")) }
+func f1(g *gin.RouterGroup) { f2(g.Group("/b")) }
+func f2(g *gin.RouterGroup) { f3(g.Group("/c")) }
+func f3(g *gin.RouterGroup) { f4(g.Group("/d")) }
+func f4(g *gin.RouterGroup) { f5(g.Group("/e")) }
+func f5(g *gin.RouterGroup) { g.GET("/five", h) }
+func rec(g *gin.RouterGroup) { g.GET("/rec", h); rec(g.Group("/again")) }
+`
+	assert.Equal(t, []string{"gin GET web.f5./a/b/c/d/e/five -> web.h", "gin GET web.rec./rec -> web.h"}, routeList(t, "web/a.go", src))
+}
+
+// A local that is no router hides the top-level router of its name.
+func TestLocalHidesTopLevelRouter(t *testing.T) {
+	src := `package web
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+var rt = chi.NewRouter()
+
+func a() { rt.Get("/real", h) }
+func b() { rt := newCache(); rt.Get("/shadow", h) }
+func c(http *mux) { http.HandleFunc("/shadow2", h) }
+func d() { rt := chi.NewRouter(); rt.Get("/local", h) }
+`
+	assert.Equal(t, []string{"chi Get web.a./real -> web.h", "chi Get web.d./local -> web.h"}, routeList(t, "web/a.go", src))
+}
+
+// A top-level router var or a struct field has the framework of its own type
+// or constructor, not the one imported last.
+func TestRouterFrameworkFromDeclaration(t *testing.T) {
+	src := `package web
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/labstack/echo/v4"
+)
+
+var top = gin.New()
+
+type s struct {
+	g *gin.Engine
+	e *echo.Echo
+}
+
+func a(x *s) {
+	top.GET("/t", h)
+	x.g.GET("/g", h)
+	x.e.GET("e", h)
+}
+`
+	assert.Equal(t, []string{"gin GET web.a./t -> web.h", "gin GET web.a./g -> web.h", "echo GET web.a./e -> web.h"}, routeList(t, "web/a.go", src))
+}
+
+// The router a sub-router is mounted on may be created after it.
+func TestChiMountOnLaterRouter(t *testing.T) {
+	src := `package web
+
+import "github.com/go-chi/chi/v5"
+
+func a() {
+	leaf := chi.NewRouter()
+	leaf.Get("/y", h)
+	inner := chi.NewRouter()
+	inner.Get("/x", h)
+	inner.Mount("/leaf", leaf)
+	root := chi.NewRouter()
+	root.Mount("/in", inner)
+}
+
+func loop() {
+	p := chi.NewRouter()
+	q := chi.NewRouter()
+	p.Mount("/q", q)
+	q.Mount("/p", p)
+	q.Get("/z", h)
+}
+`
+	got := routeList(t, "web/a.go", src)
+	assert.Contains(t, got, "chi Get web.a./in/x -> web.h")
+	assert.Contains(t, got, "chi Get web.a./in/leaf/y -> web.h")
 }

@@ -315,8 +315,17 @@ type Usage struct {
 	Line       int    `json:"line"`
 	Text       string `json:"text,omitempty"`
 	CallerDef  int    `json:"caller_start_line"`
-	ByName     bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
-	Via        string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
+	ByName     bool   `json:"by_name,omitempty"`  // matched by name only: the receiver's type is unknown, check it
+	Via        string `json:"via,omitempty"`      // a call of this interface's method (qualified name), which the symbol implements
+	Inferred   bool   `json:"inferred,omitempty"` // the receiver's type was worked out from the source for this answer (receivers.go), no import proves it
+}
+
+// OpenCall is a call of the symbol's name whose receiver stays unknown.
+type OpenCall struct {
+	Caller   string `json:"caller"`
+	FilePath string `json:"file_path"`
+	Line     int    `json:"line"`
+	Text     string `json:"text,omitempty"`
 }
 
 // FileUsages groups the usages of one file.
@@ -403,16 +412,37 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		cut = cut || vcut || dropped
 		add(vc, &m, ownerQN(&m), targets(&m))
 	}
-	n := len(seen)
 	viaCount = total - viaCount
+	ps, many, err := unresolved(ctx, w, sym)
+	if err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	r := newReceivers(ctx, w)
+	inferred, open := r.classify(sym, ps)
+	if err := ctx.Err(); err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	found := 0
+	for _, p := range inferred {
+		if _, dropped := keepWithin([]parser.Symbol{p.caller}, seen, in.Limit); dropped {
+			cut = true
+			continue
+		}
+		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, Inferred: true})
+		found++
+	}
+	n := len(seen)
 	files := make([]FileUsages, 0, len(byFile))
 	for _, g := range byFile {
 		sort.Slice(g.Usages, func(i, j int) bool { return g.Usages[i].Line < g.Usages[j].Line })
 		files = append(files, *g)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].FilePath < files[j].FilePath })
-	ambiguous := ambiguousByName(ctx, w, sym)
+	ambiguous := len(open)
 	data := map[string]any{"symbol": toCandidate(*sym), "files": files, "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
+	if ambiguous > 0 {
+		data["unresolved"] = r.nearest(sym, open)
+	}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
 	if note != "" {
 		msg += "; " + note
@@ -437,8 +467,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if guessed > 0 {
 		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by_name", guessed)
 	}
+	if found > 0 {
+		msg += fmt.Sprintf("; %d worked out from the receiver's type in the source, marked inferred", found)
+	}
 	if ambiguous > 0 {
-		msg += fmt.Sprintf("; %d more relations name %q but could not be resolved to one symbol", ambiguous, sym.Name)
+		msg += fmt.Sprintf("; %d more relations name %q but could not be resolved to one symbol: check them, data.unresolved lists %d", ambiguous, sym.Name, min(ambiguous, maxOpen))
+	}
+	if many {
+		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest was not looked at: grep the name", maxPending)
 	}
 	if total == 0 { // nothing in the index: show where the text has the name
 		msg = g.add(msg, data)
@@ -997,52 +1033,6 @@ func referrers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol, lim
 	}
 }
 
-// ambiguousByName counts the relations of the symbol's language that name it
-// but were left unresolved because several symbols share the name; 0 on a
-// store error. For a JavaScript browser global it also counts the html
-// inline handlers that call that name.
-// Those naming its qualified name (its twins too) are already listed as
-// usages; those naming another indexed symbol's qualified name are that
-// symbol's.
-func ambiguousByName(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) int {
-	hits, err := w.Scroll(ctx, store.Filter{TargetNames: []string{sym.Name}}, store.MaxScroll)
-	if err != nil {
-		return 0
-	}
-	known := map[string]bool{} // qualified name -> some indexed symbol has it
-	n := 0
-	for _, h := range hits {
-		// An html inline handler (onclick="f()") looks f up among the JavaScript browser globals.
-		handler := h.Symbol.Language == "html" && sym.Language == "javascript" && sym.Metadata["global"] == "true"
-		if h.Symbol.Language != sym.Language && !handler { // otherwise the index looks a name up in its own language only
-			continue
-		}
-		for _, r := range h.Symbol.Relations {
-			qn := r.TargetQualifiedName
-			if r.TargetName != sym.Name || r.Resolution != parser.ResolutionAmbiguous || qn == sym.QualifiedName {
-				continue
-			}
-			if handler {
-				if qn == "window."+sym.Name {
-					n++
-				}
-				continue
-			}
-			if _, ok := known[qn]; !ok && qn != "" {
-				some, err := w.Scroll(ctx, store.Filter{QualifiedName: qn}, 1)
-				if err != nil {
-					return 0
-				}
-				known[qn] = len(live(w, some)) > 0
-			}
-			if !known[qn] {
-				n++
-			}
-		}
-	}
-	return n
-}
-
 // exactRel says whether r links to the symbol qualified qn by its qualified
 // name: it names qn itself (build-tagged variants), or the index matched its
 // qualified name. A relation bound by the name alone is a guess (by_name).
@@ -1079,8 +1069,9 @@ type HierarchyInput struct {
 // Node is one symbol in the hierarchy tree.
 type Node struct {
 	Candidate
-	ByName   bool    `json:"by_name,omitempty"` // linked by name only: the receiver's type is unknown, check it
-	Via      string  `json:"via,omitempty"`     // calls this interface's method (qualified name), which the parent implements
+	ByName   bool    `json:"by_name,omitempty"`  // linked by name only: the receiver's type is unknown, check it
+	Via      string  `json:"via,omitempty"`      // calls this interface's method (qualified name), which the parent implements
+	Inferred bool    `json:"inferred,omitempty"` // linked by the receiver's type as the source shows it, as in rag_find_usages
 	Children []*Node `json:"children,omitempty"`
 }
 
@@ -1089,6 +1080,8 @@ type walker struct {
 	visited map[string]bool
 	nodes   int
 	cut     bool // a node's callers were cut at candidateLimit
+	open    int  // calls of the asked symbol's name left open
+	recv    *receivers
 	err     error
 }
 
@@ -1126,7 +1119,7 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if in.Direction != "both" && in.Direction != dir {
 			continue
 		}
-		wk := &walker{w: w, visited: map[string]bool{sym.ID: true}, nodes: 1}
+		wk := &walker{w: w, visited: map[string]bool{sym.ID: true}, nodes: 1, recv: newReceivers(ctx, w)}
 		root := &Node{Candidate: toCandidate(*sym)}
 		wk.walk(ctx, root, *sym, dir == "incoming", in.Depth)
 		if wk.err != nil {
@@ -1140,6 +1133,9 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.cut {
 			msg = append(msg, fmt.Sprintf("some %s nodes list only their first %d callers", dir, candidateLimit))
 			data[dir+"_truncated"] = true
+		}
+		if wk.open > 0 {
+			msg = append(msg, fmt.Sprintf("%d more calls name %q on a receiver of unknown type: rag_find_usages lists them", wk.open, sym.Name))
 		}
 	}
 	return reply("ok", strings.Join(msg, "; "), data, w)
@@ -1160,12 +1156,12 @@ func (wk *walker) walk(ctx context.Context, root *Node, sym parser.Symbol, incom
 		if it.depth == 0 {
 			continue
 		}
-		next, exact, via := wk.next(ctx, it.sym, incoming)
+		next, exact, via, inferred := wk.next(ctx, it.sym, incoming, it.n == root)
 		for _, s := range next {
 			if wk.nodes >= maxNodes {
 				break
 			}
-			child := &Node{Candidate: toCandidate(s), ByName: !exact[twinOf(&s)], Via: via[twinOf(&s)]}
+			child := &Node{Candidate: toCandidate(s), ByName: !exact[twinOf(&s)] && !inferred[twinOf(&s)], Via: via[twinOf(&s)], Inferred: !exact[twinOf(&s)] && inferred[twinOf(&s)]}
 			it.n.Children = append(it.n.Children, child)
 			wk.nodes++
 			if wk.visited[s.ID] {
@@ -1180,9 +1176,11 @@ func (wk *walker) walk(ctx context.Context, root *Node, sym parser.Symbol, incom
 // next lists sym's neighbours, sorted, twins merged: the symbols referring
 // to it (incoming) or the resolved targets of its own relations (outgoing),
 // which of them are linked by a qualified name, and which only call an
-// interface's method sym implements (via, as in rag_find_usages).
-func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([]parser.Symbol, map[twinKey]bool, map[twinKey]string) {
+// interface's method sym implements (via, as in rag_find_usages), and which
+// the source links (inferred).
+func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bool) ([]parser.Symbol, map[twinKey]bool, map[twinKey]string, map[twinKey]bool) {
 	var next []parser.Symbol
+	inferred := map[twinKey]bool{}
 	exact := map[twinKey]bool{} // linked by at least one relation naming a qualified name
 	via := map[twinKey]string{}
 	if incoming {
@@ -1193,7 +1191,7 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 			callers, cut, err := referrers(ctx, wk.w, &m, candidateLimit)
 			if err != nil {
 				wk.err = err
-				return nil, nil, nil
+				return nil, nil, nil, nil
 			}
 			callers, dropped := keepWithin(callers, seen, candidateLimit)
 			wk.cut = wk.cut || cut || dropped
@@ -1214,11 +1212,37 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 		tags, _, err := vueTags(ctx, wk.w, &sym, candidateLimit) // by name: never marked exact
 		if err != nil {
 			wk.err = err
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
 		tags, dropped := keepWithin(tags, seen, candidateLimit)
 		wk.cut = wk.cut || dropped
 		next = append(next, tags...)
+		ps, _, err := unresolved(ctx, wk.w, &sym)
+		if err != nil {
+			wk.err = err
+			return nil, nil, nil, nil
+		}
+		yes, open := wk.recv.classify(&sym, ps)
+		if wk.err = ctx.Err(); wk.err != nil {
+			return nil, nil, nil, nil
+		}
+		if root {
+			wk.open = len(open)
+		}
+		for _, p := range yes {
+			kept, dropped := keepWithin([]parser.Symbol{p.caller}, seen, candidateLimit)
+			wk.cut = wk.cut || dropped
+			next = append(next, kept...)
+			if k := twinOf(&p.caller); len(kept) > 0 {
+				inferred[k] = true
+				if p.via == "" {
+					direct[k] = true
+					delete(via, k)
+				} else if !direct[k] {
+					via[k] = p.via
+				}
+			}
+		}
 	} else {
 		// An ambiguous call naming a qualified name (build-tagged variants
 		// of one function) lists every variant, as incoming does.
@@ -1250,7 +1274,7 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 			}
 			if err != nil {
 				wk.err = err
-				return nil, nil, nil
+				return nil, nil, nil, nil
 			}
 			for _, h := range live(wk.w, hits) {
 				// As the index resolves: code never calls across languages.
@@ -1265,5 +1289,5 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 	}
 	next = mergeTwins(next, func(s *parser.Symbol) *parser.Symbol { return s })
 	sort.Slice(next, func(i, j int) bool { return next[i].QualifiedName < next[j].QualifiedName })
-	return next, exact, via
+	return next, exact, via, inferred
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/doITmagic/rag-code-mcp/v2/internal/idepaths"
@@ -71,7 +72,8 @@ func removeV1(ctx context.Context, home string, out io.Writer) {
 
 	// ~/.local/share/qdrant is a generic path a user's own Qdrant may share:
 	// only v1's collections (prefix "ragcode") go, and the directory only when
-	// no other collection is left.
+	// no other collection is left and it holds nothing but what Qdrant writes
+	// next to them.
 	entries, err := os.ReadDir(filepath.Join(share, "qdrant", "collections"))
 	foreign := err != nil && !errors.Is(err, fs.ErrNotExist) // unreadable: it may hold anything
 	if foreign {
@@ -82,6 +84,14 @@ func removeV1(ctx context.Context, home string, out io.Writer) {
 			removeRootOwned(ctx, share, filepath.Join("qdrant", "collections", e.Name()), out)
 		} else {
 			foreign = true
+		}
+	}
+	others, _ := os.ReadDir(filepath.Join(share, "qdrant"))
+	for _, e := range others {
+		if !slices.Contains([]string{"collections", "aliases", "raft_state.json"}, e.Name()) {
+			foreign = true
+			warn(out, "kept "+filepath.Join(share, "qdrant")+": "+e.Name()+" is not of RagCode v1")
+			break
 		}
 	}
 	if !foreign {

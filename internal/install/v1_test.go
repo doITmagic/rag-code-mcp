@@ -221,3 +221,17 @@ func TestRemoveV1IDEWindowsAppData(t *testing.T) {
 		assert.Contains(t, string(data), `"other"`, p)
 	}
 }
+
+// v1 never wrote anything but Qdrant's own files into ~/.local/share/qdrant:
+// a Qdrant of the user may keep its storage, or its snapshots, there.
+func TestRunRemovesV1KeepsAnotherQdrantLayout(t *testing.T) {
+	home, _ := env(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".local", "share", "ragcode", "bin"), 0o755))
+	mine := filepath.Join(home, ".local", "share", "qdrant", "storage", "collections", "mydata")
+	require.NoError(t, os.MkdirAll(mine, 0o755))
+
+	var out bytes.Buffer
+	require.NoError(t, Run(context.Background(), Options{SkipDownload: true, Yes: true, SkipIDE: true, Out: &out, srcDir: src(t)}), out.String())
+	assert.DirExists(t, mine)
+	assert.Contains(t, out.String(), "storage is not of RagCode v1")
+}

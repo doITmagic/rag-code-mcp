@@ -208,38 +208,57 @@ func (c *fileCtx) hidden(n *gotreesitter.Node, inErr bool) bool {
 	return false
 }
 
-// Two valid forms the grammars refuse.
+// Valid forms the grammars refuse.
 var (
 	// reParenDecorator is the start of a parenthesised decorator: `@(task(...).drop()) save;`.
-	// shortcut: one with no space or tab before it (a class decorator at column 0) is not found.
+	// shortcut: one with no space or tab before it (a member at column 0) is not found.
 	reParenDecorator = regexp.MustCompile(`[ \t]@\(`)
+	// reParenClass is one at column 0 with its class on the same line: `@(x()) class A {}`.
+	// shortcut: a second decorator on that line keeps it refused.
+	reParenClass = regexp.MustCompile(`(?m)^(@\(.*\))[ \t]((?:export|class)\b)`)
 	// reCondFraction is a conditional and a number, `a?.5:1`, which the lexer reads as the operator `?.`.
 	reCondFraction = regexp.MustCompile(`\?\.([0-9])`)
 )
 
 // parse is parser.ParseTree for a script. The javascript grammar refuses every
 // `@(...)` on a class member, the typescript ones a call chain inside it, so a
-// file with errors is parsed again with " @(" read as the call "@_(" and "?.5"
-// as "? 5". Lengths stay, so offsets do, and the grammar finds the closing
+// file they refuse is parsed again with " @(" read as the call "@_(", "?.5" as
+// the name "?_5" (as "? 5" it could take no ".toFixed()") and, for javascript, "@(x()) class"
+// as "@(x());class", which it reads like a class on the next line. Lengths stay, so offsets do, and the grammar finds the closing
 // parenthesis; the same bytes in a string or a comment stay inside it. Names and
 // Content come from the real source, where that callee reads "@". The second
-// tree counts only when it has no error.
+// tree counts only when it is not refused.
 func parse(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
 	tree, lang, err := parser.ParseTree(grammar, src)
-	if err != nil || !tree.RootNode().HasError() || !reParenDecorator.Match(src) && !reCondFraction.Match(src) {
+	if err != nil || !refused(tree, lang) {
 		return tree, lang, err
 	}
 	alt := reParenDecorator.ReplaceAllLiteral(src, []byte("@_("))
-	again, _, err := parser.ParseTree(grammar, reCondFraction.ReplaceAll(alt, []byte("? $1")))
+	alt = reCondFraction.ReplaceAll(alt, []byte("?_$1"))
+	if grammar == "javascript" {
+		alt = reParenClass.ReplaceAll(alt, []byte("$1;$2"))
+	}
+	if bytes.Equal(alt, src) {
+		return tree, lang, nil
+	}
+	again, _, err := parser.ParseTree(grammar, alt)
 	if err != nil {
 		return tree, lang, nil
 	}
-	if again.RootNode().HasError() {
+	if refused(again, lang) {
 		again.Release()
 		return tree, lang, nil
 	}
 	tree.Release()
 	return again, lang, nil
+}
+
+// refused reports a tree with syntax errors. The javascript grammar flags none
+// on `@(x()) class A {}`, but leaves a bare "expression" at the top level, which
+// valid code never has there.
+func refused(tree *gotreesitter.Tree, lang *gotreesitter.Language) bool {
+	root := tree.RootNode()
+	return root.HasError() || child(root, lang, "expression") != nil
 }
 
 // scanScript parses one script and runs pass 1: imports, top-level names and
@@ -1480,6 +1499,8 @@ func (c *fileCtx) typeRel(kind parser.RelationKind, text string, line int) parse
 func (c *fileCtx) resolveDotted(text string) string {
 	first, rest, _ := strings.Cut(text, ".")
 	switch {
+	case first == "" && rest != "": // `.5.toFixed`, a number that parse read as a name
+		return ""
 	case c.imports[first] != "":
 		if t := c.imports[first]; c.picked[first] && rest != "" && !strings.Contains(rest, ".") {
 			// Jwt.getToken() of `export default { getToken }`: the member's own declaration.

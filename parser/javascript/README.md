@@ -62,15 +62,18 @@ further down.
 
 ### Valid code the grammars refuse
 
-When the parse has errors, `parse` looks for two valid forms and parses once
-more with them rewritten. The rewrite keeps the length, so lines and offsets
+When the grammar refuses a file, `parse` looks for the valid forms below and
+parses once more with them rewritten. A file is refused when its tree has errors
+or a bare `expression` at the top level, which is all the `javascript` grammar
+leaves of `@(x()) class A {}`. The rewrite keeps the length, so lines and offsets
 stay, and names and `Content` still come from the real source. The second tree
-is used only when it has no error at all.
+is used only when it is not refused.
 
 | In the source | Read as | Why |
 |---------------|---------|-----|
 | `@(task(function* () {...}).drop()) save;` | `@_(task(...).drop()) save;` | The `javascript` grammar refuses every `@(...)` on a class member, the other two refuse a call chain inside it. |
-| `t<.5?.5:1` | `t<.5? 5:1` | The lexer reads `?.` as optional chaining. |
+| `@(x()) class A {}` at column 0, in a file read with the `javascript` grammar | `@(x());class A {}` | That grammar loses a class on the line of its `@(...)`. The class then starts after the decorator, as when it stands on the next line. |
+| `t<.5?.5:1` | `t<.5?_5:1` | The lexer reads `?.` as optional chaining. A name, unlike `? 5`, can go on as in `?.5.toFixed(1)`. |
 
 ### Broken files
 
@@ -416,9 +419,11 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 ### Broken and very large files
 
-- A `@(...)` decorator with no space or tab before it, such as one on a class at
-  column 0, is not rewritten. In a `.js` file, `@(x()) class A {}` on one line
-  is lost without an error. With the class on the next line it is found.
+- A `@(...)` decorator on a class member is not rewritten when no space or tab
+  is before it, as at column 0.
+- In a `.js` file, a class at column 0 with two `@(...)` on its own line,
+  `@(x()) @(y()) class A {}`, is lost without an error. With the class on the
+  next line it is found.
 - A file with a `@(...)` decorator and a syntax error elsewhere keeps the first
   parse, with its losses.
 - A broken file that keeps at least one symbol is indexed without an error, and
@@ -450,7 +455,7 @@ components (`<router-view>`) and of Nuxt auto-imports.
 |------|--------|
 | `javascript_test.go` | Imports, exports, TypeScript, Vue scripts, aliases, re-exports |
 | `vue_template_test.go` | Relations of a Vue `<template>` |
-| `decorator_test.go` | Parenthesised decorators, `?.` before a digit |
+| `decorator_test.go` | Parenthesised decorators on members and classes, `?.` before a digit |
 | `browser_test.go` | Classic scripts, wrappers, `window.f` |
 | `zz_verify_test.go` | Mixed cases: JSX, CommonJS, `defineComponent`, broken input, concurrency |
 | `nul_test.go` | A raw NUL byte in the source |

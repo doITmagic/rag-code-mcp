@@ -82,3 +82,39 @@ func TestConditionalBeforeFraction(t *testing.T) {
 	rel(t, find(t, syms, "min.ease"), parser.RelCall, "f")
 	find(t, syms, "min.g")
 }
+
+// A number can go on with an exponent or a member; it is no name of the file,
+// also beside a default class without one.
+func TestConditionalBeforeFractionMember(t *testing.T) {
+	for _, ext := range []string{".js", ".ts"} {
+		syms := analyze(t, "min"+ext, "function f(a){return a?.5.toFixed(1):g(2)}\nfunction h(a){return a?.5e-3:k(.1)}\nexport default class { m() {} }\n")
+		assert.Equal(t, "function f(a){return a?.5.toFixed(1):g(2)}", find(t, syms, "min.f").Content)
+		assert.Empty(t, rel(t, find(t, syms, "min.f"), parser.RelCall, "toFixed").TargetQualifiedName)
+		rel(t, find(t, syms, "min.f"), parser.RelCall, "g")
+		rel(t, find(t, syms, "min.h"), parser.RelCall, "k")
+	}
+}
+
+// The javascript grammar loses a class on the line of its `@(...)` without an error.
+func TestParenthesisedDecoratorOnClassLine(t *testing.T) {
+	for src, qn := range map[string]string{
+		"@(x(')')) class A { b() { c(); } }":                 "m.A",
+		"@(x()) export class A { b() { c(); } }":             "m.A",
+		"@(x()) export default class A { b() { c(); } }":     "m.default",
+		"  @(x().y()) class A { b() { c(); } }":              "m.A",
+		"export @(x()) class A { b() { c(); } }":             "m.A",
+		"export default @(x().y()) class A { b() { c(); } }": "m.default",
+		"export default @(x()) class { b() { c(); } }":       "m.default",
+	} {
+		for _, ext := range []string{".js", ".ts"} {
+			t.Run(ext+" "+src, func(t *testing.T) {
+				syms := analyze(t, "m"+ext, "// first\n"+src+"\nfunction z() {}\n")
+				a := find(t, syms, qn)
+				assert.Equal(t, 2, a.StartLine)
+				assert.Contains(t, src, a.Content)
+				rel(t, find(t, syms, qn+".b"), parser.RelCall, "c")
+				assert.Equal(t, 3, find(t, syms, "m.z").StartLine)
+			})
+		}
+	}
+}

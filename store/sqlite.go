@@ -172,6 +172,7 @@ func cond(f Filter) vecdb.Cond {
 			c = append(c, vecdb.Match{Field: field, Values: vals})
 		}
 	}
+	wide := func(field string, vals ...string) { c = append(c, vecdb.Match{Field: field, Values: vals, Wide: true}) }
 	// From the fewest points to the most: vecdb starts from the first one.
 	addAll("id", f.IDs)
 	add("qualified_name", f.QualifiedName)
@@ -188,16 +189,18 @@ func cond(f Filter) vecdb.Cond {
 	addAll("rel_target_owner", f.TargetOwners)
 	add("module", f.Module)
 	if f.PathPrefix != "" {
-		add("dir_parts", filepath.Clean(f.PathPrefix))
+		wide("dir_parts", filepath.Clean(f.PathPrefix))
 	}
 	if len(f.Kinds) > 0 {
 		kinds := make([]string, len(f.Kinds))
 		for i, k := range f.Kinds {
 			kinds[i] = string(k)
 		}
-		addAll("kind", kinds)
+		wide("kind", kinds...)
 	}
-	add("language", f.Language)
+	if f.Language != "" {
+		wide("language", f.Language)
+	}
 	if f.AfterID != "" {
 		c = append(c, vecdb.Match{After: f.AfterID})
 	}

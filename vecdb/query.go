@@ -26,11 +26,12 @@ type Match struct {
 	Field  string
 	Values []string
 	After  string
+	Wide   bool // fits a large share of the points, as a language does
 }
 
-// Cond is an AND of matches; an empty Cond matches every point. The first match
-// is looked up in the index, the others are checked on the points it finds:
-// put the one that fits the fewest points first.
+// Cond is an AND of matches; an empty Cond matches every point. Matches are
+// looked up in the index until the first one that is not Wide, the rest are
+// checked on the points it finds: put the one that fits the fewest points first.
 type Cond []Match
 
 // Hit is one Search or Scan result. Score is the cosine similarity for
@@ -66,7 +67,7 @@ func (c Cond) where() (string, []any) {
 	}
 	parts := make([]string, 0, len(c))
 	var args []any
-	started := false
+	narrow := false
 	for _, m := range c {
 		if m.After != "" {
 			parts = append(parts, "points.id > ?")
@@ -78,15 +79,15 @@ func (c Cond) where() (string, []any) {
 			continue
 		}
 		// IN (subquery) lets SQLite start from the fields index instead of
-		// checking every point. It reads the whole list, so only one is used:
-		// a second one, on a language, would read every symbol of it each time.
+		// checking every point, but reads the whole list of the value: after a
+		// narrow match, the few points left are checked one by one instead.
 		values := "name = ? AND value IN (?" + strings.Repeat(",?", len(m.Values)-1) + ")"
-		if started {
+		if narrow {
 			parts = append(parts, "EXISTS (SELECT 1 FROM fields WHERE "+values+" AND fields.pk = points.pk)")
 		} else {
 			parts = append(parts, "points.pk IN (SELECT pk FROM fields WHERE "+values+")")
 		}
-		started = true
+		narrow = narrow || !m.Wide
 		args = append(args, m.Field)
 		for _, v := range m.Values {
 			args = append(args, v)

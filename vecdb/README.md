@@ -141,12 +141,14 @@ type Hit struct{ ID string; Score float32; Payload []byte }
 
 - A `Match` is true when **any** value stored under `Field` is one of
   `Values`. A `Match` with no `Values` matches nothing.
-- The first `Match` becomes
+- The first `Match` (and every one before the first that is not `Wide`)
+  becomes
   `points.pk IN (SELECT pk FROM fields WHERE name = ? AND value IN (...))`, so
   SQLite starts from the `fields_lookup` index instead of checking every
   point; every other one is an `EXISTS` on the points the first one left. Put
-  the most selective `Match` first: a filter starting with the language reads
-  every point of that language. Filters are exact keyword matches only.
+  the most selective `Match` first, and mark `Wide` the ones that fit a large
+  share of the points (a language, a kind, a directory): when only wide ones
+  are given, reading their lists is faster than checking point by point. Filters are exact keyword matches only.
 
 ### `ErrNotFound`
 

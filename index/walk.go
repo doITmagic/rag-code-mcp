@@ -41,13 +41,13 @@ var lockfiles = map[string]bool{
 // directories, directories whose name is in exclude, linked git worktrees and
 // RagCode's own home (OwnHome) are pruned at any depth; files go through Skip.
 func Walk(root string, exclude []string) ([]string, error) {
-	return walk(root, exclude, nil)
+	return walk(root, exclude, nil, nil)
 }
 
 // walk is Walk; a file known reports (the state has it with this size and
 // modification time) was text on the run that indexed it and is not opened
-// for the binary check again.
-func walk(root string, exclude []string, known func(path string, info fs.FileInfo) bool) ([]string, error) {
+// for the binary check again. project gets every project file (ProjectLanguage).
+func walk(root string, exclude []string, known func(path string, info fs.FileInfo) bool, project func(path string)) ([]string, error) {
 	ex := set(exclude)
 	text := map[string]bool{}
 	home := OwnHome()
@@ -69,6 +69,9 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if project != nil && ProjectLanguage(d.Name()) != "" {
+			project(path)
 		}
 		if parser.ForFile(path) == nil {
 			return nil
@@ -93,6 +96,43 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 	// are opened, never those of ignored directories or those known as text.
 	out = slices.DeleteFunc(out, func(f string) bool { return !text[f] && bytes.IndexByte(readHead(f), 0) >= 0 })
 	return out, err
+}
+
+// ProjectLanguage is the language whose files below its directory are named or
+// linked through the project file name: a go.mod gives the import path of
+// every Go package, a tsconfig or jsconfig the aliases of the imports. "" for
+// any other file.
+func ProjectLanguage(name string) string {
+	switch {
+	case name == "go.mod":
+		return "go"
+	case name == "jsconfig.json", strings.HasPrefix(name, "tsconfig") && strings.HasSuffix(name, ".json"):
+		return "javascript"
+	}
+	return ""
+}
+
+// projectKey changes when a project file changes what the parsers take from
+// it: the module line of a go.mod (its requirements do not count), the whole
+// of a tsconfig.
+func projectKey(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if filepath.Base(path) == "go.mod" {
+		for line := range bytes.Lines(data) {
+			if f := strings.Fields(string(line)); len(f) > 1 && f[0] == "module" {
+				return f[1]
+			}
+		}
+		return ""
+	}
+	return contentHash(data)
 }
 
 var inSubmodule = regexp.MustCompile(`is in submodule '(.*)'`)

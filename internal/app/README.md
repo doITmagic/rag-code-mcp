@@ -46,7 +46,7 @@ Tests:
 | File | Covers |
 |:---|:---|
 | `app_test.go` | Smoke test over in-memory transports (server name `ragcode`, version, the seven tool names); `New` with defaults starts no embedder; a stop by signal logs no `level=ERROR`; the default store is SQLite and writes `RAGCODE_HOME/index/<collection>/index.db`; one `client connected` line per client, both on the `initialize` handshake and on per-request client metadata (protocol 2026-07-28), and once over stateless HTTP where every request is a new session. |
-| `incremental_test.go` | `TestIncrementalEqualsFull`: an index kept up to date through random edits, moves, renames and deletes equals one built from scratch, point by point, vectors included, and embeds a fraction of the texts. It runs on some of this module's own sources; `RAGCODE_DIFF_REPO` names another git repository (copied, never changed) and `RAGCODE_DIFF_SEED` another seed. |
+| `incremental_test.go` | `TestIncrementalEqualsFull`: an index kept up to date through random edits, moves, renames and deletes equals one built from scratch, point by point, vectors included, and embeds a fraction of the texts. It runs on some of this module's own sources; `RAGCODE_DIFF_REPO` names another git repository (copied, never changed) and `RAGCODE_DIFF_SEED` another seed. `TestModuleRename`: a changed or added `go.mod` module line renames the packages whose files did not change, a changed requirement parses nothing. |
 | `zz_verify_test.go` | Verification tests: `Close` with an already-expired context returns promptly; `Engine.Resume` with a cancelled context returns at once; a nil `Log` is tolerated. |
 
 ## Key types and functions

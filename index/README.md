@@ -184,6 +184,7 @@ type State struct {
     Format int              `json:"format,omitempty"` // Format of the points
     EmbedTokens int         `json:"embed_tokens,omitempty"` // token limit the points were embedded up to
     Files  map[string]Entry `json:"files"`            // absolute path -> entry
+    Projects map[string]string `json:"projects"`      // project file -> what the parsers take from it (see "3. Scan")
 }
 
 const Format = 17
@@ -370,6 +371,14 @@ index nothing ever completes. A fresh run also skips every store lookup.
   opened. A same-stat replacement of a file whose mtime is old (`tar -x` of
   other content over an old file, same size, same mtime) is not seen, as in
   git; an edit through an editor always gives a new mtime.
+- A full run also compares the project files (`ProjectLanguage`: `go.mod`,
+  `tsconfig*.json`, `jsconfig.json`) with `State.Projects`: the module line of
+  a `go.mod`, the content of the others. When one changed, appeared or went,
+  every Go or JavaScript file under its directory is parsed again
+  (`projectsChanged`): with another module line the packages that were not
+  edited would keep their old import path, and no caller would find them. The
+  texts that stay the same keep their vectors. A state written before
+  `Projects` existed only records them.
 
 Gone files are purged with `DeleteByFile` and removed from the state; their
 symbol IDs are remembered for `staleReferrers`.

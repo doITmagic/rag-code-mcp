@@ -94,6 +94,9 @@ type State struct {
 	// EmbedTokens is the token limit the points were embedded up to.
 	EmbedTokens int              `json:"embed_tokens,omitempty"`
 	Files       map[string]Entry `json:"files"`
+	// Projects is the projectKey of every project file at the last full walk;
+	// nil in a state written before it existed.
+	Projects map[string]string `json:"projects"`
 }
 
 func newState(root string) *State {

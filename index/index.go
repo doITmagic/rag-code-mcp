@@ -540,9 +540,11 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 			// A racy entry (with a hash) may hold other bytes: the binary check opens it.
 			return ok && e.ModTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Hash == ""
 		}
-		if files, err = walk(r.root, r.Exclude, unchanged); err != nil {
+		projects := map[string]string{}
+		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(p) }); err != nil {
 			return nil, nil, err
 		}
+		r.projectsChanged(projects)
 		if r.MaxFiles > 0 && len(files) > r.MaxFiles {
 			return nil, nil, fmt.Errorf("%w: %d indexable files under %s, more than max_files (%d). Nothing was indexed. Indexing this many files takes long: ask the user whether this is the directory they mean. A smaller project directory can be indexed as it is; to index this one, the user raises max_files in config.yaml (0 = no limit) and restarts the server",
 				ErrTooManyFiles, len(files), r.root, r.MaxFiles)
@@ -609,6 +611,35 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 	sort.Strings(changed)
 	sort.Strings(gone)
 	return changed, gone, nil
+}
+
+// projectsChanged queues every file that a changed, new or removed project file
+// names or links: with another module line in go.mod the packages keep their
+// old import path until they are parsed again, and no edited caller finds them.
+func (r *run) projectsChanged(now map[string]string) {
+	old := r.state.Projects
+	r.state.Projects = now
+	if old == nil {
+		return
+	}
+	all := maps.Clone(old)
+	maps.Copy(all, now)
+	for p := range all {
+		if old[p] == now[p] {
+			continue
+		}
+		dir, lang, n := filepath.Dir(p)+string(filepath.Separator), ProjectLanguage(filepath.Base(p)), 0
+		for f, e := range r.state.Files {
+			if a := parser.ForFile(f); a != nil && a.Language() == lang && strings.HasPrefix(f, dir) {
+				e.ModTime = 0 // until it is stored again, also by a later run
+				r.state.Files[f] = e
+				n++
+			}
+		}
+		if n > 0 {
+			r.Log.Info("index: project file changed, its files are parsed again", "file", p, "files", n)
+		}
+	}
 }
 
 // skipExplicit applies the Walk rules to a file named in Options.Files: it

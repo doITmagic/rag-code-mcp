@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,9 +49,7 @@ func TestIncrementalEqualsFull(t *testing.T) {
 				}
 				require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
 				require.NoError(t, os.WriteFile(dst, data, 0o644))
-				if rel != "go.mod" {
-					files = append(files, dst)
-				}
+				files = append(files, dst)
 				break
 			}
 		}
@@ -128,7 +127,8 @@ func TestIncrementalEqualsFull(t *testing.T) {
 		if len(changed)+len(deleted) == 0 {
 			continue
 		}
-		if round%3 == 2 { // a full walk, as after a branch switch
+		project := slices.ContainsFunc(append(slices.Clone(changed), deleted...), func(f string) bool { return index.ProjectLanguage(filepath.Base(f)) != "" })
+		if round%3 == 2 || project { // a full walk, as after a branch switch or an edited go.mod
 			changed, deleted = nil, nil
 		}
 		run(home, live, emb, changed, deleted)
@@ -156,6 +156,57 @@ func TestIncrementalEqualsFull(t *testing.T) {
 		}
 	}
 	t.Logf("%d files, %d texts embedded at first, %d in all the edits", len(files), first, emb.texts-first)
+}
+
+// A new module line in go.mod renames every package, also those whose files did
+// not change: an edited caller must find them under the new import path, and
+// nothing is parsed again when only a requirement changes.
+func TestModuleRename(t *testing.T) {
+	t.Setenv("RAGCODE_HOME", t.TempDir())
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tick := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(rel, data string) {
+		f := filepath.Join(root, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o755))
+		require.NoError(t, os.WriteFile(f, []byte(data), 0o644))
+		tick = tick.Add(time.Second)
+		require.NoError(t, os.Chtimes(f, tick, tick))
+	}
+	st := store.NewMemory()
+	run := func() index.Status {
+		s, err := index.Run(context.Background(), index.Options{Root: root, Collection: "c", Store: st, Embedder: &embed.Fake{}})
+		require.NoError(t, err)
+		return s
+	}
+	link := func() (string, bool) {
+		hits, err := st.Scroll(context.Background(), "c", store.Filter{Name: "Use"}, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		r := hits[0].Symbol.Relations[0]
+		to, err := st.Scroll(context.Background(), "c", store.Filter{IDs: []string{r.TargetID}}, 1)
+		require.NoError(t, err)
+		return r.TargetQualifiedName, r.TargetID != "" && len(to) == 1 && to[0].Symbol.QualifiedName == r.TargetQualifiedName
+	}
+	write("a/a.go", "package a\n\nfunc Leaf() {}\n")
+	write("b/b.go", "package b\n\nimport \"x.org/old/a\"\n\nfunc Use() { a.Leaf() }\n")
+	write("web/tsconfig.json", "{}\n")
+	run() // no go.mod yet
+	write("go.mod", "module x.org/old\n")
+	run()
+	name, ok := link()
+	require.Equal(t, "x.org/old/a.Leaf", name)
+	require.True(t, ok, "a go.mod added later")
+
+	write("go.mod", "module x.org/old\n\nrequire x.org/dep v1.0.0\n")
+	require.Zero(t, run().Total, "a requirement changes no name")
+
+	write("go.mod", "module x.org/new\n")
+	write("b/b.go", "package b\n\nimport \"x.org/new/a\"\n\nfunc Use() { a.Leaf() }\n")
+	run()
+	name, ok = link()
+	require.Equal(t, "x.org/new/a.Leaf", name)
+	require.True(t, ok, "the unchanged package under its new import path")
 }
 
 type countEmbedder struct {

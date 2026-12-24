@@ -297,6 +297,13 @@ func TestFetchRuntimeServerDoesNotStart(t *testing.T) {
 	require.ErrorContains(t, err, "install the package")
 	assert.NoDirExists(t, dir)
 	assert.Empty(t, names(t, filepath.Dir(dir)))
+
+	before := reqs.Load()
+	require.ErrorContains(t, o.fetchRuntime(context.Background(), dir), "GLIBC_2.34 not found")
+	assert.Equal(t, before, reqs.Load(), "the engine tries again every few minutes: nothing is downloaded again")
+	failed.Store(dir, failure{time.Now().Add(-2 * time.Hour), err})
+	require.Error(t, o.fetchRuntime(context.Background(), dir))
+	assert.Greater(t, reqs.Load(), before, "after an hour it is tried again")
 }
 
 func TestTryServerReportsTheOutput(t *testing.T) {

@@ -381,6 +381,9 @@ func (o Options) fetchRuntime(ctx context.Context, dir string) error {
 	if !ok {
 		return fmt.Errorf("llama: no llama.cpp build for %s/%s: set llama_server in config.yaml to a llama-server binary", runtime.GOOS, runtime.GOARCH)
 	}
+	if err := unusable(dir); err != nil {
+		return err
+	}
 	parent := filepath.Dir(dir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("llama: %w", err)
@@ -404,6 +407,9 @@ func (o Options) fetchRuntime(ctx context.Context, dir string) error {
 	}
 	if err := tryServer(ctx, server); err != nil {
 		if err := o.addLibraries(ctx, server, err); err != nil {
+			if errors.Is(err, errDoesNotStart) && ctx.Err() == nil {
+				failed.Store(dir, failure{time.Now(), err})
+			}
 			return err
 		}
 	}
@@ -420,6 +426,27 @@ func (o Options) fetchRuntime(ctx context.Context, dir string) error {
 	}
 }
 
+// errDoesNotStart is a runtime that was unpacked with every library and still
+// does not start: downloading it again cannot help.
+var errDoesNotStart = errors.New("llama-server does not start on this system")
+
+type failure struct {
+	at  time.Time
+	err error
+}
+
+// failed holds the failure per runtime directory. The engine tries again every
+// few minutes, and each try would download the archives again.
+var failed sync.Map
+
+// unusable is the failure of the last hour for dir, nil when there is none.
+func unusable(dir string) error {
+	if f, ok := failed.Load(dir); ok && time.Since(f.(failure).at) < time.Hour {
+		return f.(failure).err
+	}
+	return nil
+}
+
 // addLibraries puts the libraries of this platform next to server, which does
 // not start (cause), and tries it again.
 func (o Options) addLibraries(ctx context.Context, server string, cause error) error {
@@ -428,7 +455,7 @@ func (o Options) addLibraries(ctx context.Context, server string, cause error) e
 	}
 	lib, ok := libraries[runtime.GOOS+"/"+runtime.GOARCH]
 	if !ok {
-		return fmt.Errorf("llama: llama-server does not start on this system: %w", cause)
+		return fmt.Errorf("llama: %w: %w", errDoesNotStart, cause)
 	}
 	dir := filepath.Dir(server)
 	archive, err := o.download(ctx, lib.url, lib.sha, 0, filepath.Dir(dir), "system libraries missing here")
@@ -436,11 +463,11 @@ func (o Options) addLibraries(ctx context.Context, server string, cause error) e
 		defer os.Remove(archive)
 		err = unpack(path.Base(lib.url), archive, dir, func(base string) string { return lib.files[base] })
 	}
-	if err == nil {
-		err = tryServer(ctx, server)
+	if err != nil { // no network for them: the next try may have it
+		return fmt.Errorf("llama: llama-server does not start on this system (%w); the libraries it may lack: %w; %s, then try again", cause, err, lib.hint)
 	}
-	if err != nil {
-		return fmt.Errorf("llama: llama-server does not start on this system (%w); adding the libraries it may lack did not help: %w; %s, then try again", cause, err, lib.hint)
+	if err = tryServer(ctx, server); err != nil {
+		return fmt.Errorf("llama: %w (%w); adding the libraries it may lack did not help: %w; %s, then restart this server", errDoesNotStart, cause, err, lib.hint)
 	}
 	return nil
 }

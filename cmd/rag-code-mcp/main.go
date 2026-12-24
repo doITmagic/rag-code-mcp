@@ -205,11 +205,15 @@ func sameFile(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(fa, fb)
 }
 
-// setMemoryLimit caps the heap at 1 GiB unless GOMEMLIMIT is set: parallel
-// tree-sitter parsing otherwise left 1.3-5 GB RSS for minutes during indexing.
+// setMemoryLimit keeps garbage from piling up on a computer with little
+// memory: a collection at half the live heap instead of all of it, and a soft
+// limit of 160 MiB, near which it collects more often. GOGC and GOMEMLIMIT win.
 func setMemoryLimit() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(1 << 30)
+		debug.SetMemoryLimit(160 << 20)
 	}
 }
 

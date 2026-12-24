@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
+	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/doITmagic/rag-code-mcp/v2/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -88,8 +90,25 @@ func reply(status, msg string, data any, w *engine.Workspace) (*mcp.CallToolResu
 	return answer(status, msg, data, w, true)
 }
 
+// freeAfter is how long after the last answer idleFree runs: not at each one,
+// an agent calls in bursts and the next parse decodes its grammar again.
+var freeAfter = 10 * time.Second // tests shorten it
+
+// idleFree hands back what the answers left behind (parsed trees, grammars,
+// the text of searched files): a server can stay idle for days, and every open
+// client window has one.
+var idleFree = func() *time.Timer {
+	t := time.AfterFunc(time.Hour, func() {
+		parser.ReleaseParsers()
+		debug.FreeOSMemory()
+	})
+	t.Stop() // armed by the first answer
+	return t
+}()
+
 // answer is reply; partial says whether the answer depends on the index.
 func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*mcp.CallToolResult, any, error) {
+	idleFree.Reset(freeAfter)
 	r := Response{Status: status, Message: msg, Data: data}
 	if w != nil {
 		r.Index = indexInfo(w)
@@ -119,6 +138,7 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 
 // fail is a tool error: one actionable sentence, IsError set.
 func fail(msg string) (*mcp.CallToolResult, any, error) {
+	idleFree.Reset(freeAfter)
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}}, nil, nil
 }
 

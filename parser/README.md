@@ -30,7 +30,7 @@ graph LR
 | Caller | What it uses |
 |--------|--------------|
 | [`internal/app`](../internal/app/README.md) | Blank-imports the analyzer packages. Each registers itself from `init()`, so a binary supports only the languages it imports. |
-| [`index`](../index/README.md) | Selects files with `ForFile`, parses them with `Analyze`, and resolves relations across the workspace. Calls `ReleaseParsers` after a full run. |
+| [`index`](../index/README.md) | Selects files with `ForFile`, parses them with `Analyze`, and resolves relations across the workspace. Calls `ReleaseParsers` before it embeds a batch and at the end of a run. |
 | [`engine`](../engine/README.md) | The watcher ignores a changed file when `ForFile` returns nil. |
 | [`store`](../store/README.md) | Stores `Symbol` values and looks them up by qualified-name suffix. |
 | [`tools`](../tools/README.md) | Parses files live for `rag_read_file_context` and for a search made before the index is ready. Compares the names in queries. |
@@ -250,7 +250,19 @@ numbers below 1 and ends before the start, and computes the IDs.
 
 `ParseTree(grammar, src)` returns the tree and the `*gotreesitter.Language`
 that `Node.Type` needs. Parsers are pooled per grammar, so concurrent calls
-never share one. `ReleaseParsers()` drops the pools to give memory back.
+never share one.
+
+A tree takes from a hundred to a thousand times the size of its file, so memory
+is given back early:
+
+- An analyzer ends with `defer parser.ReleaseTree(tree)`, not `tree.Release()`.
+  No node of the tree may be used after that. Strings from `Text` are copies and
+  stay valid.
+- A file over 32 KiB gets a parser of its own, and the buffers of its tree are
+  dropped with it. The pools would otherwise keep them at the size of the
+  largest file.
+- `ReleaseParsers()` drops the pools and the decoded grammars, 2 to 5 MB each.
+  The next parse decodes its grammar again, in about 12 ms (i9-14900K).
 
 The parse has limits, because error recovery on broken input can be quadratic:
 
@@ -290,6 +302,7 @@ nodes only, and `Lines` is 1-based.
 | `parser.go` | The symbol model, names and IDs, the registry, `RelModule`, `InRoot`, `Racy`. |
 | `ts.go` | The tree-sitter helpers and their limits. |
 
+`release_test.go` covers what stays in memory after a large file.
 `broken_test.go`, `literal_brackets_test.go` and `nesting_test.go` cover the
 nesting limit and broken files, through the real analyzers. `normalize_test.go`,
 `finalize_test.go` and `finalize_collision_test.go` cover names and IDs.

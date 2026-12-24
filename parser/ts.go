@@ -56,6 +56,11 @@ func nesting(src []byte) int {
 	return deepest
 }
 
+// pooledSource is the largest source whose buffers are kept for the next
+// parse. A parser and a tree arena stay as large as the largest file they held
+// (over 100 MB for a minified bundle), so those of a larger file are dropped.
+const pooledSource = 32 << 10
+
 var (
 	poolMu sync.Mutex
 	pools  = map[string]*gotreesitter.ParserPool{}
@@ -80,15 +85,20 @@ func pool(name string) (*gotreesitter.ParserPool, *gotreesitter.Language, error)
 	defer poolMu.Unlock()
 	p, ok := pools[name]
 	if !ok {
-		p = gotreesitter.NewParserPool(e.Language(), gotreesitter.WithParserPoolTimeoutMicros(parseTimeoutMicros),
-			gotreesitter.WithParserPoolMemoryBudgetBytes(parseMemoryBudget))
+		p = newPool(e.Language())
 		pools[name] = p
 	}
 	return p, p.Language(), nil
 }
 
+func newPool(lang *gotreesitter.Language) *gotreesitter.ParserPool {
+	return gotreesitter.NewParserPool(lang, gotreesitter.WithParserPoolTimeoutMicros(parseTimeoutMicros),
+		gotreesitter.WithParserPoolMemoryBudgetBytes(parseMemoryBudget))
+}
+
 // ParseTree parses src with the named grammar. The returned Language is
-// needed for Node.Type and Node.ChildByFieldName.
+// needed for Node.Type and Node.ChildByFieldName. The caller gives the tree
+// back with ReleaseTree.
 func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
 	p, lang, err := pool(grammar)
 	if err != nil {
@@ -99,6 +109,9 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 	if bytes.IndexByte(src, 0) >= 0 {
 		src = bytes.ReplaceAll(src, []byte{0}, []byte{' '})
 	}
+	if len(src) > pooledSource {
+		p = newPool(lang) // a parser of its own, garbage when the parse ends
+	}
 	t, err := p.Parse(src)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parser: %s: %w", grammar, err)
@@ -107,16 +120,27 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 	// so the file counts as failed and is tried again, instead of being
 	// indexed as empty.
 	if r := t.ParseStopReason(); r == gotreesitter.ParseStopTimeout {
+		ReleaseTree(t)
 		return nil, nil, fmt.Errorf("parser: %s: parse stopped: %s", grammar, r)
 	}
 	// The parse comes first: parseMemoryBudget and the timeout bound it, and
 	// only it tells brackets in a string from a cascade of unclosed ones.
 	if nestingGuarded[grammar] && t.RootNode().HasError() {
 		if n := nesting(src); n > maxNesting {
+			ReleaseTree(t)
 			return nil, nil, fmt.Errorf("parser: %s: not parsed: syntax errors and brackets nested %d deep (limit %d)", grammar, n, maxNesting)
 		}
 	}
 	return t, lang, nil
+}
+
+// ReleaseTree gives back the memory of a tree; no node of it may be used after.
+func ReleaseTree(t *gotreesitter.Tree) {
+	big := len(t.Source()) > pooledSource
+	t.Release()
+	if big {
+		gotreesitter.DrainArenaPools()
+	}
 }
 
 // Swallowed returns an error when error recovery hid a declaration: one of
@@ -211,11 +235,13 @@ func Lines(n *gotreesitter.Node) (int, int) {
 	return int(n.StartPoint().Row) + 1, int(n.EndPoint().Row) + 1
 }
 
-// ReleaseParsers drops the pooled parsers and tree-sitter arenas. Call it
-// after a full index run to hand memory back to the OS.
+// ReleaseParsers drops the pooled parsers, the tree-sitter arenas and the
+// decoded grammars (2 to 5 MB each, about 12 ms to decode again). Call it when
+// no parse is due soon; debug.FreeOSMemory then hands the memory back to the OS.
 func ReleaseParsers() {
 	poolMu.Lock()
 	pools = map[string]*gotreesitter.ParserPool{}
 	poolMu.Unlock()
 	gotreesitter.DrainArenaPools()
+	grammars.PurgeEmbeddedLanguageCache()
 }

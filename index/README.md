@@ -67,7 +67,7 @@ graph LR
 
 | File | Covers |
 |------|--------|
-| `budget_test.go` | The limit on source bytes parsed at once. |
+| `budget_test.go` | The limit on source bytes parsed at once, and what a run may hold in memory during the name pass and while it embeds. |
 | `probe_test.go` | When a run may, and may not, start the embedder to ask for the vector size. |
 | `racy_test.go` | Files rewritten with the same size and mtime. |
 | `twins_test.go` | Several symbols with one qualified name in one file. |
@@ -169,7 +169,7 @@ flowchart TD
     J --> K[pass 1: parse changed files, keep names]
     K --> M[staleReferrers: other files<br/>whose relations go stale]
     M --> O[mark those files as changed in the state,<br/>purge the gone files, run pass 1 on the marked ones]
-    O --> P[pass 2, in batches of about 4 MiB of source:<br/>parse, resolve, embed, upsert]
+    O --> P[pass 2, in batches of about 1 MiB of source:<br/>parse, resolve, embed, upsert]
     P --> Q{HEAD unchanged?}
     Q -->|no| S[ErrHeadChanged]
     Q -->|yes| T[done]
@@ -257,14 +257,20 @@ is resolved. Keeping every parsed symbol would make memory grow with the
 workspace. The run parses twice instead:
 
 - Pass 1 parses all changed files and keeps the names, places and metadata of
-  the symbols, plus the bases of classes and interfaces.
-- Pass 2 parses again in batches of about 4 MiB of source. Each batch is
+  the symbols, plus the bases of classes and interfaces. The rest of a file is
+  dropped as soon as that file is parsed.
+- Pass 2 parses again in batches of about 1 MiB of source. Each batch is
   resolved, embedded and stored before the next one is parsed.
 
-Two workers parse, with at most 256 KiB of source in progress between them.
-Tree-sitter can need several hundred times the size of a file while it parses,
-and a laptop needs its CPU for the embedding model. A panic in an analyzer
-counts as a failure of that file.
+Two workers parse, with at most 64 KiB of source in progress between them. A
+larger file is parsed alone. Tree-sitter needs from a hundred to a thousand
+times the size of a file while it parses, and a laptop needs its CPU for the
+embedding model. A panic in an analyzer counts as a failure of that file.
+
+On a computer without a GPU the embedding takes minutes to hours and the parsing
+seconds. So the run drops the parsers and grammars before it embeds a batch
+(`parser.ReleaseParsers`), and calls `debug.FreeOSMemory` then and every 10
+seconds while it embeds.
 
 Files can change while the run works:
 
@@ -277,7 +283,7 @@ Files can change while the run works:
   keeps the pass 1 IDs and gets a zero mtime. Callers may already point at those IDs, and
   the next run has to see them vanish.
 
-A full run releases the parser buffers when it ends.
+Every run releases the parsers when it ends.
 
 ### 5. staleReferrers
 

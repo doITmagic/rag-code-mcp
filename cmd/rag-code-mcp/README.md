@@ -35,7 +35,7 @@ Everything is in `main.go`.
 | Test file | Notes |
 |:---|:---|
 | `main_test.go` | Version line, `/health`, end of stdin, warm start. |
-| `memlimit_test.go` | The memory limit and `GOMEMLIMIT`. |
+| `memlimit_test.go` | The memory limit, `GOMEMLIMIT` and `GOGC`. |
 | `zz_verify_test.go` | HTTP serving, bad config and flags, and the removal of the Ollama container. The removal tests put a fake `docker` script on `PATH` and are skipped on Windows. |
 
 ## Flags
@@ -111,11 +111,17 @@ client a process belongs to. Rotation is described in
 
 ### Memory limit
 
-`setMemoryLimit` sets the Go runtime's soft memory limit to 1 GiB. Without it,
-parallel parsing left 1.3 to 5 GB resident for minutes during indexing. The
-limit makes the garbage collector work harder but does not cap the process.
-Set `GOMEMLIMIT` to choose another value. It does not apply to
-`llama-server`, which is a separate process.
+`setMemoryLimit` makes the garbage collector run when the heap has grown by half
+instead of doubling, and sets the Go runtime's soft memory limit to 160 MiB.
+Near the limit the collector runs more often, which makes parsing slower. The
+limit does not cap the process: a large workspace can go over it. Set `GOGC` and
+`GOMEMLIMIT` to choose other values. Neither applies to `llama-server`, which is
+a separate process.
+
+Resident memory of the server process, without `llama-server`, while it indexed
+paperless-ngx (1098 files) on two cores (Linux, i9-14900K, 2026-12-24): 130 MB
+at most while parsing, about 65 MB while embedding, 45 MB after the run. About
+24 MB of each is the program file itself.
 
 ### Catch-up indexing
 

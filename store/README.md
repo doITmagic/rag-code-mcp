@@ -23,7 +23,7 @@ uses. `Memory` is for tests.
 graph LR
     APP[internal/app] -->|NewSQLite| ST[store.Store]
     ENG[engine] -->|Search, Scroll, CollectionExists, VectorSize| ST
-    IDX[index] -->|EnsureCollection, CollectionExists, VectorSize, DeleteCollection,<br/>Upsert, DeleteByFile, ByFile, Scroll| ST
+    IDX[index] -->|EnsureCollection, CollectionExists, VectorSize, DeleteCollection,<br/>Upsert, DeleteByFile, ByFile, Scroll, Shrink| ST
     TOOLS[tools] -->|Filter, through the engine| ENG
     ST -->|SQLite| VDB[(vecdb)]
     ST -->|Memory| MEM[(maps in RAM)]
@@ -53,6 +53,7 @@ drift apart.
 | `EnsureCollection` | Creates the collection when it is missing. With another vector size it **deletes every point**, and returns `recreated` as `true`. |
 | `CollectionExists`, `VectorSize` | Never create anything. |
 | `DeleteCollection` | Returns `ErrNotFound` when the collection is missing. |
+| `Shrink` | Gives the space of deleted points back to the disk when it is a large share of the file. Call it after a run, not after every delete. `Memory` has nothing to give back. |
 | `Upsert` | Inserts or replaces by `Symbol.ID`. Every vector must have the size of the collection. |
 | `DeleteByFile`, `ByFile` | Refuse an empty path, so that a missing value never means "every file". |
 | `Search` | Best match first, equal scores ordered by id. With `limit <= 0` it returns nothing, not even an error for a missing collection. |

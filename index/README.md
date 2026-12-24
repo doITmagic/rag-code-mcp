@@ -172,7 +172,7 @@ flowchart TD
     O --> P[pass 2, in batches of about 4 MiB of source:<br/>parse, resolve, embed, upsert]
     P --> Q{HEAD unchanged?}
     Q -->|no| S[ErrHeadChanged]
-    Q -->|yes| T[done]
+    Q -->|yes| T[done] --> U[Shrink: give free<br/>disk space back]
 ```
 
 ### 1. Lock and the previous run
@@ -429,6 +429,13 @@ gets the status of its own run.
 | Had nothing to do | Previous counters, `done`, current branch |
 | Was cancelled before any change | Previous status, unchanged |
 | Failed before any change | Previous counters under this run's `failed` and error |
+
+After a run without an error, also one with nothing to do, `Run` calls
+`Store.Shrink` while it still holds `index.lock`. It gives the space of deleted
+symbols back to the disk when that is more than half of `index.db`
+([vecdb](../vecdb/README.md#free-space)). The status on disk already says `done`
+by then, so a shutdown during it does not leave an unfinished run. If it fails,
+the run logs a WARN and still succeeds.
 
 ## Walk and Skip rules
 

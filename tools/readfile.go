@@ -47,6 +47,7 @@ type Outline struct {
 // SymbolContext is one symbol read with its code.
 type SymbolContext struct {
 	QualifiedName string            `json:"qualified_name"`
+	Name          string            `json:"name,omitempty"` // shownName
 	Kind          string            `json:"kind"`
 	StartLine     int               `json:"start_line"`
 	EndLine       int               `json:"end_line"`
@@ -144,16 +145,22 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["language"] = syms[0].Language
 	}
 	if in.Symbol != "" {
+		named := func(s parser.Symbol) bool {
+			return s.Name == in.Symbol || parser.MatchQualified(s.QualifiedName, in.Symbol)
+		}
+		if !slices.ContainsFunc(syms, named) { // Store.delete of a default-exported class, as byName finds it
+			named = func(s parser.Symbol) bool { return parser.MatchQualified(declaredName(s), in.Symbol) }
+		}
 		var found []SymbolContext
 		for _, s := range syms {
-			if s.Name != in.Symbol && !parser.MatchQualified(s.QualifiedName, in.Symbol) {
+			if !named(s) {
 				continue
 			}
 			lines := strings.Split(s.Content, "\n")
 			for i, l := range lines { // a symbol's content can hold a minified line too
 				lines[i] = capLine(l)
 			}
-			c := SymbolContext{QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine, EndLine: s.EndLine,
+			c := SymbolContext{QualifiedName: s.QualifiedName, Name: shownName(s), Kind: string(s.Kind), StartLine: s.StartLine, EndLine: s.EndLine,
 				Signature: clip(s.Signature, maxSigBytes), Doc: s.Doc, Content: strings.Join(lines, "\n"), Metadata: s.Metadata}
 			for _, r := range s.Relations {
 				if rel := string(r.Kind) + " " + cmp.Or(r.TargetQualifiedName, r.TargetName); !slices.Contains(c.Relations, rel) {

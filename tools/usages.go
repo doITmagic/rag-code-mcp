@@ -30,13 +30,14 @@ const (
 type Candidate struct {
 	ID            string `json:"id"`
 	QualifiedName string `json:"qualified_name"`
+	Name          string `json:"name,omitempty"` // shownName
 	Kind          string `json:"kind"`
 	FilePath      string `json:"file_path"`
 	StartLine     int    `json:"start_line"`
 }
 
 func toCandidate(s parser.Symbol) Candidate {
-	return Candidate{ID: s.ID, QualifiedName: s.QualifiedName, Kind: string(s.Kind), FilePath: s.FilePath, StartLine: s.StartLine}
+	return Candidate{ID: s.ID, QualifiedName: s.QualifiedName, Name: shownName(s), Kind: string(s.Kind), FilePath: s.FilePath, StartLine: s.StartLine}
 }
 
 // resolveSymbol finds the one symbol named by query. The result is nil with
@@ -202,15 +203,66 @@ func mergeTwins[T any](items []T, sym func(*T) *parser.Symbol) []T {
 	return kept
 }
 
+// declaredName is the qualified name s would have under its own name: a JS
+// default export is qualified "<module>.default", its members
+// "<module>.default.<member>", whatever the class is called.
+func declaredName(s parser.Symbol) string {
+	if s.QualifiedName == parser.Qualify(s.Module, "", "default") && s.Owner == "" ||
+		s.QualifiedName == parser.Qualify(s.Module, "default", s.Name) && s.Owner != "" {
+		return parser.Qualify(s.Module, s.Owner, s.Name)
+	}
+	return s.QualifiedName
+}
+
+// shownName is the name an answer adds to a qualified name that does not tell
+// it: "Store", or "Store.delete" for a member; "" when it does.
+func shownName(s parser.Symbol) string {
+	switch {
+	case declaredName(s) != s.QualifiedName:
+		return parser.Qualify("", s.Owner, s.Name)
+	case !strings.HasSuffix(s.QualifiedName, s.Name):
+		return s.Name
+	}
+	return ""
+}
+
 // byName lists the symbols whose qualified name ends with query and, for a
 // plain name, those named query: a JS default export is named after its
-// declaration but qualified as "<module>.default".
+// declaration but qualified as "<module>.default". A qualified query nothing
+// is named by finds those by declaredName (Store.delete).
 func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query string, limit int) ([]store.Hit, error) {
 	q := parser.Normalize(query)
 	f.QualifiedSuffix = q
 	hits, err := w.Scroll(ctx, f, limit)
-	if err != nil || strings.Contains(q, ".") {
-		return hits, err
+	if err != nil {
+		return nil, err
+	}
+	if i := strings.LastIndex(q, "."); i >= 0 {
+		if len(live(w, hits)) > 0 {
+			return hits, nil
+		}
+		member, class := f, f
+		member.QualifiedSuffix = "default." + q[i+1:]
+		class.QualifiedSuffix, class.Name = "default", q[i+1:]
+		hits = nil
+		for _, f := range []store.Filter{member, class} {
+			for { // a member name (render) may be common: every page is looked at
+				page, err := w.Scroll(ctx, f, store.MaxScroll)
+				if err != nil {
+					return nil, err
+				}
+				for _, h := range page {
+					if len(hits) < limit && parser.MatchQualified(declaredName(h.Symbol), q) {
+						hits = append(hits, h)
+					}
+				}
+				if len(page) < store.MaxScroll || len(hits) >= limit {
+					break
+				}
+				f.AfterID = page[len(page)-1].Symbol.ID
+			}
+		}
+		return hits, nil
 	}
 	f.QualifiedSuffix, f.Name = "", q
 	named, err := w.Scroll(ctx, f, limit)
@@ -241,13 +293,14 @@ type UsagesInput struct {
 
 // Usage is one reference to the symbol.
 type Usage struct {
-	Caller    string `json:"caller"` // qualified name of the referencing symbol
-	Kind      string `json:"kind"`   // relation kind: call, extends, implements, uses_type, imports
-	Line      int    `json:"line"`
-	Text      string `json:"text,omitempty"`
-	CallerDef int    `json:"caller_start_line"`
-	ByName    bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
-	Via       string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
+	Caller     string `json:"caller"`                // qualified name of the referencing symbol
+	CallerName string `json:"caller_name,omitempty"` // its shownName
+	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports
+	Line       int    `json:"line"`
+	Text       string `json:"text,omitempty"`
+	CallerDef  int    `json:"caller_start_line"`
+	ByName     bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
+	Via        string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
 }
 
 // FileUsages groups the usages of one file.
@@ -299,7 +352,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 					continue
 				}
 				guess := !exactRel(r, sym.QualifiedName)
-				usage(c, Usage{Caller: c.QualifiedName, Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
+				usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
 				if guess {
 					guessed++
 				}
@@ -311,7 +364,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	impls, dropped := keepWithin(impls, seen, in.Limit)
 	cut = cut || dropped
 	for _, c := range impls {
-		usage(c, Usage{Caller: c.QualifiedName, Kind: string(parser.RelImplements), Line: c.StartLine, CallerDef: c.StartLine})
+		usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(parser.RelImplements), Line: c.StartLine, CallerDef: c.StartLine})
 	}
 	callers, dropped = keepWithin(callers, seen, in.Limit)
 	cut = cut || dropped

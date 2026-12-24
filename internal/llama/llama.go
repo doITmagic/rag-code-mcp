@@ -631,7 +631,7 @@ func untar(archive, dir string, pick func(string) string) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	in := bufio.NewReader(f)
 	var plain io.Reader = bzip2.NewReader(in)
 	if magic, _ := in.Peek(3); string(magic) != "BZh" {

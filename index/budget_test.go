@@ -27,13 +27,20 @@ func (a inflightAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 }
 
 // Tree-sitter needs hundreds of times a file's size while it parses, so the
-// source being parsed at once is capped whatever the number of CPUs.
+// source being parsed at once is capped whatever the number of CPUs. A file
+// over the cap is parsed alone.
 func TestParseBudget(t *testing.T) {
+	for _, size := range []int{parseBudget - 100, maxFileSize - 100} {
+		testParseBudget(t, size)
+	}
+}
+
+func testParseBudget(t *testing.T, size int) {
 	var now, peak atomic.Int64
 	parser.Register(inflightAnalyzer{&now, &peak})
 	e := newEnv(t)
-	big := strings.Repeat("x", maxFileSize-1)
-	for i := range 12 {
+	big := strings.Repeat("x\n", size/2)
+	for i := range 6 {
 		e.write(t, string(rune('a'+i))+".bud", big)
 	}
 	for i := range 40 {
@@ -41,8 +48,47 @@ func TestParseBudget(t *testing.T) {
 	}
 	_, err := e.run(t, nil)
 	require.NoError(t, err)
-	assert.LessOrEqual(t, peak.Load(), int64(parseBudget))
-	assert.Greater(t, peak.Load(), int64(0))
+	assert.LessOrEqual(t, peak.Load(), int64(max(256<<10, len(big))))
+	assert.GreaterOrEqual(t, peak.Load(), int64(len(big)))
+}
+
+// A hand-written file over 256 KiB is indexed by a full run over an index
+// that lacks it, as one made by v2.0 does, and by a files run (the watcher);
+// one that becomes a bundle leaves the index.
+func TestLargeSourceFile(t *testing.T) {
+	e := newEnv(t)
+	src := "func Copy\n" + strings.Repeat("# a comment line\n", 20_000)
+	e.write(t, "small.go", "func A\n")
+	a := e.write(t, "structs.go", src)
+	md := e.write(t, "changelog.rst", src)
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	assert.Len(t, e.symbols(t, a), 1)
+	assert.Empty(t, e.symbols(t, md))
+
+	s, err := LoadState(e.root)
+	require.NoError(t, err)
+	id := s.Files[a].IDs
+	delete(s.Files, a)
+	require.NoError(t, s.Save())
+	require.NoError(t, e.store.DeleteByFile(t.Context(), "c", a))
+	assert.Empty(t, e.symbols(t, a))
+	st, err := e.run(t, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, st.Total, "only the file the index lacks")
+	assert.Len(t, e.symbols(t, a), 1)
+	s, _ = LoadState(e.root)
+	assert.Equal(t, id, s.Files[a].IDs)
+
+	b := e.write(t, "job.go", src)
+	files := func(f string) func(*Options) { return func(o *Options) { o.Files = []string{f} } }
+	_, err = e.run(t, files(b))
+	require.NoError(t, err)
+	assert.Len(t, e.symbols(t, b), 1)
+	e.write(t, "job.go", "func Copy\n"+strings.Repeat("x", 300_000))
+	_, err = e.run(t, files(b))
+	require.NoError(t, err)
+	assert.Empty(t, e.symbols(t, b))
 }
 
 // Files are embedded in batches, so a batch must still resolve calls into

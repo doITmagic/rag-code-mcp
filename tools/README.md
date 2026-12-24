@@ -549,6 +549,11 @@ index nor the embedder.
 `language` is added in the last two modes when the parser found symbols. Lines
 are cut at 2000 bytes and signatures at 200 bytes.
 
+Clients refuse an answer that is too large, so the content of the symbols stops at
+40,000 bytes together, and its last line says from which `start_line` to go on.
+The outline stops at the same size, after some 100 to 250 symbols, and the message says
+how many the file has.
+
 These are tool errors:
 
 - a path outside the root, or something that is not a regular file;
@@ -557,9 +562,9 @@ These are tool errors:
 - a range that is negative, reversed or past the end of the file;
 - a `symbol` that is not in the file, or a file that is not parsed.
 
-A file the index skips, for example because it is minified or too large, is not
-parsed here either, because parsing a large bundle takes too much time and
-memory. Without `symbol` the answer has the first 120 lines and a message with
+A file the index skips, for example because it is minified, over 1 MiB or a
+document over 256 KiB, is not parsed here either, because parsing a large bundle
+takes too much time and memory. Without `symbol` the answer has the first 120 lines and a message with
 the reason. A file of a type RagCode has no parser for returns the same, with an
 empty `outline`. A binary file, one with a NUL byte in its first
 8 KiB, never returns lines.

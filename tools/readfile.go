@@ -117,7 +117,7 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["lines"] = numbered(lines, first, start, end)
 		return answer("ok", "", data, w, false) // parsed on the spot: complete during a run
 	}
-	// A file the index skips (minified, over the size cap, binary) is not parsed
+	// A file the index skips (minified, over the size cap, a bundle, binary) is not parsed
 	// either: parsing a 5 MB bundle took 42 s and 1.3 GB.
 	head := src[:min(len(src), 8<<10)]
 	why := index.Skip(path, info, head)
@@ -145,6 +145,7 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 	}
 	if in.Symbol != "" {
 		var found []SymbolContext
+		budget := contentBudget // for all of them: a class can be most of a file of 1 MiB
 		for _, s := range syms {
 			if s.Name != in.Symbol && !parser.MatchQualified(s.QualifiedName, in.Symbol) {
 				continue
@@ -152,6 +153,10 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 			lines := strings.Split(s.Content, "\n")
 			for i, l := range lines { // a symbol's content can hold a minified line too
 				lines[i] = capLine(l)
+				if budget -= len(lines[i]) + 1; budget < 0 {
+					lines = append(lines[:i], fmt.Sprintf("… (cut, the answer would be too large: pass start_line %d and end_line without symbol for the rest)", s.StartLine+i))
+					break
+				}
 			}
 			c := SymbolContext{QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine, EndLine: s.EndLine,
 				Signature: clip(s.Signature, maxSigBytes), Doc: s.Doc, Content: strings.Join(lines, "\n"), Metadata: s.Metadata}
@@ -168,16 +173,21 @@ func (t *tools) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadI
 		data["symbols"] = found
 		return answer("ok", fmt.Sprintf("%d symbols named %q", len(found), in.Symbol), data, w, false)
 	}
-	outline := make([]Outline, len(syms))
+	outline, msg := make([]Outline, 0, len(syms)), ""
+	budget := contentBudget
 	for i, s := range syms {
-		outline[i] = Outline{Name: s.Name, QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine,
+		o := Outline{Name: s.Name, QualifiedName: s.QualifiedName, Kind: string(s.Kind), StartLine: s.StartLine,
 			EndLine: s.EndLine, Signature: clip(s.Signature, maxSigBytes), Exported: s.Exported}
+		if budget -= len(o.Name) + len(o.QualifiedName) + len(o.Signature) + 120; budget < 0 { // 120: the JSON around them
+			msg = fmt.Sprintf("the outline is cut at %d of %d symbols, the answer would be too large: pass symbol for one of the others, or start_line and end_line", i, len(syms))
+			break
+		}
+		outline = append(outline, o)
 	}
 	end = min(defaultLines, len(lines))
 	data["outline"] = outline
 	data["start_line"], data["end_line"] = 1, end
 	data["lines"] = numbered(lines, 1, 1, end)
-	msg := ""
 	if why != "" {
 		msg = "no outline: the file is not parsed (" + why + ")"
 	}

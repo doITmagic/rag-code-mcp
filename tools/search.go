@@ -170,7 +170,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 	if len(hits) == 0 && (len(ks) > 0 || in.Language != "" || in.PathPrefix != "") {
 		msg = emptyFilterMsg
 		if some, err := w.Scroll(ctx, store.Filter{PathPrefix: f.PathPrefix}, 1); f.PathPrefix != "" && err == nil && len(some) == 0 {
-			msg = fmt.Sprintf("no file under %s is indexed: they are ignored, excluded or of a type RagCode does not parse; use grep there", in.PathPrefix)
+			msg = fmt.Sprintf("no file under %s is indexed: they are ignored, excluded, too large, generated or of a type RagCode does not parse; use grep there", in.PathPrefix)
 		}
 	}
 	msg = contentLeftOut(msg, left)

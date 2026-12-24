@@ -522,23 +522,24 @@ func missingMark(root string) string { return filepath.Join(index.Dir(root), "mi
 
 // forgetRoot marks a root that is not on disk as missing, and deletes its
 // index once the mark is older than forgetAfter. It reports whether the root
-// is to leave roots.json.
-func forgetRoot(root string) bool {
+// is to leave roots.json, and whether an index directory was deleted for that.
+func forgetRoot(root string) (forget, deleted bool) {
 	mark := missingMark(root)
 	fi, err := os.Stat(mark)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Stat(filepath.Dir(mark)); errors.Is(err, os.ErrNotExist) {
-			return true // never indexed: nothing to keep it for
+			return true, false // never indexed, or deleted by hand: nothing to keep it for
 		}
 		_ = os.WriteFile(mark, nil, 0o644) // on failure the next start tries again
-		return false
+		return false, false
 	}
 	if err != nil || time.Since(fi.ModTime()) < forgetAfter {
-		return false
+		return false, false
 	}
 	// Windows keeps a file another server holds open: the root stays listed
 	// and the next start tries again.
-	return os.RemoveAll(filepath.Dir(mark)) == nil
+	ok := os.RemoveAll(filepath.Dir(mark)) == nil
+	return ok, ok
 }
 
 // Resume opens every known root that still exists and, when auto_index is on,
@@ -550,13 +551,18 @@ func (e *Engine) Resume(ctx context.Context) {
 	if err != nil {
 		e.log.Warn("engine: roots.json unreadable, no known root resumed", "err", err)
 	}
-	var missing, forgotten []string
+	var missing, unindexed, expired []string
 	defer func() {
 		if len(missing) > 0 { // one line for all: an IDE may start hundreds of servers a day
 			e.log.Info("engine: known roots not on disk", "roots", missing)
 		}
-		if len(forgotten) > 0 {
-			e.log.Info("engine: roots not on disk for "+forgetAfter.String()+", index deleted", "roots", forgotten)
+		if len(unindexed) > 0 {
+			e.log.Info("engine: roots not on disk and without an index directory, forgotten", "roots", unindexed)
+		}
+		if len(expired) > 0 {
+			e.log.Info(fmt.Sprintf("engine: roots not on disk for %d days, forgotten, index directory deleted", forgetAfter/(24*time.Hour)), "roots", expired)
+		}
+		if forgotten := slices.Concat(unindexed, expired); len(forgotten) > 0 {
 			if err := e.editRoots(func(rs []string) []string {
 				return slices.DeleteFunc(rs, func(r string) bool { return slices.Contains(forgotten, r) })
 			}); err != nil {
@@ -569,9 +575,12 @@ func (e *Engine) Resume(ctx context.Context) {
 			return
 		}
 		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-			if forgetRoot(root) {
-				forgotten = append(forgotten, root)
-			} else {
+			switch forget, deleted := forgetRoot(root); {
+			case deleted:
+				expired = append(expired, root)
+			case forget:
+				unindexed = append(unindexed, root)
+			default:
 				missing = append(missing, root)
 			}
 			continue

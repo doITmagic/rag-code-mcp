@@ -61,7 +61,6 @@ const (
 	// reports. Walk skips files over 256 KiB, so the bound only bites for an
 	// embed_max_tokens below 4096.
 	embedMaxBytesPerToken = 64
-	maxLookups            = 500 // store lookups per run while finding stale referrers
 	lookupBatch           = 500 // values per lookup: ids, qualified names or names
 )
 
@@ -377,6 +376,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 			}
 			live = append(live, f)
 		}
+		r.tick(true) // a killed run too: the changed files are saved as done one by one, and then nothing would name these
 		r.status.Total += len(live)
 		files = append(files, names(r.parse(ctx, live))...)
 		for _, f := range r.vanished {
@@ -751,50 +751,28 @@ func (r *run) staleReferrers(ctx context.Context, files []parsed, vanished []str
 		return nil
 	}
 	oldRoutes := slices.Clone(vanished) // where a route may have been: deleted files, then the run's PHP files
-	lookups := 0
-	scroll := func(f store.Filter) ([]store.Hit, bool) {
-		if lookups >= maxLookups {
-			if lookups == maxLookups {
-				r.Log.Warn("index: referrer lookup cap reached, remaining callers keep stale target ids", "cap", maxLookups)
-				lookups++
-			}
-			return nil, false
-		}
-		lookups++
-		hits, err := r.Store.Scroll(ctx, r.Collection, f, store.MaxScroll)
-		if err != nil {
-			if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
-				r.Log.Warn("index: referrer lookup failed", "err", err)
-			}
-			lookups = maxLookups + 1
-			return nil, false
-		}
-		return hits, true
-	}
-	// query looks vals up lookupBatch at a time, halving a batch whose hits
-	// reach MaxScroll so that no match is cut off. False: stop looking.
-	var query func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool
-	query = func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool {
-		for len(vals) > 0 {
-			n := min(len(vals), lookupBatch)
-			hits, ok := scroll(mk(vals[:n]))
-			switch {
-			case !ok:
-				return false
-			case len(hits) >= store.MaxScroll && n > 1:
-				if !query(vals[:n/2], mk, use) || !query(vals[n/2:n], mk, use) {
+	// query reads every hit of vals, lookupBatch values at a time and page by
+	// page: a referrer left out would keep a target id that no longer exists.
+	// False: the store failed, stop looking.
+	query := func(vals []string, mk func([]string) store.Filter, use func(store.Hit)) bool {
+		for v := range slices.Chunk(vals, lookupBatch) {
+			f := mk(v)
+			for {
+				hits, err := r.Store.Scroll(ctx, r.Collection, f, store.MaxScroll)
+				if err != nil {
+					if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
+						r.Log.Warn("index: referrer lookup failed", "err", err)
+					}
 					return false
-				}
-			default:
-				if len(hits) >= store.MaxScroll {
-					// shortcut: one key with more hits than a Scroll returns keeps the rest stale; page the store when a repo needs it
-					r.Log.Warn("index: more referrers of one symbol than one lookup returns, the rest keep stale target ids until a recreate", "cap", store.MaxScroll)
 				}
 				for _, h := range hits {
 					use(h)
 				}
+				if len(hits) < store.MaxScroll {
+					break
+				}
+				f.AfterID = hits[len(hits)-1].Symbol.ID
 			}
-			vals = vals[n:]
 		}
 		return true
 	}
@@ -1178,13 +1156,21 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		if ids, ok := cache[key]; ok {
 			return ids
 		}
-		hits, err := r.Store.Scroll(ctx, r.Collection, f, limit)
-		if err != nil {
-			if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
-				r.Log.Warn("index: relation lookup failed, remaining targets stay unresolved", "err", err)
+		var hits []store.Hit
+		for { // a limit of MaxScroll means all: page by page
+			page, err := r.Store.Scroll(ctx, r.Collection, f, limit)
+			if err != nil {
+				if ctx.Err() == nil { // a cancelled run (server stopping) resumes next start
+					r.Log.Warn("index: relation lookup failed, remaining targets stay unresolved", "err", err)
+				}
+				failed = true
+				return nil
 			}
-			failed = true
-			return nil
+			hits = append(hits, page...)
+			if limit < store.MaxScroll || len(page) < limit {
+				break
+			}
+			f.AfterID = page[len(page)-1].Symbol.ID
 		}
 		fullPage[key] = len(hits) >= limit
 		var ids []string
@@ -1306,7 +1292,6 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 			got := fromStore(key, f, 20, match)
 			// A full page may hide the one candidate fit keeps behind those it
 			// drops and the stale points of this run's files: read them all.
-			// shortcut: more than MaxScroll symbols of one name still hide it; a store filter on callables if a repo needs it
 			if fullPage[key] && len(callable(append(slices.Clone(ids), got...))) < 2 {
 				got = fromStore(key+"\x00all", f, store.MaxScroll, match)
 			}
@@ -1371,7 +1356,6 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 					// name (metadata name) is x; its qualified name is its URI.
 					resolution, ids = parser.ResolutionExact, slices.Clone(idx.routes[name])
 					if len(collapse(ids)) < 2 {
-						// shortcut: one scroll of the named routes, more than MaxScroll of them in the store miss the rest; a store filter on the name if a repo needs it
 						for _, id := range fromStore("routes", store.Filter{Language: "php", Kinds: []parser.Kind{parser.KindRoute}}, store.MaxScroll, func(s parser.Symbol) bool {
 							return s.Metadata["name"] != ""
 						}) {
@@ -1494,6 +1478,10 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 		}
 	}
 
+	kept, err := r.keptVectors(ctx, files)
+	if err != nil {
+		return err
+	}
 	var items []store.Item
 	var itemOwner []int
 	bytes := 0 // Content bytes in items
@@ -1524,13 +1512,23 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 			return err
 		}
 		batch := syms[i:min(i+embedBatch, len(syms))]
-		texts := make([]string, len(batch))
+		vecs := make([][]float32, len(batch))
+		var texts []string
+		var at []int // index into vecs, parallel to texts
 		for j, s := range batch {
-			texts[j] = embedText(s, r.embedBytes)
+			t := embedText(s, r.embedBytes)
+			if vecs[j] = kept[sha256.Sum256([]byte(t))]; vecs[j] == nil {
+				texts, at = append(texts, t), append(at, j)
+			}
 		}
-		vecs, err := r.embed(ctx, texts)
-		if err != nil {
-			return err
+		if len(texts) > 0 {
+			fresh, err := r.embed(ctx, texts)
+			if err != nil {
+				return err
+			}
+			for k, v := range fresh {
+				vecs[at[k]] = v
+			}
 		}
 		for j, s := range batch {
 			items = append(items, store.Item{Vector: vecs[j], Symbol: *s})
@@ -1549,6 +1547,30 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 		return flush()
 	}
 	return nil
+}
+
+// keptVectors returns the stored vectors of files by the hash of the text each
+// was made from. A symbol whose text is the same, in a file that was edited
+// elsewhere or that only names a symbol the run moved, keeps its vector: the
+// model and the text limit are those of the collection, or the run recreated it.
+func (r *run) keptVectors(ctx context.Context, files []parsed) (map[[sha256.Size]byte][]float32, error) {
+	kept := map[[sha256.Size]byte][]float32{}
+	if r.fresh {
+		return kept, nil
+	}
+	for _, f := range files {
+		if len(r.state.Files[f.path].IDs) == 0 {
+			continue
+		}
+		items, err := r.Store.ByFile(ctx, r.Collection, f.path)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			kept[sha256.Sum256([]byte(embedText(&it.Symbol, r.embedBytes)))] = it.Vector
+		}
+	}
+	return kept, nil
 }
 
 // record marks a file as fully indexed in the state.

@@ -951,34 +951,39 @@ func TestRunRecreateSavesEmptyStateBeforeDrop(t *testing.T) {
 	assert.Equal(t, 0, ds.files, "state.json on disk when the collection is dropped")
 }
 
+// failStore fails every Upsert that holds a point of file.
+type failStore struct {
+	*store.Memory
+	file string
+}
+
+func (f *failStore) Upsert(ctx context.Context, collection string, items []store.Item) error {
+	for _, it := range items {
+		if it.Symbol.FilePath == f.file {
+			return errors.New("disk full")
+		}
+	}
+	return f.Memory.Upsert(ctx, collection, items)
+}
+
 // An unchanged caller re-resolved because its callee moved must not be
 // forgotten when the run fails after the callee's file was stored: the retry
 // still repairs the caller's edge.
-func TestRunEmbedFailureKeepsStaleCallerQueued(t *testing.T) {
+func TestRunFailureKeepsStaleCallerQueued(t *testing.T) {
 	e := newEnv(t)
 	a := e.write(t, "a.go", "func Caller -> b.Target\n")
-	b := e.write(t, "b.go", "func Target\n"+funcs(63, "P"))
+	b := e.write(t, "b.go", "func Target\n"+funcs(63, "P")) // 64 symbols fill one upsert
 	_, err := e.run(t, nil)
 	require.NoError(t, err)
 
-	// Target moves a line down: new ID. b.go's 64 symbols fill embed calls
-	// 1-4 and one upsert; call 5, the stale caller a.go, fails.
-	e.write(t, "b.go", "\nfunc Target\n"+funcs(63, "P"))
-	e.emb.calls.Store(0)
-	e.emb.before = func(_ context.Context, call int32) error {
-		if call >= 5 {
-			return errors.New("ollama down")
-		}
-		return nil
-	}
-	_, err = e.run(t, nil)
-	require.EqualError(t, err, "ollama down")
+	e.write(t, "b.go", "\nfunc Target\n"+funcs(63, "P")) // Target moves a line down: new ID
+	_, err = e.run(t, func(o *Options) { o.Store = &failStore{e.store, a} })
+	require.EqualError(t, err, "disk full")
+	target := e.symbols(t, b)["Target"]
+	require.Equal(t, 2, target.StartLine, "b.go was stored before the failure")
 
-	e.emb.before = func(context.Context, int32) error { return nil }
 	_, err = e.run(t, nil)
 	require.NoError(t, err)
-	target := e.symbols(t, b)["Target"]
-	require.Equal(t, 2, target.StartLine)
 	assert.Equal(t, target.ID, e.symbols(t, a)["Caller"].Relations[0].TargetID)
 }
 
@@ -1190,7 +1195,7 @@ func TestRunKeepsStateOutOfRoot(t *testing.T) {
 // to the new target ids, none may dangle.
 func TestRunManyMovedTargetsKeepCallersResolved(t *testing.T) {
 	e := newEnv(t)
-	n := maxLookups + 100
+	n := 600
 	for i := 0; i < n; i++ { // three callers per target: a batch of ids hits more than MaxScroll points
 		e.write(t, fmt.Sprintf("t%d.go", i), fmt.Sprintf("func T%d\n", i))
 		e.write(t, fmt.Sprintf("c%d.go", i), fmt.Sprintf("func A%d -> t%d.T%d\nfunc B%d -> t%d.T%d\nfunc C%d -> t%d.T%d\n", i, i, i, i, i, i, i, i, i))
@@ -1215,6 +1220,86 @@ func TestRunManyMovedTargetsKeepCallersResolved(t *testing.T) {
 		}
 	}
 	assert.Zero(t, dangling, "callers left with stale target ids")
+}
+
+// One symbol with more referrers than a lookup returns: all of them follow it
+// when it moves, not only the first store.MaxScroll.
+func TestRunMovedTargetWithManyReferrers(t *testing.T) {
+	e := newEnv(t)
+	target := e.write(t, "t.go", "func T\n")
+	const n = store.MaxScroll + 200 // one caller per file: a file is re-resolved whole when any of its callers is found
+	for i := range n {
+		e.write(t, fmt.Sprintf("c%d.go", i), fmt.Sprintf("func C%d -> t.T\n", i))
+	}
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	e.write(t, "t.go", "\nfunc T\n")
+	_, err = e.run(t, func(o *Options) { o.Files = []string{target} })
+	require.NoError(t, err)
+	id := e.symbols(t, target)["T"].ID
+	stale := 0
+	for i := range n {
+		for _, s := range e.all(t, filepath.Join(e.root, fmt.Sprintf("c%d.go", i))) {
+			if len(s.Relations) != 1 || s.Relations[0].TargetID != id {
+				stale++
+			}
+		}
+	}
+	assert.Zero(t, stale, "callers left with a stale target id")
+}
+
+// textEmbedder records the texts it is asked to embed.
+type textEmbedder struct {
+	embed.Fake
+	texts []string
+}
+
+func (e *textEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.texts = append(e.texts, texts...)
+	return e.Fake.Embed(ctx, texts)
+}
+
+// Only the symbols whose text changed are embedded again; the others, also
+// those moved to other lines or re-resolved because a target moved, keep the
+// vector they had.
+func TestRunEmbedsOnlyChangedTexts(t *testing.T) {
+	e := newEnv(t)
+	emb := &textEmbedder{}
+	e.opts.Embedder = emb
+	a := e.write(t, "a.go", "func A1\nfunc A2\nfunc A3\n")
+	c := e.write(t, "c.go", "func C -> a.A3\n")
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	require.Len(t, emb.texts, 4)
+	vectors := func() map[string][]float32 {
+		out := map[string][]float32{}
+		for _, f := range []string{a, c} {
+			items, err := e.store.ByFile(context.Background(), "c", f)
+			require.NoError(t, err)
+			for _, it := range items {
+				out[it.Symbol.Name] = it.Vector
+			}
+		}
+		return out
+	}
+	before := vectors()
+
+	emb.texts = nil
+	e.write(t, "a.go", "func A1\nfunc New\nfunc A2\nfunc A3\n") // A2 and A3 move, C follows A3
+	_, err = e.run(t, nil)
+	require.NoError(t, err)
+	require.Len(t, emb.texts, 1)
+	assert.Contains(t, emb.texts[0], "New")
+	after := vectors()
+	for name, v := range before {
+		assert.Equal(t, v, after[name], name)
+	}
+	assert.Equal(t, e.symbols(t, a)["A3"].ID, e.symbols(t, c)["C"].Relations[0].TargetID)
+
+	emb.texts = nil
+	_, err = e.run(t, func(o *Options) { o.Recreate = true })
+	require.NoError(t, err)
+	assert.Len(t, emb.texts, 5, "a recreate embeds everything")
 }
 
 // A files-only run whose stale referrer was deleted from disk meanwhile (a
@@ -1291,6 +1376,33 @@ func TestDeletedCountsOnlyIndexedFiles(t *testing.T) {
 	st, err = e.run(t, func(o *Options) { o.Files = []string{}; o.Deleted = []string{a} })
 	require.NoError(t, err)
 	assert.Equal(t, 1, st.Deleted)
+}
+
+// A submodule whose directory lost its .git (a copy of a working tree, an
+// interrupted clone) makes git stop at its first file: the ignored files
+// after it stay ignored.
+func TestGitIgnoredPastABrokenSubmodule(t *testing.T) {
+	e := newEnv(t)
+	git := gitIn(t, e.root)
+	git("init", "-q")
+	e.write(t, ".gitignore", "*.gen.go\n")
+	a := e.write(t, "a.gen.go", "func A\n")
+	var subs []string
+	for _, name := range []string{"m1", "m2"} {
+		s := e.write(t, name+"/s.go", "func S\n")
+		subs = append(subs, s)
+		in := gitIn(t, filepath.Dir(s))
+		in("init", "-q")
+		in("add", ".")
+		in("commit", "-qm", "x")
+		git("add", name)
+	}
+	z := e.write(t, "z.gen.go", "func Z\n")
+	for _, s := range subs {
+		require.NoError(t, os.RemoveAll(filepath.Join(filepath.Dir(s), ".git")))
+	}
+	ign := GitIgnored(e.root, []string{a, subs[0], subs[1], z})
+	assert.Equal(t, map[string]bool{a: true, z: true}, ign)
 }
 
 func gitIn(t *testing.T, root string) func(args ...string) {

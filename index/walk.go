@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -94,6 +95,8 @@ func walk(root string, exclude []string, known func(path string, info fs.FileInf
 	return out, err
 }
 
+var inSubmodule = regexp.MustCompile(`is in submodule '(.*)'`)
+
 // GitIgnored returns the files among files that git ignores, by every
 // .gitignore and the user's excludes; tracked files are never ignored. A
 // directory with its own .git is a separate repository and follows its own
@@ -150,14 +153,31 @@ func GitIgnored(root string, files []string) map[string]bool {
 			}
 			continue
 		}
-		var in bytes.Buffer
-		for _, f := range fs {
-			in.WriteString(f)
-			in.WriteByte(0)
+		var out []byte
+		for {
+			cmd := exec.Command("git", "-C", r, "check-ignore", "--stdin", "-z")
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			cmd.Stdin = strings.NewReader(strings.Join(fs, "\x00"))
+			var err error
+			out, err = cmd.Output() // exit 1: nothing ignored; 128: not a repo or no git
+			// A path in a submodule whose directory lost its .git ends git
+			// there, and every path after it would count as not ignored: ask
+			// again without that submodule's files.
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				break
+			}
+			m := inSubmodule.FindSubmatch(exit.Stderr)
+			if m == nil {
+				break
+			}
+			sub := filepath.Join(r, string(m[1])) + string(filepath.Separator)
+			rest := slices.DeleteFunc(slices.Clone(fs), func(f string) bool { return strings.HasPrefix(f, sub) })
+			if len(rest) == len(fs) || len(rest) == 0 {
+				break
+			}
+			fs = rest
 		}
-		cmd := exec.Command("git", "-C", r, "check-ignore", "--stdin", "-z")
-		cmd.Stdin = &in
-		out, _ := cmd.Output() // exit 1: nothing ignored; 128: not a repo or no git
 		for _, p := range bytes.Split(out, []byte{0}) {
 			if len(p) > 0 {
 				if ign == nil {

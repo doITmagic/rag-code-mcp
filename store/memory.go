@@ -124,6 +124,28 @@ func (m *Memory) deleteWhere(ctx context.Context, collection, path string, pred 
 	return nil
 }
 
+func (m *Memory) ByFile(ctx context.Context, collection, filePath string) ([]Item, error) {
+	if filePath == "" {
+		return nil, errEmptyPath
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.cols[collection]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	var out []Item
+	for _, it := range c.points {
+		if it.Symbol.FilePath == filePath {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
 func (m *Memory) Search(ctx context.Context, collection string, vector []float32, f Filter, limit int) ([]Hit, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -190,6 +212,7 @@ func (m *Memory) Close() error { return nil }
 func (f Filter) matches(s *parser.Symbol) bool {
 	switch {
 	case len(f.IDs) > 0 && !slices.Contains(f.IDs, s.ID),
+		f.AfterID != "" && s.ID <= f.AfterID,
 		f.Language != "" && s.Language != f.Language,
 		f.FilePath != "" && s.FilePath != f.FilePath,
 		f.PathPrefix != "" && !underDir(s.FilePath, f.PathPrefix),

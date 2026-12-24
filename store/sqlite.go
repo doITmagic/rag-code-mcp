@@ -76,6 +76,24 @@ func (s *SQLite) DeleteByFile(ctx context.Context, collection, filePath string) 
 	return mapErr(s.db.Delete(ctx, collection, vecdb.Cond{{Field: "file_path", Values: []string{filePath}}}))
 }
 
+func (s *SQLite) ByFile(ctx context.Context, collection, filePath string) ([]Item, error) {
+	if filePath == "" {
+		return nil, errEmptyPath
+	}
+	ps, err := s.db.Points(ctx, collection, vecdb.Cond{{Field: "file_path", Values: []string{filePath}}})
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := make([]Item, len(ps))
+	for i, p := range ps {
+		out[i].Vector = p.Vector
+		if err := json.Unmarshal(p.Payload, &out[i].Symbol); err != nil {
+			return nil, fmt.Errorf("store: point %s: %w", p.ID, err)
+		}
+	}
+	return out, nil
+}
+
 func (s *SQLite) Search(ctx context.Context, collection string, vector []float32, f Filter, limit int) ([]Hit, error) {
 	hs, err := s.db.Search(ctx, collection, vector, cond(f), limit)
 	if err != nil {
@@ -179,6 +197,9 @@ func cond(f Filter) vecdb.Cond {
 	addAll("rel_target_qualified_name", f.TargetQualifiedNames)
 	addAll("rel_target_name", f.TargetNames)
 	addAll("rel_target_owner", f.TargetOwners)
+	if f.AfterID != "" {
+		c = append(c, vecdb.Match{After: f.AfterID})
+	}
 	return c
 }
 

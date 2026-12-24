@@ -19,10 +19,13 @@ type Point struct {
 }
 
 // Match is true for a point when any value it stores under Field is one of
-// Values. A Match without Values matches nothing.
+// Values. A Match without Values matches nothing. With After set the other
+// fields are not read: it is true for a point whose ID is greater, which gives
+// the next page of a Scan.
 type Match struct {
 	Field  string
 	Values []string
+	After  string
 }
 
 // Cond is an AND of matches; an empty Cond matches every point.
@@ -37,6 +40,14 @@ type Hit struct {
 }
 
 var errEmptyCond = errors.New("vecdb: delete needs a condition")
+
+func decode(b []byte) []float32 {
+	v := make([]float32, len(b)/4)
+	for i := range v {
+		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
+	}
+	return v
+}
 
 func encode(v []float32) []byte {
 	b := make([]byte, 4*len(v))
@@ -54,6 +65,11 @@ func (c Cond) where() (string, []any) {
 	parts := make([]string, 0, len(c))
 	var args []any
 	for _, m := range c {
+		if m.After != "" {
+			parts = append(parts, "points.id > ?")
+			args = append(args, m.After)
+			continue
+		}
 		if len(m.Values) == 0 {
 			parts = append(parts, "0")
 			continue
@@ -235,4 +251,31 @@ func (d *DB) Scan(ctx context.Context, coll string, c Cond, limit int) ([]Hit, e
 		hits = append(hits, h)
 	}
 	return hits, d.wrap(coll, rows.Err())
+}
+
+// Points returns every point matching c with its vector and payload, without
+// its fields, ordered by ID.
+func (d *DB) Points(ctx context.Context, coll string, c Cond) ([]Point, error) {
+	tx, _, err := d.readTx(ctx, coll)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	w, args := c.where()
+	rows, err := tx.QueryContext(ctx, "SELECT id, payload, vector FROM points WHERE "+w+" ORDER BY id", args...)
+	if err != nil {
+		return nil, d.wrap(coll, err)
+	}
+	defer rows.Close()
+	var out []Point
+	for rows.Next() {
+		var p Point
+		var vec []byte
+		if err := rows.Scan(&p.ID, &p.Payload, &vec); err != nil {
+			return nil, d.wrap(coll, err)
+		}
+		p.Vector = decode(vec)
+		out = append(out, p)
+	}
+	return out, d.wrap(coll, rows.Err())
 }

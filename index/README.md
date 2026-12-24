@@ -51,7 +51,7 @@ graph LR
 | Called by | [tools](../tools/README.md) | `Skip`/`Secret` before reading a file, `ReadStatus`/`Running` for server info, `WriteAtomic` for the update-check cache, `LoadState` for package exports; the fallback text search of `rag_search` walks with `IsLinkedWorktree`, `Skip` and `GitIgnored`. |
 | Calls | [parser](../parser/README.md) | `parser.ForFile`, `parser.Analyze`, `parser.Normalize`, `parser.MatchQualified`, `parser.ReleaseParsers`. |
 | Calls | [embed](../embed/README.md) | `Embedder.Embed`, `Dimension`, `Model`, and `embed.DocText` for the per-model document prefix. |
-| Calls | [store](../store/README.md) | Collection lifecycle, `Upsert`, `DeleteByFile`, `Scroll` (lookups), `CollectionName`. |
+| Calls | [store](../store/README.md) | Collection lifecycle, `Upsert`, `DeleteByFile`, `ByFile` (kept vectors), `Scroll` (lookups), `CollectionName`. |
 | Calls | [internal/config](../internal/config/README.md) | `config.HomeDir()` for the index directory. |
 | External | `git` binary | `git rev-parse` for branch/HEAD, `git check-ignore` for `.gitignore` rules. |
 | External | `golang.org/x/sync/semaphore` | The parse byte budget. |
@@ -76,7 +76,7 @@ graph LR
 
 | File | Covers |
 |------|--------|
-| `index_test.go` | The main suite, with a line-based fake analyzer and a hook embedder: full, incremental, delete, recreate, model and `Format` change, a symbol embedded whole up to the memory bound, `embedText` at the default bound, and another limit re-embedding everything (`TestRunEmbedTokens`), embed failure, parse failures and panics, cancel, `ErrHeadChanged`, relation resolution, `Skip`, `Walk`, `.gitignore`, linked worktrees, symlinks in `Files`, byte-budgeted upsert batches, empty collection with stale state, a crash between a recreate's state save and its drop, moved targets, vanished referrers, a file that changed between the two passes, deleted paths counted only when they were indexed, relation target kinds (`TestResolutionTargetKinds`) and inherited members through the owner's bases (`TestResolutionThroughBases`), in full and files runs, Go bases limited to embeddings (`TestResolutionThroughBasesGoEmbeddingOnly`), a run cancelled before it changed anything keeping the previous `done` status (`TestRunCancelledKeepsDoneStatus`), and a run with nothing to do keeping the last run's counters on disk (`TestRunWithoutChangesKeepsLastCounters`), and a model the embedder cannot serve leaving the old index and state untouched (`TestRunModelChangeUnavailableKeepsIndex`), the WARN for an unreadable directory (`TestWalkWarnsUnreadableDir`), RagCode's own home pruned (`TestWalkSkipsOwnHome`), a failed run that changed nothing keeping the last real counters under its error (`TestRunFailedUnchangedKeepsCounters`), a files run skipping a file inside a linked worktree (`TestRunFilesSkipsLinkedWorktree`), a run with nothing to do recording the current branch (`TestRunWithoutChangesRecordsBranch`), a run with nothing to do after one stopped by `ErrHeadChanged` keeping that run's counters (`TestRunAfterHeadChangedKeepsCounters`), and a file deleted between the scan and the parse purged, not counted as failed (`TestRunFileVanishedDuringRun`), and a full walk over `MaxFiles` refused before parsing, leaving no empty collection and keeping an existing index (`TestRunMaxFiles`), and a repository git refuses (a fake `git` answering `dubious ownership`, exit 128) reported once per run in the log and `Status.Warning`, cleared by the next run once git accepts it (`TestRunReportsGitRefusedRepository`). Its `TestMain` points `RAGCODE_HOME` at a temp dir. It also sets `TMPDIR`, `TMP` and `TEMP` to the symlink-resolved temp dir (macOS `/var` -> `/private/var`, Windows 8.3 short names), so `t.TempDir()` paths compare equal to the resolved paths the product returns. |
+| `index_test.go` | The main suite, with a line-based fake analyzer and a hook embedder: full, incremental, delete, recreate, model and `Format` change, a symbol embedded whole up to the memory bound, `embedText` at the default bound, and another limit re-embedding everything (`TestRunEmbedTokens`), embed failure, parse failures and panics, cancel, `ErrHeadChanged`, relation resolution, `Skip`, `Walk`, `.gitignore`, linked worktrees, symlinks in `Files`, byte-budgeted upsert batches, empty collection with stale state, a crash between a recreate's state save and its drop, moved targets, also one with more callers than a lookup returns (`TestRunMovedTargetWithManyReferrers`), only changed texts embedded again (`TestRunEmbedsOnlyChangedTexts`), ignored files past a submodule that lost its `.git` (`TestGitIgnoredPastABrokenSubmodule`), vanished referrers, a file that changed between the two passes, deleted paths counted only when they were indexed, relation target kinds (`TestResolutionTargetKinds`) and inherited members through the owner's bases (`TestResolutionThroughBases`), in full and files runs, Go bases limited to embeddings (`TestResolutionThroughBasesGoEmbeddingOnly`), a run cancelled before it changed anything keeping the previous `done` status (`TestRunCancelledKeepsDoneStatus`), and a run with nothing to do keeping the last run's counters on disk (`TestRunWithoutChangesKeepsLastCounters`), and a model the embedder cannot serve leaving the old index and state untouched (`TestRunModelChangeUnavailableKeepsIndex`), the WARN for an unreadable directory (`TestWalkWarnsUnreadableDir`), RagCode's own home pruned (`TestWalkSkipsOwnHome`), a failed run that changed nothing keeping the last real counters under its error (`TestRunFailedUnchangedKeepsCounters`), a files run skipping a file inside a linked worktree (`TestRunFilesSkipsLinkedWorktree`), a run with nothing to do recording the current branch (`TestRunWithoutChangesRecordsBranch`), a run with nothing to do after one stopped by `ErrHeadChanged` keeping that run's counters (`TestRunAfterHeadChangedKeepsCounters`), and a file deleted between the scan and the parse purged, not counted as failed (`TestRunFileVanishedDuringRun`), and a full walk over `MaxFiles` refused before parsing, leaving no empty collection and keeping an existing index (`TestRunMaxFiles`), and a repository git refuses (a fake `git` answering `dubious ownership`, exit 128) reported once per run in the log and `Status.Warning`, cleared by the next run once git accepts it (`TestRunReportsGitRefusedRepository`). Its `TestMain` points `RAGCODE_HOME` at a temp dir. It also sets `TMPDIR`, `TMP` and `TEMP` to the symlink-resolved temp dir (macOS `/var` -> `/private/var`, Windows 8.3 short names), so `t.TempDir()` paths compare equal to the resolved paths the product returns. |
 | `busy_unix_test.go` | Build tag `unix`. A file whose read fails with an error classified busy (faked: mode 000) is failed, listed in `Busy`, keeps its old points, and sets `Status.Warning` on disk; the next run that reads it clears both. |
 | `busy_windows_test.go` | Windows only. A file opened elsewhere with no sharing reads as busy (`fileBusy`), a missing file does not. |
 | `js_object_members_test.go` | With the real JavaScript analyzer: `Obj.f()` through a default or named import of an object literal with a shorthand or `key: ident` member (`export default { getToken }`, `export const api = { read }`) resolves exactly to the function the member names. |
@@ -457,10 +457,10 @@ re-parsed and re-resolved in the same run:
    caller naming a function owner by a short name keeps its old link until
    its own file changes.
 
-Lookups are batched: 500 values per query, and a batch whose hits reach
-`store.MaxScroll` is halved until nothing is cut off. At most 500 lookups are
-made per run; past the cap (or after one store error) a warning is logged and
-the remaining callers keep stale target IDs. A referrer that no longer exists
+Lookups are batched, 500 values per query, and read page by page
+(`store.Filter.AfterID`) until the last hit, so a symbol with thousands of
+referrers has all of them re-resolved. After one store error a warning is
+logged and the remaining callers keep stale target IDs. A referrer that no longer exists
 on disk is purged instead of parsed. Fresh runs skip this step.
 
 ### 6. Resolve
@@ -515,7 +515,7 @@ each relation:
   Laravel routes whose metadata `name` is `x`, whatever their URI (the
   route's qualified name): `ResolutionExact` when one, ambiguous when
   several, none otherwise; the store is scrolled once per run for its named
-  PHP routes, up to `MaxScroll`. When the run
+  PHP routes, all of them. When the run
   itself holds two or more other callables named `f`, the store is not asked,
   so a global only in the store is missed.
 - A `TargetQualifiedName` that normalizes to a bare name (`..delta`) has no
@@ -547,8 +547,7 @@ each relation:
   name only an interface declares stays unresolved (interface methods of
   the run sharing the name do not stop the store lookup, so a files run of
   their file still finds the one implementation in an unchanged file; the
-  store is asked for 20 symbols of the name, and for all of them, up to
-  `MaxScroll`, when that page is full and holds fewer than two a call may
+  store is asked for 20 symbols of the name, and for all of them when that page is full and holds fewer than two a call may
   bind to, since interface methods, variables and the stale points of the
   run's own files could hide the implementation), while
   `r.Find()` with
@@ -588,6 +587,11 @@ and the embedder cuts a text the model refuses by the token count the server
 reports, so a symbol that fits the model's limit is embedded whole. What lies
 beyond the limit is not in the vector; the stored `Content` is
 whole either way.
+A symbol whose embed text is already in the store under the same file keeps
+its stored vector (`keptVectors`, by the SHA-256 of the text): in an edited
+file only the symbols whose text changed are embedded, and a file re-resolved
+because a target moved costs no embedding at all. A fresh or recreated
+collection embeds everything.
 Transport retries are the embedder's job; a vector count that does not match
 the text count fails the run.
 
@@ -667,7 +671,10 @@ repository and is checked against its own rules, not its parent's; when
 the repository around it ignores that directory (`/php-app/` in the parent's
 `.gitignore`, `php-app/legacy/.git`), every file in it is ignored. Files
 outside any git work tree (or with no `git` installed) are never ignored.
-Files runs apply the same check to the listed files.
+Files runs apply the same check to the listed files. git stops at the first
+path inside a submodule whose directory lost its `.git`, which would leave
+every later path "not ignored": that submodule's files are taken out of the
+list (they count as not ignored) and git is asked again.
 
 A repository git refuses (exit 128, `detected dubious ownership`: the server
 runs as another user than the owner, as with a WSL server run as root, a
@@ -688,11 +695,6 @@ owner). Only the root's repository is checked, not nested ones.
 - Only hidden directories are pruned; a hidden file with a source extension
   (`pkg/.hidden.py`) is indexed, with a qualified name such as
   `pkg..hidden.hidden_fn`.
-- A symbol with more than 1000 referring symbols (`store.MaxScroll`): when an
-  incremental run changes its id (its declaration moved to another line),
-  only the first 1000 referrers are re-resolved; the rest keep the old target
-  id until `rag_index_workspace` with `mode: "recreate"`. The run logs
-  "more referrers of one symbol than one lookup returns".
 
 ## On-disk layout
 

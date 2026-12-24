@@ -8,7 +8,8 @@ child process and talks to it over HTTP on `127.0.0.1`. Tests use `Fake`, which
 needs no model.
 
 The server starts on the first call that needs it and stops after 30 idle
-minutes. Most of the code in this package deals with that process: starting it
+minutes. A search uses the server of another RagCode process when one is
+running, so that several sessions that only search load the model once. Most of the code in this package deals with that process: starting it
 once for many callers, not blocking a search on a download, and leaving nothing
 behind when RagCode is killed.
 
@@ -43,6 +44,7 @@ graph LR
 | `embed.go` | `Embedder`, `WithoutFetchWait`, and the errors except `ErrLowMemory`. |
 | `llama.go` | `Llama`: batches, cutting long inputs, the HTTP request, `Dimension`, `Status`, `Warm`. |
 | `server.go` | The child process: download, start, wait for the model, idle stop, removal of orphans. |
+| `share.go` | Searching with the server of another process. |
 | `mem*.go` | `ErrLowMemory` and the free-memory reading of each platform. |
 | `proc_*.go`, `alive_*.go` | Process attributes of the child, and `pidAlive`. The Windows `pidAlive` is in `proc_windows.go`. |
 | `prefix.go` | `QueryText` and `DocText`. |
@@ -81,7 +83,7 @@ thing in each of them:
 
 | State | Meaning |
 |-------|---------|
-| `running` | The model is loaded. |
+| `running` | The model is loaded, by this process or by the one whose server the last search used. |
 | `starting` | The files are being downloaded or the model is loading, even if the call that began it gave up. |
 | `stopped` | The next call starts the server. |
 | `not_installed` | The next call downloads the files first. |
@@ -104,7 +106,11 @@ channel stands for a download in progress.
 ```mermaid
 flowchart TD
     A[Embed texts] --> B[take the next batch]
-    B --> S{server running?}
+    B --> Q{short search, no server of its own,<br/>one of another process free?}
+    Q -->|yes| P[POST to that server, at most 2 s]
+    P -->|one vector per input| I
+    P -->|anything else| S
+    Q -->|no| S{server running?}
     S -->|no| T[check memory, get the files, check the model name,<br/>sweep orphans, start, wait for /health]
     S -->|yes| D[POST /v1/embeddings]
     T --> D
@@ -167,8 +173,9 @@ how the name is made.
 #### Idle stop
 
 One timer is reset when the last active call ends. It is also set
-when a caller abandons a model load. To stop the server, `Llama` sends an
-interrupt and kills it after 3 seconds. On Windows it kills it directly.
+when a caller abandons a model load. Searches of [other processes](#one-server-for-several-processes)
+count as use. To stop the server, `Llama` sends an interrupt and kills it after
+3 seconds. On Windows it kills it directly.
 
 llama-server can also unload the model by itself (`--sleep-idle-seconds`), and
 `/health` requests do not count as activity. The flag is therefore set to
@@ -195,6 +202,46 @@ Other systems do not do this, so each running server also has a record,
 The record is named after the owner, and `sweep` does not spare the records of
 its own process. Use one `Llama` per process and run directory: creating a
 second one kills the server of the first.
+
+#### One server for several processes
+
+Every open client session has its own RagCode process, and a loaded model takes
+0.4 to 0.9 GB of memory, or more than 1 GB of video memory. So a call marked
+`WithoutFetchWait`, in a process without a loaded server, first looks in
+`~/.ragcode/run` for the server of another process. An index run never does: it
+always uses the server of its own process, because its batches would hold up the
+searches of everyone else.
+
+A server is used only when all of this holds:
+
+- Its record names the same model, runtime, `MaxTokens` and `Threads`. Records
+  of releases that did not write these fields match nobody.
+- Its owner and the server still run.
+- `/props` accepts the recorded key and answers like `llama-server`. This check
+  decides, since a pid or a port may belong to another program by now. Requests
+  go only to `127.0.0.1` and redirects are not followed.
+- Its owner is not indexing.
+
+The model file of this process is checked as [before a start](#model-check). Free
+memory is not checked, since nothing is loaded.
+
+The search falls back to its own server when no such server exists, when the
+model is still loading, or when the answer fails or is wrong. The whole attempt
+takes at most 2 seconds (`borrowWait`). After a fallback the process has its own
+server and uses that one. A request over 1 KiB (`borrowBytes`) goes to the own
+server directly, because a slow CPU may need longer than that for it.
+
+The modification time of the record carries two things, so that nobody rewrites
+a file others are reading:
+
+- A search that uses the server sets it to now. The owner reads it before its
+  idle stop.
+- An index batch sets it 10 minutes ahead, and to 3 seconds ahead when it ends.
+  A time in the future means that the owner is indexing.
+
+When the owner exits, its server goes with it, and the next search of another
+process loads the model again. Two processes that start searching within the
+seconds of one load each start a server.
 
 ### Batching
 
@@ -240,7 +287,8 @@ checks that `MinFreeMB` is available, and otherwise returns `ErrLowMemory`
 before starting or downloading anything. A server that already runs is not
 checked.
 
-`Warm` loads the model ahead of the first call. Nobody is waiting for it, so it
+`Warm` loads the model ahead of the first call, unless another process has a
+server this one can use. Nobody is waiting for it, so it
 asks for twice `MinFreeMB` and leaves no error in `Status`. It never downloads:
 if a file is missing, it does nothing.
 

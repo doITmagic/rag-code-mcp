@@ -36,6 +36,10 @@ func TestMain(m *testing.M) {
 		fakeLlamaServer()
 		return
 	}
+	if dir := os.Getenv("RAGCODE_TEST_OWNER"); dir != "" {
+		ownerProcess(dir)
+		return
+	}
 	// Only children started from here on inherit it; this process is past the check.
 	os.Setenv("RAGCODE_FAKE_LLAMA", "1")
 	os.Exit(m.Run())
@@ -127,9 +131,10 @@ func fakeLlamaServer() {
 			return
 		}
 		if auth(w, r) {
-			w.Write([]byte(`{}`))
+			json.NewEncoder(w).Encode(map[string]string{"model_path": model})
 		}
 	})
+	var slot sync.Mutex // one input at a time, as -np 1
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(w, r) {
 			return
@@ -142,8 +147,15 @@ func fakeLlamaServer() {
 			return
 		}
 		total := 0
+		slot.Lock()
+		defer slot.Unlock()
 		for _, t := range req.Input {
 			total += len(t)
+			// The text "sleep N" takes N milliseconds.
+			if ms, ok := strings.CutPrefix(t, "sleep "); ok {
+				n, _ := strconv.Atoi(ms)
+				time.Sleep(time.Duration(n) * time.Millisecond)
+			}
 		}
 		fakeLog(fmt.Sprintf("emb n=%d bytes=%d", len(req.Input), total))
 		for _, t := range req.Input {
@@ -717,10 +729,14 @@ func startFake(t *testing.T, port int, key string) (*exec.Cmd, <-chan struct{}) 
 	return cmd, done
 }
 
-func writeRecord(t *testing.T, dir string, owner, server, port int, key string) string {
+func writeRecord(t *testing.T, dir string, owner, server, port int, key string, s ...serves) string {
 	t.Helper()
 	p := filepath.Join(dir, "llama-"+strconv.Itoa(owner)+".json")
-	data, _ := json.Marshal(record{Owner: owner, Server: server, Port: port, Key: key})
+	r := record{Owner: owner, Server: server, Port: port, Key: key}
+	if len(s) > 0 {
+		r.serves = s[0]
+	}
+	data, _ := json.Marshal(r)
 	require.NoError(t, os.WriteFile(p, data, 0o600))
 	return p
 }

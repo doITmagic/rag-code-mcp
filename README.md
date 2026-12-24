@@ -221,7 +221,7 @@ indexed like any other. The full list is in [index](index/README.md).
 | | |
 |---|---|
 | System | Linux and macOS on x86-64 or arm64, Windows on x86-64 |
-| Memory | 8 GB, better 16 GB. The model needs about 750 MB free to start, and up to 1.5 GB without a GPU while it reads a very long function |
+| Memory | 8 GB, better 16 GB. The model needs about 750 MB free to start, once for all open sessions that only search, and up to 1.5 GB without a GPU while it reads a very long function |
 | Processor | 4 cores, better 8 |
 | Graphics card | optional. With an NVIDIA card, or on a Mac, indexing uses the GPU |
 

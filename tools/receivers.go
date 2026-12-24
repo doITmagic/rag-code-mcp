@@ -951,12 +951,15 @@ func (r *receivers) unit(s *parser.Symbol) *unit {
 		return nil
 	}
 	u := &unit{sym: s, src: []byte(before + c + "\n" + after), shift: shift, memo: map[*node]typ{}, sites: map[string]map[int][]site{}, decls: map[*node][]*node{}, binds: map[binding]bound{}}
-	tree, lang, err := parser.ParseTree(grammar, u.src)
-	if err != nil {
+	if grammar == "go" {
+		u.root = goNodes(u.src)
+	} else if tree, lang, err := parser.ParseTree(grammar, u.src); err == nil {
+		u.root = copyNode(tree.RootNode(), lang)
+		tree.Release()
+	}
+	if u.root == nil {
 		return nil
 	}
-	u.root = copyNode(tree.RootNode(), lang)
-	tree.Release()
 	if r.held += len(u.src); r.held > maxHeld { // parsing again is cheaper than hundreds of megabytes
 		clear(r.units)
 		r.held = len(u.src)

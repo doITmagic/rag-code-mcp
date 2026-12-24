@@ -55,6 +55,7 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
 | [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
 | [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
+| [`receivers_go.go`](receivers_go.go) | reads the source of a Go caller for them with `go/parser`, the other languages use tree-sitter |
 | [`exports.go`](exports.go) | `rag_list_package_exports` |
 | [`readfile.go`](readfile.go) | `rag_read_file_context` |
 | [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info` |

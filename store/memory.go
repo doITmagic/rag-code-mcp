@@ -79,6 +79,12 @@ func (m *Memory) DeleteCollection(ctx context.Context, name string) error {
 	return nil
 }
 
+// Shrink has nothing to give back: maps are freed by the runtime.
+func (m *Memory) Shrink(ctx context.Context, name string) error {
+	_, err := m.VectorSize(ctx, name)
+	return err
+}
+
 func (m *Memory) Upsert(ctx context.Context, collection string, items []Item) error {
 	if err := ctx.Err(); err != nil {
 		return err

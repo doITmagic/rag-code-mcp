@@ -154,7 +154,7 @@ middle step serves monorepo subprojects. The last one serves `tests/` and
 `examples/`, which import a `src/` package from outside `src/`. Up to nine
 re-exports in a row are followed.
 
-Only a regular file of at most 4 MiB whose real path is inside the root is read.
+Only a regular file of at most 1 MiB (`parser.MaxSource`) whose real path is inside the root is read.
 An `__init__.py` that is a symlink, or that sits behind a symlinked directory
 leading out of the workspace, counts as absent.
 
@@ -197,6 +197,9 @@ Targets:
   A call through `super()` is not resolved to the parent class.
 - `from m import *` is ignored, both in the file and in an `__init__.py` it goes
   through. Names it brings in stay unresolved.
+- Editing, renaming or removing an `__init__.py` does not parse again the files
+  that import through it. Their targets stay as they were until those files change
+  or are indexed again.
 - A local name hides an import in the whole function, not only after its
   assignment (`shortcut:` in `locals`). `self` and `cls` are exempt.
 - In a class body, a method does not hide a module-level function of the same

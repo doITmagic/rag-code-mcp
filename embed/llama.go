@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,9 @@ import (
 
 const (
 	batchSize  = 16
-	batchBytes = 8 << 10 // the server embeds inputs one by one: a big request only delays a queued query
+	batchBytes = 8 << 10 // the most text in one request of several; the server embeds inputs one by one, so more gains nothing
+	batchMin   = 1 << 10
+	batchTime  = time.Second // what a request of several texts should take at most: a search waits behind it
 	retryDelay = time.Second
 	probeText  = "dimension probe"
 	// DefaultTokens is the longest input, in tokens, the built-in model
@@ -30,9 +33,18 @@ const (
 	// model is loaded for the next search of a work session, and freed when the
 	// editor is left open and idle.
 	defaultIdle = 30 * time.Minute
+	// longText is a text, in bytes, after which the server is stopped sooner
+	// (longIdle): it keeps the memory of the longest input until it ends, on a
+	// CPU 200 MB more after 6 KB and 1 GB more after 24 KB.
+	longText = 4 << 10
 	// IdleNever, as Llama.IdleStop, keeps the server up until Close.
 	IdleNever time.Duration = -1
 )
+
+// longIdle is the idle stop of a server that has read a text over longText,
+// which index runs do and searches do not. A variable so that the tests can
+// lower it.
+var longIdle = 2 * time.Minute
 
 // Runtime finds the files the embedder runs: llama.cpp's llama-server and a
 // GGUF embedding model. internal/llama downloads and checks them.
@@ -53,7 +65,8 @@ type Runtime interface {
 type Status struct {
 	Model   string `json:"model"`
 	Runtime string `json:"runtime"`
-	// State is running (the model is loaded), starting (the files are being
+	// State is running (the model is loaded, by this process or by another one
+	// whose server the last search used), starting (the files are being
 	// fetched or the model is loading, also after the call that began it gave
 	// up), stopped (it starts on the next call) or not_installed (the next
 	// call downloads it first).
@@ -66,7 +79,9 @@ type Status struct {
 
 // Llama embeds with a llama-server this process runs itself: started on a
 // loopback port by the first call (or by Warm), stopped after IdleStop without
-// one and by Close. Nothing else is needed on the machine.
+// one, by this or another process, and by Close. A search uses the loaded server
+// of another RagCode process instead, when there is one (borrow). Nothing else
+// is needed on the machine.
 type Llama struct {
 	// Threads caps the CPU threads the model computes with; 0 lets llama.cpp
 	// pick. Set before use.
@@ -85,13 +100,15 @@ type Llama struct {
 
 	model  string
 	rt     Runtime
-	runDir string // where the record of the running server is kept, for orphan cleanup
+	runDir string // where the records of the running servers are kept, for orphan cleanup and borrow
 	client *http.Client
 	dim    atomic.Int32 // 0 until the first successful probe
+	batch  atomic.Int64 // bytes the server embeds in batchTime, by the last index request; 0 before it
 
 	sem     chan struct{} // one-slot lock over the fields below; a channel so that waiting honours a context
 	srv     *server
 	up      atomic.Pointer[server] // srv once its model is loaded; readable without the lock
+	lent    atomic.Pointer[loan]   // the server of another process that answered the last search, for Status
 	users   int                    // calls using srv now
 	lastUse time.Time              // when users last dropped to 0
 	timer   *time.Timer            // the idle stop, armed by the last release
@@ -115,7 +132,10 @@ type Llama struct {
 // for a model load to do it would leave them up as long as nothing loads.
 func NewLlama(model string, rt Runtime, runDir string) *Llama {
 	bg, stop := context.WithCancel(context.Background())
-	l := &Llama{model: model, rt: rt, runDir: runDir, client: &http.Client{}, sem: make(chan struct{}, 1), bg: bg, bgStop: stop}
+	l := &Llama{model: model, rt: rt, runDir: runDir, sem: make(chan struct{}, 1), bg: bg, bgStop: stop}
+	// llama-server never redirects; another program on its old port must not
+	// send a key or a query anywhere else.
+	l.client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if runDir != "" {
 		sweep(runDir, l.client)
 	}
@@ -141,9 +161,9 @@ func (l *Llama) maxTokens() int {
 	return DefaultTokens
 }
 
-// Embed embeds texts in batches of at most 16 texts and 8 KiB (a longer
-// text goes alone), one request per batch. A text longer than the model
-// context is cut to fit. The server's refusal is the one place a symbol is
+// Embed embeds texts in batches of at most 16 texts and 8 KiB, less on a slow
+// machine (batchTime); a longer text goes alone. One request per batch. A text
+// longer than the model context is cut to fit. The server's refusal is the one place a symbol is
 // cut by tokens: the caller sends whole whatever it holds (the index bounds
 // only the bytes, far above what the model takes), so a text that fits the
 // model is never cut by an estimate.
@@ -151,7 +171,8 @@ func (l *Llama) Embed(ctx context.Context, texts []string) ([][]float32, error) 
 	out := make([][]float32, 0, len(texts))
 	for start, end := 0, 0; start < len(texts); start = end {
 		end = start + 1
-		for size := len(texts[start]); end < len(texts) && end-start < batchSize && size+len(texts[end]) <= batchBytes; end++ {
+		limit := int(max(batchMin, min(batchBytes, l.batch.Load())))
+		for size := len(texts[start]); end < len(texts) && end-start < batchSize && size+len(texts[end]) <= limit; end++ {
 			size += len(texts[end])
 		}
 		vecs, err := l.embedBatch(ctx, texts[start:end])
@@ -222,6 +243,8 @@ func (l *Llama) Status() Status {
 	switch {
 	case state != "":
 		s.State = state
+	case l.lent.Load().up():
+		s.State, lastErr = "running", "" // the last search found it loaded in another process
 	case !l.rt.Installed():
 		s.State = "not_installed"
 	}
@@ -230,14 +253,20 @@ func (l *Llama) Status() Status {
 }
 
 // Warm loads the model before any call needs it, so that the first search
-// finds it loaded. It never downloads: with the runtime or model missing it
-// does nothing, and the first real call fetches them. It asks for twice
-// MinFreeMB, since nobody is waiting for it, and records nothing in Status
-// when it is refused or fails: the error is for the caller to log. The loaded
-// server is stopped by IdleStop like any other, and Close ends a load in
-// progress.
+// finds it loaded; a model another process has loaded and lends is enough. It
+// never downloads: with the runtime or model missing it does nothing, and the
+// first real call fetches them. It asks for twice MinFreeMB, since nobody is
+// waiting for it, and records nothing in Status when it is refused or fails: the
+// error is for the caller to log. The loaded server is stopped by IdleStop like
+// any other, and Close ends a load in progress.
 func (l *Llama) Warm(ctx context.Context) error {
 	if l.rt == nil || !l.rt.Installed() || l.up.Load() != nil {
+		return nil
+	}
+	bctx, cancel := context.WithTimeout(ctx, borrowWait)
+	defer cancel()
+	if b := l.borrow(bctx); b != nil {
+		l.lent.Store(b)
 		return nil
 	}
 	if err := l.checkMemory(2); err != nil {
@@ -315,15 +344,25 @@ func cut(t string, tokens, limit int) string {
 
 // embedBatch sends one request, retrying once after a connection-level
 // failure: the server may have been stopped or have died, and the second
-// attempt starts it again.
+// attempt starts it again. A short query that must not wait goes first to the
+// server of another process, if one can take it now.
 func (l *Llama) embedBatch(ctx context.Context, texts []string) ([][]float32, error) {
 	body, err := json.Marshal(map[string]any{"input": texts})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	var vecs [][]float32
+	if fetchWaitDisabled(ctx) && len(body) <= borrowBytes {
+		var big *tooLargeError
+		if vecs, err = l.callBorrowed(ctx, body, len(texts)); err == nil || errors.As(err, &big) {
+			return vecs, err
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, ctx.Err())
+		}
+	}
 	for attempt := 0; ; attempt++ {
-		vecs, err = l.call(ctx, body, len(texts))
+		vecs, err = l.call(ctx, body, texts)
 		if err == nil {
 			return vecs, nil
 		}
@@ -339,20 +378,40 @@ func (l *Llama) embedBatch(ctx context.Context, texts []string) ([][]float32, er
 	}
 }
 
-// call makes sure the server runs and posts body to /v1/embeddings.
-func (l *Llama) call(ctx context.Context, body []byte, n int) ([][]float32, error) {
+// call makes sure this process's server runs and posts body to it. While a call
+// of an index run is on it, the searches of other processes stay away: a batch
+// can hold the one slot for a minute.
+func (l *Llama) call(ctx context.Context, body []byte, texts []string) ([][]float32, error) {
 	s, err := l.acquire(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	defer l.release()
+	if slices.ContainsFunc(texts, func(t string) bool { return len(t) > longText }) {
+		s.long.Store(true)
+	}
+	if fetchWaitDisabled(ctx) {
+		return l.post(ctx, s.base, s.key, body, len(texts))
+	}
+	s.mark(busyFor)
+	defer s.mark(busyGap)
+	began := time.Now()
+	vecs, err := l.post(ctx, s.base, s.key, body, len(texts))
+	if err == nil && len(body) >= batchMin/2 { // a shorter one says more about the call than about the model
+		l.batch.Store(int64(float64(len(body)) * float64(batchTime) / float64(max(time.Since(began), time.Millisecond))))
+	}
+	return vecs, err
+}
+
+// post sends body, a request of n inputs, to /v1/embeddings of a server.
+func (l *Llama) post(ctx context.Context, base, key string, body []byte, n int) ([][]float32, error) {
 	// No clock here: the caller's context and a closed connection end it.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/v1/embeddings", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.key)
+	req.Header.Set("Authorization", "Bearer "+key)
 	res, err := l.client.Do(req)
 	if err != nil {
 		return nil, &transportError{err}

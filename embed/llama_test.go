@@ -36,6 +36,10 @@ func TestMain(m *testing.M) {
 		fakeLlamaServer()
 		return
 	}
+	if dir := os.Getenv("RAGCODE_TEST_OWNER"); dir != "" {
+		ownerProcess(dir)
+		return
+	}
 	// Only children started from here on inherit it; this process is past the check.
 	os.Setenv("RAGCODE_FAKE_LLAMA", "1")
 	os.Exit(m.Run())
@@ -127,9 +131,10 @@ func fakeLlamaServer() {
 			return
 		}
 		if auth(w, r) {
-			w.Write([]byte(`{}`))
+			json.NewEncoder(w).Encode(map[string]string{"model_path": model})
 		}
 	})
+	var slot sync.Mutex // one input at a time, as -np 1
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(w, r) {
 			return
@@ -142,8 +147,19 @@ func fakeLlamaServer() {
 			return
 		}
 		total := 0
+		slot.Lock()
+		defer slot.Unlock()
 		for _, t := range req.Input {
 			total += len(t)
+			// The text "sleep N" takes N milliseconds.
+			if ms, ok := strings.CutPrefix(t, "sleep "); ok {
+				n, _ := strconv.Atoi(ms)
+				time.Sleep(time.Duration(n) * time.Millisecond)
+			}
+		}
+		// A slow machine: RAGCODE_FAKE_MS_PER_KB milliseconds for each KiB.
+		if n, _ := strconv.Atoi(os.Getenv("RAGCODE_FAKE_MS_PER_KB")); n > 0 {
+			time.Sleep(time.Duration(n*total) * time.Millisecond >> 10)
 		}
 		fakeLog(fmt.Sprintf("emb n=%d bytes=%d", len(req.Input), total))
 		for _, t := range req.Input {
@@ -294,7 +310,8 @@ func TestLlamaEmbedOrderAndBatches(t *testing.T) {
 	assert.Equal(t, []string{"emb n=16 bytes=" + strconv.Itoa(sumLen(texts[:16])), "emb n=16 bytes=" + strconv.Itoa(sumLen(texts[16:32])), "emb n=8 bytes=" + strconv.Itoa(sumLen(texts[32:]))},
 		logLines(t, log, "emb"), "at most 16 texts per request")
 
-	// 8 KiB per request: 3000-byte texts go two by two.
+	// 8 KiB per request once the first has shown a fast server: 3000-byte texts
+	// go two by two.
 	big := make([]string, 5)
 	for i := range big {
 		big[i] = strings.Repeat(string(rune('a'+i)), 3000)
@@ -305,7 +322,7 @@ func TestLlamaEmbedOrderAndBatches(t *testing.T) {
 	for i, s := range big {
 		assert.Equal(t, fakeVec(s), vecs[i])
 	}
-	assert.Equal(t, []string{"emb n=2 bytes=6000", "emb n=2 bytes=6000", "emb n=1 bytes=3000"}, logLines(t, log, "emb"))
+	assert.Equal(t, []string{"emb n=1 bytes=3000", "emb n=2 bytes=6000", "emb n=2 bytes=6000"}, logLines(t, log, "emb"))
 
 	vecs, err = l.Embed(ctx, nil)
 	require.NoError(t, err)
@@ -591,6 +608,7 @@ func TestLlamaMaxTokens(t *testing.T) {
 func TestLlamaModelWithSmallerContext(t *testing.T) {
 	l, _, log := newTestLlama(t)
 	t.Setenv("RAGCODE_FAKE_TRAIN_CTX", "512")
+	l.batch.Store(batchBytes) // the speed is known, so both go in one request
 	long := strings.Repeat("x", 3000)
 	vecs, err := l.Embed(context.Background(), []string{"short", long})
 	require.NoError(t, err)
@@ -717,10 +735,14 @@ func startFake(t *testing.T, port int, key string) (*exec.Cmd, <-chan struct{}) 
 	return cmd, done
 }
 
-func writeRecord(t *testing.T, dir string, owner, server, port int, key string) string {
+func writeRecord(t *testing.T, dir string, owner, server, port int, key string, s ...serves) string {
 	t.Helper()
 	p := filepath.Join(dir, "llama-"+strconv.Itoa(owner)+".json")
-	data, _ := json.Marshal(record{Owner: owner, Server: server, Port: port, Key: key})
+	r := record{Owner: owner, Server: server, Port: port, Key: key, ModelPath: "m.gguf"}
+	if len(s) > 0 {
+		r.serves = s[0]
+	}
+	data, _ := json.Marshal(r)
 	require.NoError(t, os.WriteFile(p, data, 0o600))
 	return p
 }

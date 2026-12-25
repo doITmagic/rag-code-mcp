@@ -410,6 +410,28 @@ func newest(ctx context.Context, c *http.Client, url string) (release, error) {
 	return rel, nil
 }
 
+// limited reports whether resp refuses a client that sent too many requests:
+// GitHub takes 60 an hour from an address without a token.
+func limited(resp *http.Response) bool {
+	return (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+		(resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "")
+}
+
+// retryAt is when a limited client may ask again, zero when h does not say.
+func retryAt(h http.Header) time.Time {
+	after := h.Get("Retry-After")
+	if s, err := strconv.Atoi(after); err == nil {
+		return time.Now().Add(time.Duration(s) * time.Second)
+	}
+	if t, err := http.ParseTime(after); err == nil {
+		return t.Local()
+	}
+	if s, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		return time.Unix(s, 0)
+	}
+	return time.Time{}
+}
+
 func get(ctx context.Context, c *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -420,6 +442,13 @@ func get(ctx context.Context, c *http.Client, url string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if limited(resp) {
+		when := "later"
+		if t := retryAt(resp.Header); time.Until(t) > 0 {
+			when = "after " + t.Add(time.Minute-1).Format("15:04 on 2 January") // rounded up to the minute
+		}
+		return nil, fmt.Errorf("%s refused the request because this internet address has sent too many in a short time; try again %s", req.URL.Hostname(), when)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %s", url, resp.Status)
 	}

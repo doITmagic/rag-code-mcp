@@ -70,6 +70,10 @@ type Store interface {
 	// it is missing.
 	VectorSize(ctx context.Context, name string) (int, error)
 	DeleteCollection(ctx context.Context, name string) error
+	// Shrink gives the disk space of deleted points back once it is a large
+	// share of the collection; cheap otherwise. After an error the collection
+	// is as it was.
+	Shrink(ctx context.Context, name string) error
 
 	Upsert(ctx context.Context, collection string, items []Item) error
 	DeleteByFile(ctx context.Context, collection, filePath string) error

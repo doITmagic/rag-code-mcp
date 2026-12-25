@@ -20,7 +20,7 @@ graph LR
     ENG[engine: watch.go<br/>ForFile filter] --> REG
     IDX[index: index.go<br/>parser.Analyze per file] --> REG
     REG --> A[language analyzer<br/>golang / python / javascript /<br/>php / gdscript / web / docs]
-    A -->|all but docs| TS[ts.go<br/>pooled tree-sitter parsers]
+    A -->|all but golang and docs| TS[ts.go<br/>pooled tree-sitter parsers]
     A --> FIN[Finalize<br/>ID, QualifiedName, lines]
     FIN --> RES[index: resolve<br/>TargetID + Resolution]
     RES --> ST[store<br/>embeddings + metadata]
@@ -30,12 +30,13 @@ graph LR
 | Caller | What it uses |
 |--------|--------------|
 | [`internal/app`](../internal/app/README.md) | Blank-imports the analyzer packages. Each registers itself from `init()`, so a binary supports only the languages it imports. |
-| [`index`](../index/README.md) | Selects files with `ForFile`, parses them with `Analyze`, and resolves relations across the workspace. Calls `ReleaseParsers` after a full run. |
+| [`index`](../index/README.md) | Selects files with `ForFile`, parses them with `Analyze`, and resolves relations across the workspace. Calls `ReleaseParsers` before it embeds a batch and at the end of a run. |
 | [`engine`](../engine/README.md) | The watcher ignores a changed file when `ForFile` returns nil. |
 | [`store`](../store/README.md) | Stores `Symbol` values and looks them up by qualified-name suffix. |
 | [`tools`](../tools/README.md) | Parses files live for `rag_read_file_context` and for a search made before the index is ready. Compares the names in queries. |
 
-The package depends on
+Go files are parsed with `go/parser` of the standard library. For the other
+languages the package depends on
 [`gotreesitter`](https://github.com/odvcencio/gotreesitter), a tree-sitter
 runtime in pure Go with bundled grammars, so the build needs no CGO.
 
@@ -53,6 +54,7 @@ type File struct {
 	Root     string // workspace root (absolute), used to derive Module
 	Source   []byte
 	Language string // set by parser.Analyze from the chosen analyzer
+	Shared   *sync.Map // read once for many files, see below; may be nil
 }
 ```
 
@@ -61,6 +63,16 @@ indexer parses files in parallel. Per-file state belongs in a value created
 inside `Analyze`. A cache shared between files must have a key and be safe
 for concurrent use. Three exist: Go module lines, Python `__init__.py` import
 tables and JavaScript re-exports.
+
+`File.Shared` is for what many files need and one run should read once: the
+JavaScript analyzer keeps the packages of a monorepo there. The indexer makes one
+per run, so the next run sees an edited project file. With `nil` nothing is
+shared between calls.
+
+An analyzer may also implement `ProjectKeyer`. `ProjectKey` gives a value that
+changes when a project file changes what the analyzer takes from it, and the
+indexer then parses the files below it again. Only `javascript` has one, for the
+file that declares a monorepo.
 
 Two helpers matter when an analyzer reads a project file other than the one
 it was given:
@@ -175,8 +187,10 @@ type Relation struct {
 An analyzer sets `TargetQualifiedName` only from evidence in the file: its
 imports, its own declarations, `self` or `this`, or a type the code declares
 for a variable. When the receiver is unknown the field stays empty. A wrong
-target is worse than none, because the tools would report it as certain. Each
-language README lists what counts as evidence there.
+target is worse than none, because the tools would report it as certain. For some
+languages `rag_find_usages` looks for the type in other files when it is asked
+([receiver types](../tools/README.md#receiver-types)). Each language README lists
+what counts as evidence there.
 
 `Value` marks a name that may be a function passed as a value, such as
 `s.handler` in `mux.HandleFunc(p, s.handler)`. Only the Go analyzer sets it.
@@ -250,19 +264,51 @@ numbers below 1 and ends before the start, and computes the IDs.
 
 `ParseTree(grammar, src)` returns the tree and the `*gotreesitter.Language`
 that `Node.Type` needs. Parsers are pooled per grammar, so concurrent calls
-never share one. `ReleaseParsers()` drops the pools to give memory back.
+never share one.
+
+A tree takes from a hundred to a thousand times the size of its file, so memory
+is given back early:
+
+- An analyzer ends with `defer parser.ReleaseTree(tree)`, not `tree.Release()`.
+  No node of the tree may be used after that. Strings from `Text` are copies and
+  stay valid.
+- A file over 32 KiB gets a parser of its own, and the buffers of its tree are
+  dropped with it. The pools would otherwise keep them at the size of the
+  largest file.
+- `ReleaseParsers()` drops the pools and the decoded grammars, 2 to 5 MB each.
+  The next parse decodes its grammar again, in about 12 ms (i9-14900K).
+
+`ParseImported` does the same for a module that the analyzer of another file reads,
+for example to follow a re-export. The indexer limits the source it parses at once,
+but it does not know about these modules, so `ParseImported` parses one at a time.
+`MaxSource`, 1 MiB, is the largest file the index takes and the largest module read
+this way.
 
 The parse has limits, because error recovery on broken input can be quadratic:
 
-- After 3 seconds it fails with `parse stopped: timeout`. The file counts as
-  failed instead of being indexed as empty. The limit is not exact: 100 KB of `(`
-  in a `.js` file stopped only after 10.5 s (2026-12-24, Linux, i9-14900K).
-- At 128 MiB it stops and keeps the tree built so far, without an error.
+- After 3 seconds it fails with `parse stopped: timeout`, for a source over
+  256 KiB after 12 seconds. The file counts as failed instead of being indexed as
+  empty. The limit is not exact, because error recovery does not check it
+  everywhere: 100 KB of `(` in a `.js` file stopped only after 10.5 s, and a broken
+  `.js` file of 1 MB, 400 unclosed `(` before 37,000 functions, after 20 s
+  (2026-12-24, Linux, i9-14900K).
+- At 128 MiB (`ParseMemoryBudget`) the library parses again with an older engine,
+  which turns valid code into `ERROR` nodes and reports no early stop. Code of up
+  to 1 MiB and data of up to 256 KiB stay under the limit. A source with more than
+  400 KB of nothing but nested literals loses its declarations. The library counts
+  only part of what it allocates, so the heap can reach 0.4 GB. The server's memory
+  limit is twice this
+  ([`cmd/rag-code-mcp`](../cmd/rag-code-mcp/README.md#memory-limit)).
+- A code file over 256 KiB with brackets nested more than 10,000 deep is refused
+  before the parse, because recovery then runs on for minutes after the timeout.
+  The limit is not lower because brackets in strings count: a valid test of
+  149 KB with terminal escapes such as `\x1b[31m` reaches 2381.
 - A code file with syntax errors and brackets nested more than 1000 deep fails
   with `not parsed: syntax errors and brackets nested N deep`. Recovery would
   return a tree without the file's declarations. The count includes brackets
   in strings and comments, so the check applies only to a file that already
-  has errors. HTML is exempt.
+  has errors. HTML is exempt. The Go analyzer applies the same limit through
+  `CheckNesting`.
 
 A raw NUL byte is parsed as a space, with offsets unchanged. The lexer would
 otherwise end the file there, although NUL is valid in a JavaScript regex or
@@ -275,8 +321,9 @@ children that start at column 0. An indented one may be a method of a class
 the error swallowed, and it would come out with the wrong owner.
 
 `Swallowed` detects a file whose declarations disappeared into an `ERROR`
-node. The Go, Python, PHP and GDScript analyzers call it when they found no
-symbol, and JavaScript has its own version. The file then fails with `syntax
+node. The Python, PHP and GDScript analyzers call it when they found no
+symbol, and JavaScript has its own version. The Go analyzer has the same rule
+for its own parser. The file then fails with `syntax
 errors left no declaration`. A broken file that still yields some symbols keeps
 them, without an error.
 
@@ -290,15 +337,17 @@ nodes only, and `Lines` is 1-based.
 | `parser.go` | The symbol model, names and IDs, the registry, `RelModule`, `InRoot`, `Racy`. |
 | `ts.go` | The tree-sitter helpers and their limits. |
 
+`release_test.go` covers what stays in memory after a large file.
 `broken_test.go`, `literal_brackets_test.go` and `nesting_test.go` cover the
-nesting limit and broken files, through the real analyzers. `normalize_test.go`,
+nesting limit and broken files, through the real analyzers. `memory_budget_test.go`
+covers large sources. `normalize_test.go`,
 `finalize_test.go` and `finalize_collision_test.go` cover names and IDs.
 
 ## Sub-packages
 
 | Package | Covers | Approach |
 |---------|--------|----------|
-| [golang](golang/README.md) | Go, with HTTP routes | tree-sitter |
+| [golang](golang/README.md) | Go, with HTTP routes | `go/parser` |
 | [python](python/README.md) | Python and stubs | tree-sitter |
 | [javascript](javascript/README.md) | JS, TS, JSX, TSX, Vue components | tree-sitter |
 | [php](php/README.md) | PHP with Laravel routes and WordPress hooks, Blade | tree-sitter, line scanner for Blade |

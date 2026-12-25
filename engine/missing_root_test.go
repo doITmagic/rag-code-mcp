@@ -49,6 +49,8 @@ func TestMissingRootsAreForgotten(t *testing.T) {
 	assert.Equal(t, []string{old, recent, there}, roots, "a missing root keeps its index at first")
 	assert.FileExists(t, filepath.Join(index.Dir(old), "index.db"))
 	assert.Equal(t, 1, strings.Count(log.String(), "not on disk\""), "one line for every missing root: %s", log.String())
+	assert.Contains(t, log.String(), "roots not on disk and without an index directory, forgotten\" roots=["+neverIndexed)
+	assert.NotContains(t, log.String(), "deleted", "nothing was")
 
 	long := time.Now().Add(-forgetAfter - time.Hour)
 	require.NoError(t, os.Chtimes(missingMark(old), long, long))
@@ -59,6 +61,8 @@ func TestMissingRootsAreForgotten(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{recent, there}, roots)
 	assert.NoDirExists(t, index.Dir(old))
+	assert.Contains(t, log.String(), "roots not on disk for 30 days, forgotten, index directory deleted\" roots=["+old)
+	assert.NotContains(t, log.String(), "without an index")
 	assert.FileExists(t, filepath.Join(index.Dir(recent), "index.db"))
 	assert.NoFileExists(t, missingMark(recent), "back: the time starts again when it goes missing next")
 }

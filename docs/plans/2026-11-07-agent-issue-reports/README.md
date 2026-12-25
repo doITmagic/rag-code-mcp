@@ -2,7 +2,7 @@
 
 # Problem reports written with the user's AI agent
 
-Status: a proposal for v2.1. Nothing on this page is built yet.
+Status: a proposal for a later 2.x version. Nothing on this page is built yet.
 
 ## Why
 

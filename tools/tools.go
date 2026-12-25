@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
+	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/doITmagic/rag-code-mcp/v2/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -72,7 +74,7 @@ func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version s
 
 func (t *tools) register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."}, t.search)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included."}, t.findUsages)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. data.unresolved lists calls of that name whose receiver type is unknown: check them."}, t.findUsages)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function as a tree, up to depth 4."}, t.callHierarchy)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_list_package_exports", Description: "The exported symbols of a package or module, grouped by kind."}, t.listExports)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_read_file_context", Description: "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."}, t.readFile)
@@ -88,8 +90,26 @@ func reply(status, msg string, data any, w *engine.Workspace) (*mcp.CallToolResu
 	return answer(status, msg, data, w, true)
 }
 
+// freeAfter is how long after the last answer idleFree runs: not at each one,
+// an agent calls in bursts and the next parse decodes its grammar again.
+var freeAfter = 10 * time.Second // tests shorten it
+
+// idleFree hands back what the answers left behind (parsed trees, grammars,
+// the text of searched files): a server can stay idle for days, and every open
+// client window has one.
+var idleFree = func() *time.Timer {
+	t := time.AfterFunc(time.Hour, func() {
+		parser.ReleaseParsers()
+		runtime.GC() // the buffers of a sync.Pool outlive the one collection of FreeOSMemory
+		debug.FreeOSMemory()
+	})
+	t.Stop() // armed by the first answer
+	return t
+}()
+
 // answer is reply; partial says whether the answer depends on the index.
 func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*mcp.CallToolResult, any, error) {
+	idleFree.Reset(freeAfter)
 	r := Response{Status: status, Message: msg, Data: data}
 	if w != nil {
 		r.Index = indexInfo(w)
@@ -119,6 +139,7 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 
 // fail is a tool error: one actionable sentence, IsError set.
 func fail(msg string) (*mcp.CallToolResult, any, error) {
+	idleFree.Reset(freeAfter)
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}}, nil, nil
 }
 
@@ -348,7 +369,7 @@ func readLines(root, path string) []string {
 	if err != nil {
 		return nil
 	}
-	return strings.Split(string(data), "\n")
+	return strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n")
 }
 
 // capLines keeps the first n lines of s, each cut at maxLineBytes.

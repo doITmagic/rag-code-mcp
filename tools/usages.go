@@ -30,24 +30,26 @@ const (
 type Candidate struct {
 	ID            string `json:"id"`
 	QualifiedName string `json:"qualified_name"`
+	Name          string `json:"name,omitempty"` // shownName
 	Kind          string `json:"kind"`
 	FilePath      string `json:"file_path"`
 	StartLine     int    `json:"start_line"`
 }
 
 func toCandidate(s parser.Symbol) Candidate {
-	return Candidate{ID: s.ID, QualifiedName: s.QualifiedName, Kind: string(s.Kind), FilePath: s.FilePath, StartLine: s.StartLine}
+	return Candidate{ID: s.ID, QualifiedName: s.QualifiedName, Name: shownName(s), Kind: string(s.Kind), FilePath: s.FilePath, StartLine: s.StartLine}
 }
 
 // resolveSymbol finds the one symbol named by query. The result is nil with
-// a non-nil answer when there is none or several (ambiguous).
-func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath string, g *grepRun) (*parser.Symbol, *mcp.CallToolResult) {
+// a non-nil answer when there is none or several (ambiguous). The string is a
+// note for the message: which default-exported class has a member of this name too.
+func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath string, g *grepRun) (*parser.Symbol, string, *mcp.CallToolResult) {
 	var in store.Filter // the file narrows the lookup itself: a common name has more symbols than candidateLimit
 	if filePath != "" {
 		p, err := insideRoot(w.Root, filePath)
 		if err != nil {
 			res, _, _ := fail(err.Error())
-			return nil, res
+			return nil, "", res
 		}
 		in.FilePath = p
 	}
@@ -68,17 +70,17 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 	}
 	if err != nil {
 		res, _, _ := lookupErr(ctx, w, err)
-		return nil, res
+		return nil, "", res
 	}
 	if hits = live(w, hits); len(hits) == 0 {
 		data := map[string]any{}
 		msg := g.add(fmt.Sprintf("no indexed symbol named %q; try rag_search", query), data)
 		if len(data) == 0 {
 			res, _, _ := reply("ok", msg, nil, w)
-			return nil, res
+			return nil, "", res
 		}
 		res, _, _ := reply("ok", msg, data, w)
-		return nil, res
+		return nil, "", res
 	}
 	if p := in.FilePath; p != "" {
 		var same []store.Hit
@@ -89,7 +91,7 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 		}
 		if len(same) == 0 {
 			res, _, _ := reply("ok", fmt.Sprintf("no indexed symbol named %q in %s (%d elsewhere); fix file_path or drop it", query, p, len(hits)), nil, w)
-			return nil, res
+			return nil, "", res
 		}
 		hits = same
 	}
@@ -141,6 +143,24 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 			hits = equal
 		}
 	}
+	note := ""
+	if strings.Contains(parser.Normalize(query), ".") && len(hits) > 1 { // a symbol really named so beats the member of a default-exported class, which the answer mentions
+		var real, other []store.Hit
+		for _, h := range hits {
+			if parser.MatchQualified(h.Symbol.QualifiedName, query) {
+				real = append(real, h)
+			} else {
+				other = append(other, h)
+			}
+		}
+		if len(real) == 1 {
+			hits = real
+			note = fmt.Sprintf("%s in %s (a default export) has this name too: pass its file_path to select it", shownName(other[0].Symbol), other[0].Symbol.FilePath)
+			if n := len(other) - 1; n > 0 {
+				note = fmt.Sprintf("%s, and %d more", note, n)
+			}
+		}
+	}
 	if len(hits) > 1 {
 		cands := make([]Candidate, len(hits))
 		for i, h := range hits {
@@ -153,10 +173,10 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 			msg = fmt.Sprintf("%d symbols in %s share the qualified name %q: data.candidates lists each with its line; pass a candidate's id as symbol", len(hits), c.FilePath, c.QualifiedName)
 		}
 		res, _, _ := reply("ambiguous", msg, map[string]any{"candidates": cands}, w)
-		return nil, res
+		return nil, "", res
 	}
 	s := hits[0].Symbol
-	return &s, nil
+	return &s, note, nil
 }
 
 // twinKey groups twins: overload signatures, a get/set pair or a merged
@@ -202,15 +222,63 @@ func mergeTwins[T any](items []T, sym func(*T) *parser.Symbol) []T {
 	return kept
 }
 
+// declaredName is the qualified name s would have under its own name: a JS
+// default export is qualified "<module>.default", its members
+// "<module>.default.<member>", whatever the class is called.
+func declaredName(s parser.Symbol) string {
+	if s.QualifiedName == parser.Qualify(s.Module, "", "default") && s.Owner == "" ||
+		s.QualifiedName == parser.Qualify(s.Module, "default", s.Name) && s.Owner != "" {
+		return parser.Qualify(s.Module, s.Owner, s.Name)
+	}
+	return s.QualifiedName
+}
+
+// shownName is the name an answer adds to a qualified name that does not tell
+// it: "Store", or "Store.delete" for a member; "" when it does.
+func shownName(s parser.Symbol) string {
+	switch {
+	case declaredName(s) != s.QualifiedName:
+		return parser.Qualify("", s.Owner, s.Name)
+	case !strings.HasSuffix(s.QualifiedName, s.Name):
+		return s.Name
+	}
+	return ""
+}
+
 // byName lists the symbols whose qualified name ends with query and, for a
 // plain name, those named query: a JS default export is named after its
-// declaration but qualified as "<module>.default".
+// declaration but qualified as "<module>.default". For a qualified query those
+// whose declaredName ends with it follow (Store.delete).
 func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query string, limit int) ([]store.Hit, error) {
 	q := parser.Normalize(query)
 	f.QualifiedSuffix = q
 	hits, err := w.Scroll(ctx, f, limit)
-	if err != nil || strings.Contains(q, ".") {
-		return hits, err
+	if err != nil {
+		return nil, err
+	}
+	if i := strings.LastIndex(q, "."); i >= 0 {
+		member, class := f, f
+		member.QualifiedSuffix = "default." + q[i+1:]
+		class.QualifiedSuffix, class.Name = "default", q[i+1:]
+		limit += len(hits)
+		for _, f := range []store.Filter{member, class} {
+			for { // a member name (render) may be common: every page is looked at
+				page, err := w.Scroll(ctx, f, store.MaxScroll)
+				if err != nil {
+					return nil, err
+				}
+				for _, h := range page {
+					if len(hits) < limit && declaredName(h.Symbol) != h.Symbol.QualifiedName && parser.MatchQualified(declaredName(h.Symbol), q) {
+						hits = append(hits, h)
+					}
+				}
+				if len(page) < store.MaxScroll || len(hits) >= limit {
+					break
+				}
+				f.AfterID = page[len(page)-1].Symbol.ID
+			}
+		}
+		return hits, nil
 	}
 	f.QualifiedSuffix, f.Name = "", q
 	named, err := w.Scroll(ctx, f, limit)
@@ -241,13 +309,23 @@ type UsagesInput struct {
 
 // Usage is one reference to the symbol.
 type Usage struct {
-	Caller    string `json:"caller"` // qualified name of the referencing symbol
-	Kind      string `json:"kind"`   // relation kind: call, extends, implements, uses_type, imports
-	Line      int    `json:"line"`
-	Text      string `json:"text,omitempty"`
-	CallerDef int    `json:"caller_start_line"`
-	ByName    bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
-	Via       string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
+	Caller     string `json:"caller"`                // qualified name of the referencing symbol
+	CallerName string `json:"caller_name,omitempty"` // its shownName
+	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports
+	Line       int    `json:"line"`
+	Text       string `json:"text,omitempty"`
+	CallerDef  int    `json:"caller_start_line"`
+	ByName     bool   `json:"by_name,omitempty"`  // matched by name only: the receiver's type is unknown, check it
+	Via        string `json:"via,omitempty"`      // a call of this interface's method (qualified name), which the symbol implements
+	Inferred   bool   `json:"inferred,omitempty"` // the receiver's type was worked out from the source for this answer (receivers.go), no import proves it
+}
+
+// OpenCall is a call of the symbol's name whose receiver stays unknown.
+type OpenCall struct {
+	Caller   string `json:"caller"`
+	FilePath string `json:"file_path"`
+	Line     int    `json:"line"`
+	Text     string `json:"text,omitempty"`
 }
 
 // FileUsages groups the usages of one file.
@@ -269,7 +347,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	g := t.startGrep(ctx, w.Root, "", in.Symbol)
 	defer g.stop()
-	sym, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
+	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
 		return res, nil, nil
 	}
@@ -299,7 +377,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 					continue
 				}
 				guess := !exactRel(r, sym.QualifiedName)
-				usage(c, Usage{Caller: c.QualifiedName, Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
+				usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
 				if guess {
 					guessed++
 				}
@@ -311,7 +389,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	impls, dropped := keepWithin(impls, seen, in.Limit)
 	cut = cut || dropped
 	for _, c := range impls {
-		usage(c, Usage{Caller: c.QualifiedName, Kind: string(parser.RelImplements), Line: c.StartLine, CallerDef: c.StartLine})
+		usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(parser.RelImplements), Line: c.StartLine, CallerDef: c.StartLine})
 	}
 	callers, dropped = keepWithin(callers, seen, in.Limit)
 	cut = cut || dropped
@@ -334,17 +412,41 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		cut = cut || vcut || dropped
 		add(vc, &m, ownerQN(&m), targets(&m))
 	}
-	n := len(seen)
 	viaCount = total - viaCount
+	ps, many, err := unresolved(ctx, w, sym)
+	if err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	r := newReceivers(ctx, w)
+	inferred, open := r.classify(sym, ps)
+	if err := ctx.Err(); err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	found := 0
+	for _, p := range inferred {
+		if _, dropped := keepWithin([]parser.Symbol{p.caller}, seen, in.Limit); dropped {
+			cut = true
+			continue
+		}
+		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, Inferred: true})
+		found++
+	}
+	n := len(seen)
 	files := make([]FileUsages, 0, len(byFile))
 	for _, g := range byFile {
 		sort.Slice(g.Usages, func(i, j int) bool { return g.Usages[i].Line < g.Usages[j].Line })
 		files = append(files, *g)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].FilePath < files[j].FilePath })
-	ambiguous := ambiguousByName(ctx, w, sym)
+	ambiguous := len(open)
 	data := map[string]any{"symbol": toCandidate(*sym), "files": files, "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
+	if ambiguous > 0 {
+		data["unresolved"] = r.nearest(sym, open)
+	}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
+	if note != "" {
+		msg += "; " + note
+	}
 	switch {
 	case cut && n == in.Limit && in.Limit < store.MaxScroll-1:
 		msg += fmt.Sprintf("; only the first %d referencing symbols: raise limit for the rest", in.Limit)
@@ -365,8 +467,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if guessed > 0 {
 		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by_name", guessed)
 	}
+	if found > 0 {
+		msg += fmt.Sprintf("; %d worked out from the receiver's type in the source, marked inferred", found)
+	}
 	if ambiguous > 0 {
-		msg += fmt.Sprintf("; %d more relations name %q but could not be resolved to one symbol", ambiguous, sym.Name)
+		msg += fmt.Sprintf("; %d more relations name %q but could not be resolved to one symbol: check them, data.unresolved lists %d", ambiguous, sym.Name, min(ambiguous, maxOpen))
+	}
+	if many {
+		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest was not looked at: grep the name", maxPending)
 	}
 	if total == 0 { // nothing in the index: show where the text has the name
 		msg = g.add(msg, data)
@@ -925,52 +1033,6 @@ func referrers(ctx context.Context, w *engine.Workspace, sym *parser.Symbol, lim
 	}
 }
 
-// ambiguousByName counts the relations of the symbol's language that name it
-// but were left unresolved because several symbols share the name; 0 on a
-// store error. For a JavaScript browser global it also counts the html
-// inline handlers that call that name.
-// Those naming its qualified name (its twins too) are already listed as
-// usages; those naming another indexed symbol's qualified name are that
-// symbol's.
-func ambiguousByName(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) int {
-	hits, err := w.Scroll(ctx, store.Filter{TargetNames: []string{sym.Name}}, store.MaxScroll)
-	if err != nil {
-		return 0
-	}
-	known := map[string]bool{} // qualified name -> some indexed symbol has it
-	n := 0
-	for _, h := range hits {
-		// An html inline handler (onclick="f()") looks f up among the JavaScript browser globals.
-		handler := h.Symbol.Language == "html" && sym.Language == "javascript" && sym.Metadata["global"] == "true"
-		if h.Symbol.Language != sym.Language && !handler { // otherwise the index looks a name up in its own language only
-			continue
-		}
-		for _, r := range h.Symbol.Relations {
-			qn := r.TargetQualifiedName
-			if r.TargetName != sym.Name || r.Resolution != parser.ResolutionAmbiguous || qn == sym.QualifiedName {
-				continue
-			}
-			if handler {
-				if qn == "window."+sym.Name {
-					n++
-				}
-				continue
-			}
-			if _, ok := known[qn]; !ok && qn != "" {
-				some, err := w.Scroll(ctx, store.Filter{QualifiedName: qn}, 1)
-				if err != nil {
-					return 0
-				}
-				known[qn] = len(live(w, some)) > 0
-			}
-			if !known[qn] {
-				n++
-			}
-		}
-	}
-	return n
-}
-
 // exactRel says whether r links to the symbol qualified qn by its qualified
 // name: it names qn itself (build-tagged variants), or the index matched its
 // qualified name. A relation bound by the name alone is a guess (by_name).
@@ -1007,8 +1069,9 @@ type HierarchyInput struct {
 // Node is one symbol in the hierarchy tree.
 type Node struct {
 	Candidate
-	ByName   bool    `json:"by_name,omitempty"` // linked by name only: the receiver's type is unknown, check it
-	Via      string  `json:"via,omitempty"`     // calls this interface's method (qualified name), which the parent implements
+	ByName   bool    `json:"by_name,omitempty"`  // linked by name only: the receiver's type is unknown, check it
+	Via      string  `json:"via,omitempty"`      // calls this interface's method (qualified name), which the parent implements
+	Inferred bool    `json:"inferred,omitempty"` // linked by the receiver's type as the source shows it, as in rag_find_usages
 	Children []*Node `json:"children,omitempty"`
 }
 
@@ -1017,6 +1080,8 @@ type walker struct {
 	visited map[string]bool
 	nodes   int
 	cut     bool // a node's callers were cut at candidateLimit
+	open    int  // calls of the asked symbol's name left open
+	recv    *receivers
 	err     error
 }
 
@@ -1041,17 +1106,20 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 	g := t.startGrep(ctx, w.Root, "", in.Symbol)
 	defer g.stop()
-	sym, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
+	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
 		return res, nil, nil
 	}
 	data := map[string]any{"symbol": toCandidate(*sym), "direction": in.Direction, "depth": in.Depth}
 	var msg []string
+	if note != "" {
+		msg = append(msg, note)
+	}
 	for _, dir := range []string{"incoming", "outgoing"} {
 		if in.Direction != "both" && in.Direction != dir {
 			continue
 		}
-		wk := &walker{w: w, visited: map[string]bool{sym.ID: true}, nodes: 1}
+		wk := &walker{w: w, visited: map[string]bool{sym.ID: true}, nodes: 1, recv: newReceivers(ctx, w)}
 		root := &Node{Candidate: toCandidate(*sym)}
 		wk.walk(ctx, root, *sym, dir == "incoming", in.Depth)
 		if wk.err != nil {
@@ -1065,6 +1133,9 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.cut {
 			msg = append(msg, fmt.Sprintf("some %s nodes list only their first %d callers", dir, candidateLimit))
 			data[dir+"_truncated"] = true
+		}
+		if wk.open > 0 {
+			msg = append(msg, fmt.Sprintf("%d more calls name %q on a receiver of unknown type: rag_find_usages lists them", wk.open, sym.Name))
 		}
 	}
 	return reply("ok", strings.Join(msg, "; "), data, w)
@@ -1085,12 +1156,12 @@ func (wk *walker) walk(ctx context.Context, root *Node, sym parser.Symbol, incom
 		if it.depth == 0 {
 			continue
 		}
-		next, exact, via := wk.next(ctx, it.sym, incoming)
+		next, exact, via, inferred := wk.next(ctx, it.sym, incoming, it.n == root)
 		for _, s := range next {
 			if wk.nodes >= maxNodes {
 				break
 			}
-			child := &Node{Candidate: toCandidate(s), ByName: !exact[twinOf(&s)], Via: via[twinOf(&s)]}
+			child := &Node{Candidate: toCandidate(s), ByName: !exact[twinOf(&s)] && !inferred[twinOf(&s)], Via: via[twinOf(&s)], Inferred: !exact[twinOf(&s)] && inferred[twinOf(&s)]}
 			it.n.Children = append(it.n.Children, child)
 			wk.nodes++
 			if wk.visited[s.ID] {
@@ -1105,9 +1176,11 @@ func (wk *walker) walk(ctx context.Context, root *Node, sym parser.Symbol, incom
 // next lists sym's neighbours, sorted, twins merged: the symbols referring
 // to it (incoming) or the resolved targets of its own relations (outgoing),
 // which of them are linked by a qualified name, and which only call an
-// interface's method sym implements (via, as in rag_find_usages).
-func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([]parser.Symbol, map[twinKey]bool, map[twinKey]string) {
+// interface's method sym implements (via, as in rag_find_usages), and which
+// the source links (inferred).
+func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bool) ([]parser.Symbol, map[twinKey]bool, map[twinKey]string, map[twinKey]bool) {
 	var next []parser.Symbol
+	inferred := map[twinKey]bool{}
 	exact := map[twinKey]bool{} // linked by at least one relation naming a qualified name
 	via := map[twinKey]string{}
 	if incoming {
@@ -1118,7 +1191,7 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 			callers, cut, err := referrers(ctx, wk.w, &m, candidateLimit)
 			if err != nil {
 				wk.err = err
-				return nil, nil, nil
+				return nil, nil, nil, nil
 			}
 			callers, dropped := keepWithin(callers, seen, candidateLimit)
 			wk.cut = wk.cut || cut || dropped
@@ -1139,11 +1212,45 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 		tags, _, err := vueTags(ctx, wk.w, &sym, candidateLimit) // by name: never marked exact
 		if err != nil {
 			wk.err = err
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
 		tags, dropped := keepWithin(tags, seen, candidateLimit)
 		wk.cut = wk.cut || dropped
 		next = append(next, tags...)
+		ps, _, err := unresolved(ctx, wk.w, &sym)
+		if err != nil {
+			wk.err = err
+			return nil, nil, nil, nil
+		}
+		yes, open := wk.recv.classify(&sym, ps)
+		if wk.err = ctx.Err(); wk.err != nil {
+			return nil, nil, nil, nil
+		}
+		if root {
+			wk.open = len(open)
+		}
+		listed := map[string]bool{} // a function may hold hundreds of these calls
+		for _, s := range next {
+			listed[s.ID] = true
+		}
+		for _, p := range yes {
+			if !listed[p.caller.ID] {
+				kept, dropped := keepWithin([]parser.Symbol{p.caller}, seen, candidateLimit)
+				if wk.cut = wk.cut || dropped; dropped {
+					continue
+				}
+				listed[p.caller.ID] = true
+				next = append(next, kept...)
+			}
+			k := twinOf(&p.caller)
+			inferred[k] = true
+			if p.via == "" {
+				direct[k] = true
+				delete(via, k)
+			} else if !direct[k] {
+				via[k] = p.via
+			}
+		}
 	} else {
 		// An ambiguous call naming a qualified name (build-tagged variants
 		// of one function) lists every variant, as incoming does.
@@ -1175,7 +1282,7 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 			}
 			if err != nil {
 				wk.err = err
-				return nil, nil, nil
+				return nil, nil, nil, nil
 			}
 			for _, h := range live(wk.w, hits) {
 				// As the index resolves: code never calls across languages.
@@ -1190,5 +1297,5 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming bool) ([
 	}
 	next = mergeTwins(next, func(s *parser.Symbol) *parser.Symbol { return s })
 	sort.Slice(next, func(i, j int) bool { return next[i].QualifiedName < next[j].QualifiedName })
-	return next, exact, via
+	return next, exact, via, inferred
 }

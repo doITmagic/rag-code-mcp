@@ -43,7 +43,7 @@ func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	c := newCtx(f, lang)
 	c.reexp = map[string]map[string]string{}
 	root := tree.RootNode()
@@ -652,7 +652,7 @@ func (c *fileCtx) reexports(pkg string) map[string]string {
 	for _, d := range dirs {
 		path := filepath.Join(d, filepath.Join(strings.Split(pkg, ".")...), "__init__.py")
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 || !parser.InRoot(c.root, path) { // a symlinked directory may lead out of the root
+		if err != nil || !info.Mode().IsRegular() || info.Size() > parser.MaxSource || !parser.InRoot(c.root, path) { // a symlinked directory may lead out of the root
 			continue
 		}
 		m = initTable(c.root, path, info)
@@ -688,13 +688,13 @@ func initTable(root, path string, info os.FileInfo) map[string]string {
 	if err != nil {
 		return nil
 	}
-	tree, lang, err := parser.ParseTree("python", src)
+	tree, lang, err := parser.ParseImported("python", src)
 	if err != nil {
 		return nil
 	}
 	ic := newCtx(parser.File{Path: path, Root: root, Source: src}, lang)
 	ic.scan(tree.RootNode())
-	tree.Release()
+	parser.ReleaseTree(tree)
 	if !parser.Racy(info.ModTime(), at) {
 		initCache.Store(key, initEntry{info.ModTime(), info.Size(), ic.imports})
 	}

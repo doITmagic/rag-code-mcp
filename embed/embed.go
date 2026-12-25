@@ -23,8 +23,10 @@ type noFetchWait struct{}
 // that needs only a query vector passes it: when the runtime or the model is
 // being downloaded, which takes minutes, the call starts that download if none
 // runs and returns at once with ErrFetching, instead of blocking. A model that
-// is loading, which takes seconds, is still waited for. Calls without the mark,
-// such as an index run, wait through the download.
+// is loading, which takes seconds, is still waited for. The mark also says that
+// the call is a search: it may be answered by the server of another process.
+// Calls without the mark, such as an index run, wait through the download and
+// always use the server of this process.
 func WithoutFetchWait(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noFetchWait{}, true)
 }

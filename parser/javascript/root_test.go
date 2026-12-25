@@ -1,8 +1,11 @@
 package javascript
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,4 +114,32 @@ func TestBarrelRacyRewriteSeen(t *testing.T) {
 	assert.Equal(t, "impl.aaa", callTarget(t, ws, "app.ts", call, "app.run"))
 	write("export { bbb as pub } from './impl';\n")
 	assert.Equal(t, "impl.bbb", callTarget(t, ws, "app.ts", call, "app.run"))
+}
+
+// A module over the size the index takes is a bundle: it is not parsed for its
+// re-exports, one just under it is.
+func TestHugeBarrelNotRead(t *testing.T) {
+	ws := t.TempDir()
+	call := "import { pub } from './barrel';\nexport function run() { pub(); }\n"
+	src := "export { aaa as pub } from './impl';\n"
+	for size, want := range map[int]string{parser.MaxSource + 1: "barrel.pub", parser.MaxSource: "impl.aaa"} {
+		pad := "/*" + strings.Repeat("x", size-len(src)-4) + "*/"
+		require.NoError(t, os.WriteFile(filepath.Join(ws, "barrel.ts"), []byte(src+pad), 0o644))
+		assert.Equal(t, want, callTarget(t, ws, "app.ts", call, "app.run"), size)
+	}
+}
+
+// A module whose parse fails (here the nesting limit, on a slow computer the
+// timeout) leaves its importers with the plain target, and the log says so.
+func TestBarrelNotParsedIsLogged(t *testing.T) {
+	var log bytes.Buffer
+	old := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(old) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "barrel.js"), []byte("export { aaa as pub } from './impl';\n"+strings.Repeat("(", 1100)), 0o644))
+	call := "import { pub } from './barrel';\nexport function run() { pub(); }\n"
+	assert.Equal(t, "barrel.pub", callTarget(t, ws, "app.js", call, "app.run"))
+	assert.Contains(t, log.String(), "barrel.js")
+	assert.Contains(t, log.String(), "not parsed")
 }

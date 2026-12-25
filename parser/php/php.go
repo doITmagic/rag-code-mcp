@@ -29,7 +29,7 @@ func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	c := &collector{src: f.Source, lang: lang, names: map[uint32]string{}}
 	c.resetImports()
 	c.walkTop(tree.RootNode())

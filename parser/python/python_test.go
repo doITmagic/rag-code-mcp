@@ -3,6 +3,7 @@ package python
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -346,6 +347,19 @@ def v():
     dev.x()
 `)
 	assert.Equal(t, map[string]string{"find": "src.mypkg.user.User.find", "x": "mypkg.dev.x"}, targets(byQN(syms)["src.mypkg.api.v"], parser.RelCall))
+}
+
+// An __init__.py over the size the index takes is not parsed for its imports,
+// one just under it is.
+func TestHugeInitNotRead(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg"), 0o755))
+	src := "from .user import User\n#"
+	for size, want := range map[int]string{parser.MaxSource + 1: "pkg.User.find", parser.MaxSource: "pkg.user.User.find"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "pkg", "__init__.py"), []byte(src+strings.Repeat("x", size-len(src))), 0o644))
+		syms := analyze(t, filepath.Join(root, "api.py"), root, "from pkg import User\n\ndef v():\n    User.find()\n")
+		assert.Equal(t, want, targets(byQN(syms)["api.v"], parser.RelCall)["find"], size)
+	}
 }
 
 // An __init__.py reached through a symlinked directory that leads out of the

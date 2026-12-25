@@ -25,6 +25,8 @@ Besides the file it analyzes, the package looks at other files of the workspace:
   nearest `package.json`, to resolve [aliases](#aliases). This happens once per
   script, at its first specifier that is not a relative or `/` path. The result
   is not cached between files.
+- It reads the `package.json` files of a [monorepo](#packages-of-a-monorepo). This
+  happens once per index run, through `parser.File.Shared`.
 - It parses the modules a file imports from, to follow [re-exports](#re-exports).
   These parses are cached for the whole process.
 
@@ -47,7 +49,7 @@ graph TD
     B --> T[template symbol named<br/>after the component]
     B --> S
     V -->|no| S[scanScript]
-    S --> P[ParseTree]
+    S --> P[parse: ParseTree, once more<br/>for valid code it refuses]
     P --> U{syntax errors and more than<br/>256 brackets still open at the end?}
     U -->|yes| X[error: no symbols]
     U -->|no| C[Pass 1 scan: imports, require,<br/>top-level names, export lists]
@@ -59,6 +61,21 @@ graph TD
 Pass 1 collects the imports, the top-level names and the exports. Pass 2 emits
 the symbols. Two passes are needed because a call may name something declared
 further down.
+
+### Valid code the grammars refuse
+
+When the grammar refuses a file, `parse` looks for the valid forms below and
+parses once more with them rewritten. A file is refused when its tree has errors
+or a bare `expression` at the top level, which is all the `javascript` grammar
+leaves of `@(x()) class A {}`. The rewrite keeps the length, so lines and offsets
+stay, and names and `Content` still come from the real source. The second tree
+is used only when it is not refused.
+
+| In the source | Read as | Why |
+|---------------|---------|-----|
+| `@(task(function* () {...}).drop()) save;` | `@_(task(...).drop()) save;` | The `javascript` grammar refuses every `@(...)` on a class member, the other two refuse a call chain inside it. |
+| `@(x()) class A {}` at column 0, in a file read with the `javascript` grammar | `@(x());class A {}` | That grammar loses a class on the line of its `@(...)`. The class then starts after the decorator, as when it stands on the next line. |
+| `t<.5?.5:1` | `t<.5?_5:1` | The lexer reads `?.` as optional chaining. A name, unlike `? 5`, can go on as in `?.5.toFixed(1)`. |
 
 ### Broken files
 
@@ -140,8 +157,9 @@ know. The analyzer tries each ancestor of the importing file, nearest first:
 `webui/components/chat/store.js` importing `/js/api.js` gets `webui/js/api` when
 `webui/js/api.js` exists.
 
-Package names (`react`, `@scope/pkg`), and `/` or aliased specifiers whose file
-was not found, are kept as written. They are never read from the workspace. If
+Names of packages outside the workspace (`react`), and `/`, aliased or
+[monorepo](#packages-of-a-monorepo) specifiers whose file was not found, are kept
+as written. They are never read from the workspace. If
 the workspace root has a file with the package's name, the package's module
 becomes `node_modules/<specifier>`, so that the two do not share qualified
 names.
@@ -167,6 +185,35 @@ exists. Two sources are tried in this order.
 | `~/`, `@/` | `app/`, `src/`, the project directory |
 | `~~/`, `@@/` | the project directory |
 | `#shared/` | `shared/` |
+
+### Packages of a monorepo
+
+A bare specifier that no alias explains may name a package of the workspace
+(`packages.go`). `import { distance } from '@acme/common'` then maps to the source
+of `packages/common`, and is followed through its re-exports.
+
+The packages are those of the nearest directory, from the importing file up to the
+root, that has a `pnpm-workspace.yaml` with `packages` or a `package.json` with
+`workspaces`. A file that lists no globs, only settings such as yarn's `nohoist`,
+declares no workspace. Each directory the globs match, and the declaring directory
+itself, counts when it has a `package.json` with a `name`. A nested workspace does
+not see the packages of the one around it. The names of Node's own modules
+(`util`, `fs/promises`) are never packages of the workspace.
+
+The entry points of a `package.json` mostly name build output, which is not
+indexed. The first of these whose source file exists is taken:
+
+1. The targets of the matching `exports` key, in the order they are written and
+   under any condition but `test`. For the bare name, then those of `source`,
+   `types`, `module` and `main`. For a subpath, `pkg/sub`, then the file `sub`. A
+   target in `dist`, `build`, `lib`, `out`, `es`, `esm` or `cjs` stands for the same
+   path in `src`.
+2. For the bare name, `src/index` when it is a `.ts` or `.tsx` file: the target is
+   then compiled from it.
+3. A target in `lib`, `out`, `es`, `esm` or `cjs` itself.
+4. For the bare name `src/index`, then `index`; the other way round when no field
+   names an entry point. For a subpath `src/sub`.
+5. A declaration file.
 
 ### Re-exports
 
@@ -195,11 +242,16 @@ Limits of the search:
 - When nothing declares the name, the target stays `<module>.<name>`. A named
   re-export whose source cannot be read still maps to that source.
 - Cycles are safe. The search for one name stops after 4096 modules.
-- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 4 MiB are read. The
-  file itself may not be a symlink.
+- Only regular `.ts .tsx .js .mjs .cjs .jsx` files up to 1 MiB
+  (`parser.MaxSource`) are read. The file itself may not be a symlink. They are
+  parsed one at a time (`parser.ParseImported`).
+- A module that cannot be parsed (the timeout, the nesting limit) is treated as
+  one that declares nothing, and the log gets a warning: `imported module not
+  parsed, its re-exports are not followed`.
 - The cache is keyed by root and path and checked against mtime and size. A file
   read within 2 seconds of its mtime is not cached (`parser.Racy`), because a
-  second write could leave the mtime unchanged.
+  second write could leave the mtime unchanged. It is also read again when the
+  packages of its monorepo changed.
 
 ## Symbols extracted
 
@@ -213,6 +265,7 @@ Limits of the search:
 | `class A`, `abstract class A`, `enum E` | `class` | |
 | Class methods, accessors, abstract signatures | `method` | the class |
 | Class fields that hold a function | `method` | the class |
+| `@(task(function* () {...}).drop()) save;` in a file [parsed twice](#valid-code-the-grammars-refuse) | `method` named `save`; the function is its body | the class |
 | `interface I` | `interface` | |
 | `type T = ...` | `type` | |
 | `export default {...}`, `export default defineComponent({...})` | `method` for each method and function-valued key, also inside `methods`, `computed` and `watch` | the component |
@@ -226,8 +279,9 @@ declares, that declaration becomes exported and no second symbol is made.
 [Browser globals](#browser-globals) have one exception.
 
 - Importers know a default export only as `default`, so the declaration is
-  qualified `<module>.default` whatever its local name. An anonymous one is also
-  named `default`.
+  qualified `<module>.default` whatever its local name, and its members
+  `<module>.default.<member>`. `Name` and `Owner` keep the local name, by which the
+  [tools](../../tools/README.md) find it. An anonymous one is also named `default`.
 - The component name is the file stem in PascalCase, for `.js` and `.ts` files too.
 - `Exported` is true for `export` declarations and for names in `export { }`,
   `module.exports = ...`, `exports.x = name` and `window.x = name`. Methods
@@ -299,6 +353,9 @@ Types are read in parameters, return types and function bodies, in generic
 arguments of calls (`useState<Plant[]>`), in the annotations of top-level
 variables, and in the bodies of interfaces and type aliases.
 
+In a file [parsed twice](#valid-code-the-grammars-refuse), the calls inside a
+`@(...)` decorator belong to the method that follows it.
+
 Calls in nested callbacks count toward the enclosing top-level function or
 method. Calls in a top-level initializer (`const at = useTime(x)`) belong to
 that constant. The values of an object literal are not walked, because its
@@ -357,7 +414,9 @@ components (`<router-view>`) and of Nuxt auto-imports.
   function.
 - Types in class field annotations, type parameter constraints
   (`<X extends T>`) and the type arguments of `extends Base<T>`.
-- A function passed as a value (`computed(getDefault)`), and decorators.
+- A function passed as a value (`computed(getDefault)`), and decorators,
+  except `@(...)` in a file parsed twice. `@task(function* () {...}) save;` gives
+  neither a symbol for `save` nor the calls in the function.
 - `super.m()` is recorded with an empty target. It is not resolved to the base
   class.
 
@@ -379,6 +438,16 @@ components (`<router-view>`) and of Nuxt auto-imports.
 - The module of `types.d.ts` is `types.d`, while `import './types'` names
   `types`. The [index](../../index/README.md) links the two for top-level names,
   not for the members of a class.
+- In the globs of a workspace, `{a,b}` is not expanded, and hidden, symlinked,
+  `node_modules`, `vendor`, `target`, `build` and `dist` directories are not
+  entered. The globs of one workspace read at most 20,000 directories, and those
+  with `!` as many again. `.gitignore` is not applied here, so ignored directories
+  count. Packages past the limit are not resolved.
+- A package whose entry has another name in the source than in the build
+  (`dist/index.js` from `src/main.ts`) resolves only when a field names the source.
+  When the source has another `src/index.ts`, imports resolve to that one.
+- `imports` of a `package.json` (`#internal`) and a package that imports itself
+  outside a monorepo are not resolved.
 - Package `extends` (`@tsconfig/node20`), an inherited `baseUrl` and the
   `references` of a tsconfig are not followed.
 - Editing a barrel, or an object literal whose members are re-exported, does not
@@ -398,6 +467,13 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 ### Broken and very large files
 
+- A `@(...)` decorator on a class member is not rewritten when no space or tab
+  is before it, as at column 0.
+- In a `.js` file, a class at column 0 with two `@(...)` on its own line,
+  `@(x()) @(y()) class A {}`, is lost without an error. With the class on the
+  next line it is found.
+- A file with a `@(...)` decorator and a syntax error elsewhere keeps the first
+  parse, with its losses.
 - A broken file that keeps at least one symbol is indexed without an error, and
   the damaged declarations are missing. `class A { b() { if (x { } }` followed
   by a complete `function z() {}` gives only `z`.
@@ -405,8 +481,9 @@ components (`<router-view>`) and of Nuxt auto-imports.
   as open.
 - The parse time of the `javascript` grammar grows faster than the number of
   top-level statements. On 2026-12-24, on an i9-14900K, 20,000 declarations took
-  1.7 s and 30,000 hit the 3 s parse timeout, which makes the file count as
-  failed. The `typescript` grammar parsed 40,000 in 0.4 s.
+  2.6 s and 40,000, a file of 838 KiB, took 11.8 s. The timeout for a file of that
+  size is 12 s, and one that reaches it counts as failed. The `typescript` grammar
+  parsed 40,000 in 0.4 s.
 
 ### `window` assignments
 
@@ -417,20 +494,23 @@ components (`<router-view>`) and of Nuxt auto-imports.
 
 | File | Contents |
 |------|----------|
-| `javascript.go` | The analyzer: grammar choice, the bracket check, Vue blocks and templates, wrappers, the two passes, specifier and name resolution. |
+| `javascript.go` | The analyzer: grammar choice, the second parse, the bracket check, Vue blocks and templates, wrappers, the two passes, specifier and name resolution. |
 | `barrel.go` | Re-exports: reads an imported module with pass 1 only and maps a name to the module that declares it. |
 | `alias.go` | Aliases: finds and reads the config, applies `paths` and the conventions. |
+| `packages.go` | Packages of a monorepo: reads the workspace globs and the `package.json` files, maps a package name to its source. |
 
 ### Tests
 
 | File | Covers |
 |------|--------|
 | `javascript_test.go` | Imports, exports, TypeScript, Vue scripts, aliases, re-exports |
+| `packages_test.go` | Packages of a monorepo |
 | `vue_template_test.go` | Relations of a Vue `<template>` |
+| `decorator_test.go` | Parenthesised decorators on members and classes, `?.` before a digit |
 | `browser_test.go` | Classic scripts, wrappers, `window.f` |
 | `zz_verify_test.go` | Mixed cases: JSX, CommonJS, `defineComponent`, broken input, concurrency |
 | `nul_test.go` | A raw NUL byte in the source |
-| `root_test.go` | Config and module files outside the root are not read; a barrel rewritten within its mtime tick is seen |
+| `root_test.go` | Config and module files outside the root are not read; a barrel rewritten within its mtime tick is seen, one that is not parsed is logged |
 | `fifo_unix_test.go` | A `tsconfig.json` that is a FIFO is not read (Linux only) |
 
 ## Testing

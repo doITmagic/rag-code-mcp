@@ -79,6 +79,11 @@ If any step before the last fails, `target` is not touched. Each HTTP request of
 `Install` has a timeout of 5 minutes and reads at most 256 MiB. `Latest` uses
 the client it is given, so the caller sets the timeout there.
 
+Without a token GitHub answers 60 API requests an hour from one internet
+address, which many computers may share. When a server answers 403 or 429
+because of such a limit, the error says so and gives the time to try again, from
+`Retry-After` or `X-RateLimit-Reset`. Any other status is reported as it is.
+
 ## Automatic update
 
 With `auto_update` on, the server looks for a newer release in the background
@@ -95,6 +100,11 @@ An update does not restart anything. The servers already running keep the old
 version until their MCP client restarts them. In the meantime `Replaced` is true
 in each of them, and `tools` adds `RestartNote` to the answers, so that the agent
 asks the user to reconnect.
+
+Restart all AI clients after an update from v2.0.1 or older. An old server that
+stays open can take over the file watcher from a new one that closes, and it
+drops the source files over 256 KiB, which it does not index. The next new server
+puts them back, but has to embed them again.
 
 The keys `auto_update` and `update_source` are described in
 [config](../config/README.md). The first one controls only this automatic

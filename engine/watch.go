@@ -303,6 +303,10 @@ func (wt *watcher) handle(ev fsnotify.Event) {
 	gone := ev.Has(fsnotify.Remove | fsnotify.Rename)
 	if rel == "." {
 		if gone {
+			// First, because a root that comes back gets a new watcher, which
+			// takes the same lock and watches the same paths.
+			wt.Stop()
+			wt.forget() // a renamed root keeps its watches under the new name
 			wt.ws.e.mu.Lock()
 			wt.ws.lastErr = errors.New("engine: workspace root was removed or renamed; watcher stopped")
 			wt.ws.gone = true
@@ -310,8 +314,6 @@ func (wt *watcher) handle(ev fsnotify.Event) {
 				wt.ws.watch = nil
 			}
 			wt.ws.e.mu.Unlock()
-			wt.Stop()
-			wt.forget() // a renamed root keeps its watches under the new name
 		}
 		return
 	}

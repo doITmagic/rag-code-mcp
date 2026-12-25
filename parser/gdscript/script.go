@@ -31,7 +31,7 @@ func script(f parser.File) ([]parser.Symbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	c := &scriptCtx{src: f.Source, lang: lang, module: module(f), proj: project(f)}
 	root := tree.RootNode()
 

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -58,8 +59,8 @@ const (
 	// the longest run one token can span, so a text over it cannot fit the
 	// model anyway. A symbol under it goes whole and the model decides: the
 	// embedder cuts a text the server refuses, by the token count the server
-	// reports. Walk skips files over 256 KiB, so the bound only bites for an
-	// embed_max_tokens below 4096.
+	// reports. Walk skips files over 1 MiB, so with the default limit the
+	// bound only bites for a symbol over 512 KiB.
 	embedMaxBytesPerToken = 64
 	lookupBatch           = 500 // values per lookup: ids, qualified names or names
 )
@@ -134,10 +135,12 @@ type run struct {
 	named        map[string][]string // ids of the name pass, which callers are resolved against
 	prev         Status              // the status of the last run, before this one wrote its own
 	touched      bool                // the run deleted or upserted points
+	shared       sync.Map            // parser.File.Shared of this run
 	embedBytes   int                 // the byte cap of an embed text
 	vanished     []string            // files parse found deleted since the scan
 	lastProgress time.Time
 	lastSave     time.Time
+	lastFree     time.Time // of the memory given back while embedding
 }
 
 // Run indexes one root and returns the final status. The returned error is
@@ -168,11 +171,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	if r.Files != nil {
 		r.status.Refused = r.prev.Refused
 	}
-	defer func() {
-		if r.Files == nil {
-			parser.ReleaseParsers()
-		}
-	}()
+	defer parser.ReleaseParsers()
 
 	r.state, err = LoadState(root)
 	if err != nil {
@@ -348,7 +347,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	// Pass 1 keeps only the names of every symbol, all that staleReferrers
 	// and the resolve index need; pass 2 parses again batch by batch, so the
 	// memory of a run does not grow with the size of the workspace.
-	files := names(r.parse(ctx, changed))
+	files := r.parse(ctx, changed, names)
 	for _, f := range r.vanished { // deleted since the scan (a checkout, a rebase): gone, not failed
 		gone = append(gone, f)
 		goneIDs = append(goneIDs, r.state.Files[f].IDs...)
@@ -389,7 +388,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 			live = append(live, f)
 		}
 		r.status.Total += len(live)
-		files = append(files, names(r.parse(ctx, live))...)
+		files = append(files, r.parse(ctx, live, names)...)
 		for _, f := range r.vanished {
 			if err := purge(f); err != nil {
 				return r.finish(ctx, err)
@@ -403,8 +402,9 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	r.status.Phase = "embedding"
 	idx := newNameIndex(files)
 	r.named = make(map[string][]string, len(files))
-	for _, p := range files {
+	for i, p := range files {
 		r.named[p.path] = symIDs(p)
+		files[i].syms = nil // the index has the names: not held while the run embeds
 	}
 	for len(files) > 0 {
 		n, size := 0, int64(0)
@@ -417,7 +417,7 @@ func Run(ctx context.Context, o Options) (Status, error) {
 			paths[i] = files[i].path
 		}
 		files = files[n:]
-		batch := r.parse(ctx, paths)
+		batch := r.parse(ctx, paths, nil)
 		if ctx.Err() != nil {
 			return r.finish(ctx, ctx.Err())
 		}
@@ -428,6 +428,10 @@ func Run(ctx context.Context, o Options) (Status, error) {
 		}
 		r.resolve(ctx, idx, batch)
 		r.touched = true
+		// Embedding a batch takes minutes to hours on a weak computer, parsing it
+		// seconds: what the parsers hold goes back to the system in between.
+		parser.ReleaseParsers()
+		r.lastFree = time.Time{}
 		if err := r.embedUpsert(ctx, batch); err != nil {
 			return r.finish(ctx, err)
 		}
@@ -435,7 +439,13 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	if _, now, _ := gitHead(ctx, root); now != head {
 		return r.finish(ctx, ErrHeadChanged)
 	}
-	return r.finish(ctx, nil)
+	st, err := r.finish(ctx, nil)
+	// After the status says done, so a shutdown during it does not leave a run to
+	// repeat; under index.lock, so no other run waits for the write lock.
+	if err := o.Store.Shrink(ctx, o.Collection); err != nil && ctx.Err() == nil {
+		o.Log.Warn("index: cannot give free disk space back, a later run tries again", "root", root, "err", err)
+	}
+	return st, err
 }
 
 // fail ends a run that never got far enough to own the status file.
@@ -562,7 +572,7 @@ func (r *run) scan(ctx context.Context) (changed, gone []string, err error) {
 			return ok && e.ModTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Hash == ""
 		}
 		projects := map[string]string{}
-		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(p) }); err != nil {
+		if files, err = walk(r.root, r.Exclude, unchanged, func(p string) { projects[p] = projectKey(r.root, p, &r.shared) }); err != nil {
 			return nil, nil, err
 		}
 		r.projectsChanged(projects)
@@ -701,8 +711,9 @@ func (r *run) abs(f string) string {
 
 // parse analyzes files on parseWorkers workers, with at most parseBudget
 // source bytes being parsed at once, and returns the results in the input
-// order, minus the files that failed (counted in Failed).
-func (r *run) parse(ctx context.Context, files []string) []parsed {
+// order, minus the files that failed (counted in Failed). keep, when not nil,
+// trims the symbols of each file as soon as it is parsed.
+func (r *run) parse(ctx context.Context, files []string, keep func([]parser.Symbol)) []parsed {
 	budget := semaphore.NewWeighted(parseBudget)
 	jobs := make(chan string)
 	results := make(chan parsed)
@@ -712,7 +723,11 @@ func (r *run) parse(ctx context.Context, files []string) []parsed {
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				results <- parseOne(r.root, f, budget)
+				p := parseOne(r.root, f, &r.shared, budget)
+				if keep != nil {
+					keep(p.syms)
+				}
+				results <- p
 			}
 		}()
 	}
@@ -755,7 +770,7 @@ func (r *run) parse(ctx context.Context, files []string) []parsed {
 	return out
 }
 
-func parseOne(root, path string, budget *semaphore.Weighted) (p parsed) {
+func parseOne(root, path string, shared *sync.Map, budget *semaphore.Weighted) (p parsed) {
 	p.path = path
 	defer func() {
 		if v := recover(); v != nil {
@@ -772,7 +787,7 @@ func parseOne(root, path string, budget *semaphore.Weighted) (p parsed) {
 		p.err = fmt.Errorf("%s is no longer a regular file", path)
 		return p
 	}
-	if p.info.Size() > maxFileSize {
+	if p.info.Size() > sizeCap(path) {
 		return p // grew past the cap since the walk: indexed as empty
 	}
 	at := clock()
@@ -788,7 +803,7 @@ func parseOne(root, path string, budget *semaphore.Weighted) (p parsed) {
 	w := min(max(int64(len(src)), 1), parseBudget)
 	_ = budget.Acquire(context.Background(), w)
 	defer budget.Release(w)
-	p.syms, p.err = parser.Analyze(parser.File{Path: path, Root: root, Source: src})
+	p.syms, p.err = parser.Analyze(parser.File{Path: path, Root: root, Source: src, Shared: shared})
 	return p
 }
 
@@ -1094,40 +1109,69 @@ func basesOf(s parser.Symbol) string {
 // names drops everything but the names (and kind, module, owner) of each
 // symbol, its place, plus a class's bases: what staleReferrers and
 // newNameIndex read.
-func names(files []parsed) []parsed {
-	for i := range files {
-		for j, s := range files[i].syms {
-			n := parser.Symbol{ID: s.ID, QualifiedName: s.QualifiedName, Name: s.Name, Language: s.Language, Kind: s.Kind, Module: s.Module, Owner: s.Owner,
-				FilePath: s.FilePath, StartLine: s.StartLine, EndLine: s.EndLine, Metadata: s.Metadata}
-			if s.Kind == parser.KindClass || s.Kind == parser.KindInterface {
-				for _, r := range s.Relations {
-					if (r.TargetQualifiedName != "" || r.TargetName != "") && (r.Kind == parser.RelExtends || r.Kind == parser.RelImplements || r.Kind == parser.RelUsesType) {
-						n.Relations = append(n.Relations, parser.Relation{Kind: r.Kind, TargetName: r.TargetName, TargetQualifiedName: r.TargetQualifiedName})
-					}
+func names(syms []parser.Symbol) {
+	for i, s := range syms {
+		n := parser.Symbol{ID: s.ID, QualifiedName: s.QualifiedName, Name: s.Name, Language: s.Language, Kind: s.Kind, Module: s.Module, Owner: s.Owner,
+			FilePath: s.FilePath, StartLine: s.StartLine, EndLine: s.EndLine, Metadata: s.Metadata}
+		if s.Kind == parser.KindClass || s.Kind == parser.KindInterface {
+			for _, r := range s.Relations {
+				if (r.TargetQualifiedName != "" || r.TargetName != "") && (r.Kind == parser.RelExtends || r.Kind == parser.RelImplements || r.Kind == parser.RelUsesType) {
+					n.Relations = append(n.Relations, parser.Relation{Kind: r.Kind, TargetName: r.TargetName, TargetQualifiedName: r.TargetQualifiedName})
 				}
 			}
-			files[i].syms[j] = n
 		}
+		syms[i] = n
 	}
-	return files
 }
 
-// nameIndex maps the names of every symbol of the run to their ids.
+// nameIndex maps the names of every symbol of the run to their ids. It lives
+// as long as the run embeds, minutes to hours on a weak computer, so the large
+// tables are sorted slices: a map of slices takes three times the memory.
 type nameIndex struct {
-	byQN      map[string][]string
-	bySuffix  map[string][]string    // every dot-boundary suffix of a qualified name
-	byName    map[[2]string][]string // language, name: a call never crosses languages
+	byQN      postings
+	bySuffix  postings               // every dot-boundary suffix of a qualified name
+	byName    postings               // of every language: a call never crosses languages, see named
 	byModule  map[string][]string    // top-level classes per module
-	byModName map[[2]string][]string // module, name of top-level symbols
-	lang      map[string]string      // symbol id -> language
-	kind      map[string]parser.Kind // symbol id -> kind, for fit
-	place     map[string]place       // symbol id -> where it is, for twins
-	global    map[string]bool        // symbol id -> a browser global an inline html handler reaches (metadata global)
-	iface     map[string]bool        // symbol id -> a Go interface's method (metadata interface), never matched by name alone
+	byModName map[[2]string][]string // module, name of top-level JavaScript symbols
+	sym       map[string]node        // symbol id -> what resolve asks about it, store hits included
 	routes    map[string][]string    // Laravel route name (metadata name) -> route ids of the run, for route('x')
-	route     map[string]string      // route id -> its Laravel route name, store hits included
+	route     map[string]string      // route id of a store hit -> its Laravel route name
 	bases     map[string][]string    // class id -> what it extends, implements or uses (traits): qualified name, else bare name
 	changed   map[string]bool        // files of the run: their stored points are stale
+}
+
+// postings are the ids of the symbols of each key, sorted by key.
+type postings []struct{ key, id string }
+
+func (p *postings) add(key, id string) {
+	*p = append(*p, struct{ key, id string }{key, id})
+}
+
+// sort keeps the ids of one key in the order they were added.
+func (p postings) sort() {
+	slices.SortStableFunc(p, func(a, b struct{ key, id string }) int { return strings.Compare(a.key, b.key) })
+}
+
+func (p postings) get(key string) []string {
+	i := sort.Search(len(p), func(i int) bool { return p[i].key >= key })
+	var ids []string
+	for ; i < len(p) && p[i].key == key; i++ {
+		ids = append(ids, p[i].id)
+	}
+	return ids
+}
+
+// node is what the resolver needs to know of a symbol.
+type node struct {
+	place  // where it is, for twins
+	lang   string
+	kind   parser.Kind // for fit
+	global bool        // a browser global an inline html handler reaches (metadata global)
+	iface  bool        // a Go interface's method (metadata interface), never matched by name alone
+}
+
+func nodeOf(s parser.Symbol) node {
+	return node{placeOf(s), s.Language, s.Kind, s.Metadata["global"] == "true", s.Metadata["interface"] == "true"}
 }
 
 // topClass reports a top-level class of its module; a GDScript inner class has
@@ -1164,36 +1208,43 @@ func (idx nameIndex) addBases(s parser.Symbol) {
 }
 
 func newNameIndex(files []parsed) nameIndex {
-	idx := nameIndex{byQN: map[string][]string{}, bySuffix: map[string][]string{}, byName: map[[2]string][]string{}, byModule: map[string][]string{},
-		byModName: map[[2]string][]string{}, lang: map[string]string{}, kind: map[string]parser.Kind{}, place: map[string]place{}, global: map[string]bool{}, iface: map[string]bool{}, routes: map[string][]string{}, route: map[string]string{}, bases: map[string][]string{}, changed: make(map[string]bool, len(files))}
+	n, suffixes := 0, 0
+	for i := range files {
+		n += len(files[i].syms)
+	}
+	idx := nameIndex{byQN: make(postings, 0, n), byName: make(postings, 0, n), byModule: map[string][]string{}, byModName: map[[2]string][]string{},
+		sym: make(map[string]node, n), routes: map[string][]string{}, route: map[string]string{}, bases: map[string][]string{}, changed: make(map[string]bool, len(files))}
 	for i := range files {
 		idx.changed[files[i].path] = true
 		for _, s := range files[i].syms {
-			qn := parser.Normalize(s.QualifiedName)
-			idx.lang[s.ID] = s.Language
-			idx.kind[s.ID] = s.Kind
-			idx.place[s.ID] = placeOf(s)
-			idx.global[s.ID] = s.Metadata["global"] == "true"
-			idx.iface[s.ID] = s.Metadata["interface"] == "true"
+			nd := nodeOf(s)
+			idx.sym[s.ID] = nd
 			if n := s.Metadata["name"]; s.Kind == parser.KindRoute && n != "" {
 				idx.routes[n] = append(idx.routes[n], s.ID)
 			}
 			idx.addBases(s)
-			idx.byQN[qn] = append(idx.byQN[qn], s.ID)
-			for j := 0; j < len(qn); j++ {
-				if j == 0 || qn[j-1] == '.' {
-					idx.bySuffix[qn[j:]] = append(idx.bySuffix[qn[j:]], s.ID)
-				}
-			}
-			idx.byName[[2]string{s.Language, s.Name}] = append(idx.byName[[2]string{s.Language, s.Name}], s.ID)
+			idx.byQN.add(nd.qn, s.ID)
+			suffixes += 1 + strings.Count(nd.qn, ".")
+			idx.byName.add(s.Name, s.ID)
 			if topClass(s) {
 				idx.byModule[s.Module] = append(idx.byModule[s.Module], s.ID)
 			}
-			if s.Owner == "" {
+			if s.Owner == "" && s.Language == "javascript" {
 				idx.byModName[[2]string{s.Module, s.Name}] = append(idx.byModName[[2]string{s.Module, s.Name}], s.ID)
 			}
 		}
 	}
+	idx.bySuffix = make(postings, 0, suffixes)
+	for _, p := range idx.byQN {
+		for j := 0; j < len(p.key); j++ {
+			if j == 0 || p.key[j-1] == '.' {
+				idx.bySuffix.add(p.key[j:], p.id)
+			}
+		}
+	}
+	idx.byQN.sort()
+	idx.bySuffix.sort()
+	idx.byName.sort()
 	return idx
 }
 
@@ -1201,7 +1252,6 @@ func newNameIndex(files []parsed) nameIndex {
 // when the store already holds the rest of the workspace, store lookups for
 // the targets the run does not define.
 func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
-	byQN, bySuffix, byName, byModule, langOf, kindOf, changed := idx.byQN, idx.bySuffix, idx.byName, idx.byModule, idx.lang, idx.kind, idx.changed
 	// No lookup cap: a target left unresolved here stays so until its caller
 	// file changes. One store error stops the lookups for the run.
 	failed := false
@@ -1234,13 +1284,9 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		var ids []string
 		for _, h := range hits {
 			// Points of files in this run are stale until their upsert.
-			if !changed[h.Symbol.FilePath] && match(h.Symbol) {
+			if !idx.changed[h.Symbol.FilePath] && match(h.Symbol) {
 				ids = append(ids, h.Symbol.ID)
-				langOf[h.Symbol.ID] = h.Symbol.Language
-				kindOf[h.Symbol.ID] = h.Symbol.Kind
-				idx.place[h.Symbol.ID] = placeOf(h.Symbol)
-				idx.global[h.Symbol.ID] = h.Symbol.Metadata["global"] == "true"
-				idx.iface[h.Symbol.ID] = h.Symbol.Metadata["interface"] == "true"
+				idx.sym[h.Symbol.ID] = nodeOf(h.Symbol)
 				idx.route[h.Symbol.ID] = h.Symbol.Metadata["name"]
 				if _, ok := idx.bases[h.Symbol.ID]; !ok { // an unchanged owner's bases, as a full run has them
 					idx.addBases(h.Symbol)
@@ -1255,7 +1301,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 	keep := func(lang string, ids []string) []string {
 		out := make([]string, 0, len(ids))
 		for _, id := range ids {
-			if lang == "docs" || lang == "html" || langOf[id] == lang {
+			if lang == "docs" || lang == "html" || idx.sym[id].lang == lang {
 				out = append(out, id)
 			}
 		}
@@ -1267,18 +1313,18 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		best := map[place]string{}
 		out := ids[:0:0]
 		for _, id := range ids {
-			p := idx.place[id]
+			p := idx.sym[id].place
 			k := place{file: p.file, qn: p.qn, fn: p.fn}
 			b, ok := best[k]
 			if !ok {
 				out = append(out, id)
 			}
-			if q := idx.place[b]; !ok || p.end-p.start > q.end-q.start || p.end-p.start == q.end-q.start && (p.start < q.start || p.start == q.start && id < b) {
+			if q := idx.sym[b].place; !ok || p.end-p.start > q.end-q.start || p.end-p.start == q.end-q.start && (p.start < q.start || p.start == q.start && id < b) {
 				best[k] = id
 			}
 		}
 		for i, id := range out {
-			p := idx.place[id]
+			p := idx.sym[id].place
 			out[i] = best[place{file: p.file, qn: p.qn, fn: p.fn}]
 		}
 		return out
@@ -1294,7 +1340,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 	}
 	exact := func(lang, tqn string) []string {
 		key := parser.Normalize(tqn)
-		return lookup(lang, byQN[key], "q:"+key, store.Filter{QualifiedName: tqn}, func(s parser.Symbol) bool {
+		return lookup(lang, idx.byQN.get(key), "q:"+key, store.Filter{QualifiedName: tqn}, func(s parser.Symbol) bool {
 			return parser.Normalize(s.QualifiedName) == key
 		})
 	}
@@ -1317,8 +1363,8 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 	suffix := func(lang, tqn string) []string {
 		key := parser.Normalize(tqn)
 		var run []string
-		for _, id := range bySuffix[key] {
-			if rootCut(lang, idx.place[id].qn, key) {
+		for _, id := range idx.bySuffix.get(key) {
+			if rootCut(lang, idx.sym[id].qn, key) {
 				run = append(run, id)
 			}
 		}
@@ -1335,13 +1381,14 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		return suffix(lang, tqn)
 	}
 	named := func(lang, name string) []string {
-		ids := byName[[2]string{lang, name}]
+		ids := slices.DeleteFunc(idx.byName.get(name), func(id string) bool { return idx.sym[id].lang != lang })
 		// Two candidates of the run are ambiguous without the store, unless fit
 		// may drop them (variables, for a call; a Go interface's methods): then a
 		// stored function decides.
 		callable := func(ids []string) []string {
 			return collapse(slices.DeleteFunc(slices.Clone(ids), func(id string) bool {
-				return kindOf[id] == parser.KindVariable || kindOf[id] == parser.KindConstant || idx.iface[id]
+				n := idx.sym[id]
+				return n.kind == parser.KindVariable || n.kind == parser.KindConstant || n.iface
 			}))
 		}
 		if len(callable(ids)) < 2 {
@@ -1373,20 +1420,20 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 		// var holding a function in another file (a build-tagged variant) stays
 		callable := map[[2]string]bool{}
 		for _, id := range ids {
-			if p := idx.place[id]; p.fn {
+			if p := idx.sym[id]; p.fn {
 				callable[[2]string{p.file, p.qn}] = true
 			}
 		}
 		out := ids[:0:0]
 		for _, id := range ids {
-			if nameOnly && idx.iface[id] {
+			if nameOnly && idx.sym[id].iface {
 				continue
 			}
-			switch kindOf[id] {
+			switch idx.sym[id].kind {
 			case parser.KindTemplate, parser.KindScene, parser.KindChunk, parser.KindRoute, parser.KindHook:
 				continue
 			case parser.KindVariable, parser.KindConstant:
-				if p := idx.place[id]; rk == parser.RelCall && (nameOnly || callable[[2]string{p.file, p.qn}]) {
+				if p := idx.sym[id]; rk == parser.RelCall && (nameOnly || callable[[2]string{p.file, p.qn}]) {
 					continue
 				}
 			}
@@ -1411,7 +1458,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 					// is a global (top level of a classic script, or window.f),
 					// never a method, a function of an ES module, nor a symbol
 					// whose qualified name is window.f (a module called window).
-					ids, nameOnly = slices.DeleteFunc(slices.Clone(named("javascript", name)), func(id string) bool { return !idx.global[id] }), true
+					ids, nameOnly = slices.DeleteFunc(slices.Clone(named("javascript", name)), func(id string) bool { return !idx.sym[id].global }), true
 				} else if name, ok := strings.CutPrefix(rel.TargetQualifiedName, "route:"); ok && lang == "php" {
 					// route('x') in PHP or Blade names the Laravel route whose
 					// name (metadata name) is x; its qualified name is its URI.
@@ -1451,7 +1498,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 					// script name a whole script: its one top-level class,
 					// whatever that class is called.
 					if len(ids) == 0 && (rel.Kind == parser.RelExtends || rel.Kind == parser.RelUsesType && lang == "gdscript") {
-						ids = lookup(lang, byModule[tqn], "m:"+tqn, store.Filter{Module: tqn, Kinds: []parser.Kind{parser.KindClass}}, func(s parser.Symbol) bool {
+						ids = lookup(lang, idx.byModule[tqn], "m:"+tqn, store.Filter{Module: tqn, Kinds: []parser.Kind{parser.KindClass}}, func(s parser.Symbol) bool {
 							return s.Module == tqn && topClass(s)
 						})
 					}
@@ -1511,7 +1558,7 @@ func (r *run) resolve(ctx context.Context, idx nameIndex, files []parsed) {
 				// A value use (a Go handler passed, assigned, returned) counts
 				// only as an exact link to a function or method: anything else
 				// read a variable, constant or field, or is unknown.
-				if k := kindOf[rel.TargetID]; rel.Value && (rel.Resolution != parser.ResolutionExact || k != parser.KindFunction && k != parser.KindMethod) {
+				if k := idx.sym[rel.TargetID].kind; rel.Value && (rel.Resolution != parser.ResolutionExact || k != parser.KindFunction && k != parser.KindMethod) {
 					rel.TargetID = ""
 				}
 			}
@@ -1587,6 +1634,12 @@ func (r *run) embedUpsert(ctx context.Context, files []parsed) error {
 			}
 		}
 		if len(texts) > 0 {
+			// The runtime alone keeps the garbage of the parsing, then that of
+			// every reply, for as long as the slow embedding goes on.
+			if time.Since(r.lastFree) > 10*time.Second {
+				debug.FreeOSMemory()
+				r.lastFree = time.Now()
+			}
 			fresh, err := r.embed(ctx, texts)
 			if err != nil {
 				return err

@@ -26,6 +26,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/uninstall"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
+	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -205,11 +206,18 @@ func sameFile(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(fa, fb)
 }
 
-// setMemoryLimit caps the heap at 1 GiB unless GOMEMLIMIT is set: parallel
-// tree-sitter parsing otherwise left 1.3-5 GB RSS for minutes during indexing.
+// setMemoryLimit keeps garbage from piling up on a computer with little
+// memory: a collection at half the live heap instead of all of it, and a soft
+// limit, near which it collects more often. The limit is twice what one parse
+// may hold: with less, collecting takes half the CPU while a large file is
+// parsed, and on a slow processor that parse runs into its timeout. GOGC and
+// GOMEMLIMIT win.
 func setMemoryLimit() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(1 << 30)
+		debug.SetMemoryLimit(2 * parser.ParseMemoryBudget)
 	}
 }
 

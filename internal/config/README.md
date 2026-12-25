@@ -48,8 +48,8 @@ of an older RagCode still loads, but a mistyped key goes unnoticed too.
 | `embed_model` | empty | Absolute path of your own `.gguf` model, instead of the downloaded one. See [below](#embed_model). |
 | `llama_server` | empty | Absolute path of your own `llama-server` binary, instead of the downloaded one. |
 | `embed_threads` | a third of the logical CPUs, at least 2 | CPU threads for the model. `0` lets llama.cpp choose, which means every performance core. |
-| `embed_max_tokens` | `8192` | How much of one symbol the model reads, from `256` to `32768` tokens. See [below](#embed_max_tokens). |
-| `embed_idle_stop` | `30m` | How long the model stays loaded after the last use. At least `1m`, or `0` for never stopping. |
+| `embed_max_tokens` | `2048` in a new `config.yaml`; `8192` when the file does not have the key | How much of one symbol the model reads, from `256` to `32768` tokens. See [below](#embed_max_tokens). |
+| `embed_idle_stop` | `30m` | How long the model stays loaded after the last use, [also by another session](../../embed/README.md#one-server-for-several-processes). At most 2 minutes [after an index run that read long texts](../../embed/README.md#idle-stop). At least `1m`, or `0` for never stopping. |
 | `embed_warm_start` | `false` | Load the model in the background at start. It downloads nothing, and needs twice `min_free_memory_mb` of free memory. |
 | `min_free_memory_mb` | `750` | Free memory needed to load the model. See [below](#min_free_memory_mb). |
 | `log_level` | `info` | `debug`, `info`, `warn` or `error`. |
@@ -99,18 +99,27 @@ RagCode or put the old file back.
 
 ### `embed_max_tokens`
 
-One token is about 3 to 4 bytes of code, so the default covers a function,
-class or section of roughly 24 KB. A longer symbol is found by its first part
-only. Its stored content stays complete.
+One token is about 3 to 4 bytes of code, so 2048 tokens cover a function, class
+or section of roughly 6 KB. A longer symbol is found by its first part only. Its
+stored content stays complete, and a search for a name or a text still finds it.
+
+In 13 projects with 187,000 symbols, 1.2% were longer than 6 KB. A search that
+describes something deep inside such a symbol rarely finds it at any limit: it
+was among the first 10 results in 8% of the cases with 8192 tokens, 7% with 4096
+and 5% with 2048. In exchange, one symbol keeps a laptop processor busy for about
+10 seconds instead of a minute, during which a search has to wait, and the
+embedding server stays under 0.7 GB instead of 1.5 GB.
+
+v2.0.0 and v2.0.1 wrote `8192` into `config.yaml`. That value stays, and so does
+the index made with it.
 
 The built-in model takes at most 8192 tokens, so a higher value is refused
 unless `embed_model` is set. With your own model, use its context length. A
 higher value is harmless for the result, but each long symbol then costs an
 extra refused request.
 
-A lower value makes long symbols faster to index and lowers the peak memory of
-the embedding server, which matters on a CPU. The
-[embed README](../../embed/README.md#speed-on-one-machine) has measurements.
+The [embed README](../../embed/README.md#speed-on-one-machine) has more
+measurements.
 
 Changing the value re-embeds each workspace on its next index run.
 

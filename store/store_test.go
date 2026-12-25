@@ -39,6 +39,8 @@ func storeContract(t *testing.T, s Store) {
 	n, err := count(ctx, s, col, Filter{})
 	require.NoError(t, err)
 	assert.Equal(t, 3, n)
+	require.NoError(t, s.Shrink(ctx, col))
+	assert.ErrorIs(t, s.Shrink(ctx, col+"-none"), ErrNotFound)
 
 	tests := []struct {
 		name string

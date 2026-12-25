@@ -554,7 +554,7 @@ func TestIndexWorkspace(t *testing.T) {
 	assert.FileExists(t, filepath.Join(v.root, ".ragcode", ".gitignore"))
 	w, err := v.e.Workspace(v.root)
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running }, 10*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running && !s.Queued }, 10*time.Second, 20*time.Millisecond)
 	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Foo"})
 	assert.Equal(t, "ok", r.Status)
 
@@ -565,9 +565,10 @@ func TestIndexWorkspace(t *testing.T) {
 	r, _ = v.call(t, "rag_index_workspace", map[string]any{"workspace_root": v.root})
 	data(t, r, &plan)
 	assert.Empty(t, plan.Full)
-	// The run that call queued saves the state when it ends: wait for it, or it
-	// would overwrite the older Format written below.
-	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running }, 10*time.Second, 20*time.Millisecond)
+	// The run that call queued saves the state when it ends: wait for it, also
+	// while it is only queued and the status is still that of the run before, or
+	// it would overwrite the older Format written below.
+	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running && !s.Queued }, 10*time.Second, 20*time.Millisecond)
 	st, err := index.LoadState(v.root)
 	require.NoError(t, err)
 	st.Format = index.Format - 1
@@ -578,7 +579,7 @@ func TestIndexWorkspace(t *testing.T) {
 	assert.Contains(t, plan.Full, "every file is re-indexed")
 	// The same for an index embedded up to another token limit, once the run
 	// that call queued has saved its state.
-	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running }, 10*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { s := w.Status(); return s.Phase == "done" && !s.Running && !s.Queued }, 10*time.Second, 20*time.Millisecond)
 	plan.Full = ""
 	st.Format, st.EmbedTokens = index.Format, 500
 	require.NoError(t, st.Save())

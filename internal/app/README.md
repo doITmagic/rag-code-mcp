@@ -46,7 +46,7 @@ Everything is in `app.go`.
 | `Version` | Reported as it is, in `initialize` and `rag_server_info`. |
 | `Log` | Logs are discarded. |
 | `Store` | One SQLite index per workspace, under `$RAGCODE_HOME/index`. |
-| `Embedder` | A `llama-server` run by this process, set up from the `embed_*` keys, `llama_server` and `min_free_memory_mb`. |
+| `Embedder` | A `llama-server` run by this process, or by another one for searches, set up from the `embed_*` keys, `llama_server` and `min_free_memory_mb`. |
 
 `embed_idle_stop: 0` means "never stop", but the zero value of
 `embed.Llama.IdleStop` means "the default". `New` therefore turns 0 into

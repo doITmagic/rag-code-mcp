@@ -533,7 +533,7 @@ func TestVerifyRound3Big(t *testing.T) {
 	} {
 		start := time.Now()
 		syms, err := analyzer{}.Analyze(parser.File{Path: tc.path, Root: "/ws", Source: []byte(tc.src)})
-		assert.Less(t, time.Since(start), 5*time.Second, name)
+		assert.Less(t, time.Since(start), 20*time.Second, name) // 1.5 s with -race on a desktop, 5 s on a macOS runner; quadratic takes over 100 s
 		if err == nil {
 			assert.NotEmpty(t, syms, name)
 		}

@@ -1,6 +1,6 @@
 {
   "name": "ragcode",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Local semantic code intelligence over MCP: semantic and exact search, usages, call hierarchy, package exports and file context. Indexes Go, PHP (and Blade), Python, JavaScript/TypeScript (and Vue), GDScript, HTML with Go templates, and Markdown/JSON/YAML/TOML docs into an embedded SQLite index per workspace; embeddings from a small model that RagCode runs itself (llama.cpp), with no Docker or Ollama.",
   "homepage": "https://github.com/doITmagic/rag-code-mcp",
   "license": "MIT",
@@ -28,7 +28,7 @@
     },
     {
       "name": "rag_find_usages",
-      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included."
+      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. data.unresolved lists calls of that name whose receiver type is unknown: check them."
     },
     {
       "name": "rag_call_hierarchy",

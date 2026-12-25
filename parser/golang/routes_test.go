@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/stretchr/testify/assert"
@@ -860,6 +862,22 @@ func f5(g *gin.RouterGroup) { g.GET("/five", h) }
 func rec(g *gin.RouterGroup) { g.GET("/rec", h); rec(g.Group("/again")) }
 `
 	assert.Equal(t, []string{"gin GET web.f5./a/b/c/d/e/five -> web.h", "gin GET web.rec./rec -> web.h"}, routeList(t, "web/a.go", src))
+}
+
+// Group is a method of a group in gin and one that keeps the prefix in chi: a
+// receiver that is no router is resolved once for both, or the time doubles with
+// each call of the chain.
+func TestGroupChainOnNoRouter(t *testing.T) {
+	src := "package web\n\nimport (\n\t\"github.com/gin-gonic/gin\"\n\t\"github.com/go-chi/chi/v5\"\n)\n\n" +
+		"func R(q *X) { q" + strings.Repeat(".Group(p)", 60) + ".GET(\"/a\", h) }\n"
+	done := make(chan []string, 1)
+	go func() { done <- routeList(t, "web/a.go", src) }()
+	select {
+	case got := <-done:
+		assert.Empty(t, got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("still following the chain after 10 s")
+	}
 }
 
 // A local that is no router hides the top-level router of its name.

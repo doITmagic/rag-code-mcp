@@ -101,7 +101,12 @@ func TestWatcherRootRemoved(t *testing.T) {
 	defer e.Close()
 	w, err := e.Workspace(root)
 	require.NoError(t, err)
+	wt := w.watch
+	wt.mu.Lock() // Stop waits for it
 	require.NoError(t, os.RemoveAll(root))
+	assert.Never(t, func() bool { return w.Status().LastError != "" }, 300*time.Millisecond, 10*time.Millisecond,
+		"a root that comes back must not be watched again while the old watcher still has to remove its watches")
+	wt.mu.Unlock()
 	require.Eventually(t, func() bool { return w.Status().LastError != "" }, 2*time.Second, 10*time.Millisecond)
 	assert.Contains(t, w.Status().LastError, "removed")
 }
@@ -195,8 +200,8 @@ func TestWatcherRestartRetried(t *testing.T) {
 }
 
 // Only a full walk applies ignore rules to files already indexed (or newly
-// eligible) and compares the project files: an edit of a .gitignore, a go.mod
-// or a tsconfig.json, at any depth, queues one.
+// eligible) and compares the project files: an edit of a .gitignore, a go.mod,
+// a tsconfig.json or a package.json, at any depth, queues one.
 func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.WatchEnabled = true
@@ -209,7 +214,7 @@ func TestWatcherGitignoreQueuesFullRun(t *testing.T) {
 	w, err := e.Workspace(root)
 	require.NoError(t, err)
 	require.NotNil(t, w.watch)
-	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore"), "go.mod", filepath.Join("sub", "tsconfig.json")} {
+	for _, p := range []string{".gitignore", filepath.Join("sub", ".gitignore"), "go.mod", filepath.Join("sub", "tsconfig.json"), filepath.Join("sub", "package.json"), "pnpm-workspace.yaml"} {
 		n := len(rec.snapshot())
 		writeFile(t, filepath.Join(root, p), "local.json\n")
 		require.Eventually(t, func() bool {

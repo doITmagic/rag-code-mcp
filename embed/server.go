@@ -90,7 +90,10 @@ func (l *Llama) lock(ctx context.Context) error {
 	}
 }
 
-var errFetching = fmt.Errorf("%w: %w", ErrUnavailable, ErrFetching)
+var (
+	errFetching = fmt.Errorf("%w: %w", ErrUnavailable, ErrFetching)
+	errClosed   = fmt.Errorf("%w: the embedder is closed", ErrUnavailable)
+)
 
 // lockUnlessFetching is lock for a call that must not wait for a download:
 // the lock is held by the call that waits for it, so this gives up with
@@ -127,6 +130,9 @@ func (l *Llama) setState(state, err string) {
 // the caller as a user until release. A warm-up (warm) never downloads and
 // leaves no failure in Status.
 func (l *Llama) acquire(ctx context.Context, warm bool) (*server, error) {
+	if l.bg.Err() != nil { // else the lock below may lose to the cancel of bg
+		return nil, errClosed
+	}
 	// Close ends the wait too: a call may wait for a model load up to
 	// loadCeiling, and Close needs the lock this call holds while it waits.
 	ctx, cancel := context.WithCancel(ctx)
@@ -141,7 +147,7 @@ func (l *Llama) acquire(ctx context.Context, warm bool) (*server, error) {
 	}
 	defer func() { <-l.sem }()
 	if l.closed {
-		return nil, fmt.Errorf("%w: the embedder is closed", ErrUnavailable)
+		return nil, errClosed
 	}
 	if l.srv != nil && l.srv.exited() {
 		l.drop()

@@ -81,9 +81,11 @@ func TestNewDefaultsStartNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	a.Close(ctx)
-	_, err = em.Embed(context.Background(), []string{"x"})
-	require.ErrorIs(t, err, embed.ErrUnavailable)
-	assert.Contains(t, err.Error(), "closed", "Close closes the embedder")
+	for range 1000 { // every call says so, not most of them
+		_, err = em.Embed(context.Background(), []string{"x"})
+		require.ErrorIs(t, err, embed.ErrUnavailable)
+		require.ErrorContains(t, err, "closed", "Close closes the embedder")
+	}
 }
 
 // A stop by signal cancels Run's context; the SDK logs that as an ERROR,

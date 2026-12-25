@@ -211,7 +211,7 @@ for questions about who calls what. We did not measure models that run locally.
 | [HTML and Go templates](parser/web/README.md) | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` | template blocks, scripts, inline event handlers |
 | [Documents](parser/docs/README.md) | `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml` | sections and keys |
 
-Each language README also lists what its parser does not see. Planned for v2.1:
+Each language README also lists what its parser does not see. Planned next:
 more of WordPress (custom post types, shortcodes, blocks, REST routes),
 WooCommerce, Oxygen Builder, and
 [problem reports written with your AI agent](docs/plans/2026-11-07-agent-issue-reports/README.md).

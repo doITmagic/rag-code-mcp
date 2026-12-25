@@ -75,7 +75,7 @@ func TestUsagesOfGoMethodThroughInterface(t *testing.T) {
 			data(t, r, &out)
 			assert.Equal(t, run, viaOf(out.Files), s)
 			assert.Zero(t, out.Ambiguous, r.Message)
-			assert.Contains(t, r.Message, "1 are calls of an interface's method it implements, marked via")
+			assert.Contains(t, r.Message, "1 are calls of the method it implements or overrides, marked via")
 			assert.NotContains(t, r.Message, "confirmed", "a call through the interface may reach another type")
 			assert.Equal(t, run, hierarchyOf(t, v, s, "incoming"), s)
 		}

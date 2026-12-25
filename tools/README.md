@@ -514,6 +514,24 @@ The comparison is not the Go type checker, and it can be wrong in these cases:
 - Only the first 1000 methods of a name are read, and a method is checked against
   at most 50 interfaces.
 
+#### Usages through a base class
+
+`this.render()` in a base class is linked to the base's own `render`, but at run
+time it calls the `render` of a subclass. For JavaScript, TypeScript, PHP and
+Python methods the tool adds the callers of every method of the same name that
+the asked one overrides, in any class above its own. `via` holds the qualified
+name of that class.
+
+Left out, because they never reach the asked method:
+
+- `super.render()` and `parent::render()`
+- a call on another subclass, which inherits or overrides the method by itself
+- a static method called with the class name, `Base.make()`
+- private methods and constructors
+
+A call linked by name alone is left out too. PHP's `self::m()` is counted like
+`static::m()`, although it stays in the base class. GDScript is not covered.
+
 #### Limits
 
 `limit` counts distinct referencing symbols. It is filled with implementing types

@@ -1137,7 +1137,7 @@ func use() {
 			}
 			assert.Equal(t, len(out.Unresolved), out.Ambiguous)
 			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed: ", confirmed)), r.Message)
-			assert.Equal(t, via > 0, strings.Contains(r.Message, fmt.Sprintf("; %d are calls of an interface's method", via)), r.Message)
+			assert.Equal(t, via > 0, strings.Contains(r.Message, fmt.Sprintf("; %d are calls of the method it implements or overrides", via)), r.Message)
 			for _, k := range slices.Sorted(maps.Keys(want)) {
 				p, _, _ := strings.Cut(k, ":")
 				var n int

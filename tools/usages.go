@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/doITmagic/rag-code-mcp/v2/engine"
@@ -405,15 +406,15 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	cut = cut || dropped
 	add(tags, sym, "", isTag)
 	viaCount := total
-	for _, m := range viaInterfaces(ctx, w, sym) {
+	for _, m := range viaMethods(ctx, w, sym) {
 		// at most len(seen) of them were counted already: in.Limit rows hold every new one that fits
-		vc, vcut, err := referrers(ctx, w, &m, in.Limit)
+		vc, vcut, err := m.callers(ctx, w, in.Limit)
 		if err != nil {
 			return lookupErr(ctx, w, err)
 		}
 		vc, dropped := keepWithin(vc, seen, in.Limit)
 		cut = cut || vcut || dropped
-		add(vc, &m, ownerQN(&m), targets(&m))
+		add(vc, &m.Symbol, ownerQN(&m.Symbol), targets(&m.Symbol))
 	}
 	viaCount = total - viaCount
 	ps, many, err := unresolved(ctx, w, sym)
@@ -471,7 +472,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 	}
 	if viaCount > 0 {
-		msg += fmt.Sprintf("; %d are calls of an interface's method it implements, marked via (the object may be another implementation)", viaCount)
+		msg += fmt.Sprintf("; %d are calls of the method it implements or overrides, marked via the interface or base class (the object may be of another class)", viaCount)
 	}
 	if guessed > 0 {
 		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by_name", guessed)
@@ -619,6 +620,85 @@ func viaInterfaces(ctx context.Context, w *engine.Workspace, sym *parser.Symbol)
 		return goVia(ctx, w, sym)
 	}
 	return nil
+}
+
+// viaMethod is a method whose calls may run the asked one. from holds the
+// classes on which such a call counts, nil for all.
+type viaMethod struct {
+	parser.Symbol
+	from map[string]bool
+}
+
+func viaMethods(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []viaMethod) {
+	for _, m := range viaInterfaces(ctx, w, sym) {
+		out = append(out, viaMethod{Symbol: m})
+	}
+	return append(out, viaBases(ctx, w, sym)...)
+}
+
+// viaBases lists the methods sym overrides in the classes above its own:
+// this.m() in a base class runs the override. The index binds a call inherited
+// by a sibling class to the same base method, but keeps the class it was
+// written on, so from leaves those out; a super call is bound to nothing.
+// shortcut: JavaScript, PHP and Python only, the languages it was measured on;
+// PHP's self::m() counts as static::m(), upgrade by keeping the scope on the
+// relation.
+func viaBases(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []viaMethod) {
+	if sym.Kind != parser.KindMethod || sym.Owner == "" || !overridable(sym) || !slices.Contains([]string{"javascript", "php", "python"}, sym.Language) {
+		return nil
+	}
+	r := newReceivers(ctx, w)
+	from, seen := map[string]bool{}, map[string]bool{ownerQN(sym): true}
+	for todo := r.class(ownerKey(sym)); len(todo) > 0 && len(seen) < candidateLimit; todo = todo[1:] {
+		for _, b := range r.bases(&todo[0]) {
+			for _, c := range b.cls {
+				if c.Kind != parser.KindClass || seen[c.QualifiedName] {
+					continue
+				}
+				seen[c.QualifiedName], from[c.QualifiedName], from[classKey(&c)] = true, true, true
+				todo = append(todo, c)
+				for _, m := range r.scroll("q:"+c.QualifiedName+"."+sym.Name, store.Filter{QualifiedName: c.QualifiedName + "." + sym.Name}) {
+					if m.Kind == parser.KindMethod && m.Language == sym.Language && overridable(&m) {
+						out = append(out, viaMethod{m, from})
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// overridable: a call of m on a base class can run the method of a subclass.
+func overridable(m *parser.Symbol) bool {
+	if slices.Contains([]string{"constructor", "__construct", "__init__", "__new__"}, m.Name) || strings.HasPrefix(m.Name, "#") {
+		return false
+	}
+	if m.Language == "python" { // __name is private to its class, __name__ is not
+		return !strings.HasPrefix(m.Name, "__") || strings.HasSuffix(m.Name, "__")
+	}
+	return !slices.Contains(modifiers(m), "private")
+}
+
+// modifiers are the words of the signature before the method's name.
+func modifiers(m *parser.Symbol) []string {
+	words := strings.FieldsFunc(m.Signature, func(r rune) bool { return r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	return words[:max(0, slices.Index(words, m.Name))]
+}
+
+// callers lists the symbols calling m, as referrers does. Base.m() names its
+// class, so a static method counts only when called from the classes of from.
+func (m *viaMethod) callers(ctx context.Context, w *engine.Workspace, limit int) ([]parser.Symbol, bool, error) {
+	out, cut, err := referrers(ctx, w, &m.Symbol, limit)
+	if m.from == nil {
+		return out, cut, err
+	}
+	static := slices.Contains(modifiers(&m.Symbol), "static") || strings.Contains(m.Metadata["decorators"], "classmethod") || strings.Contains(m.Metadata["decorators"], "staticmethod")
+	bound := targets(&m.Symbol)
+	return slices.DeleteFunc(out, func(c parser.Symbol) bool {
+		return static && !m.from[ownerQN(&c)] || !slices.ContainsFunc(c.Relations, func(r parser.Relation) bool {
+			return bound(r) && exactRel(r, m.QualifiedName) && m.from[strings.TrimSuffix(r.TargetQualifiedName, "."+m.Name)]
+		})
+	}), cut, err
 }
 
 // inheritors lists at most about limit classes that have sym unchanged: subclasses, Go types
@@ -1309,8 +1389,8 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 		sym := *vueDefault(ctx, wk.w, &sym) // as rag_find_usages answers for a component's name
 		direct := map[twinKey]bool{}
 		seen := map[string]bool{} // one limit for distinct direct and via callers
-		for i, m := range append([]parser.Symbol{sym}, viaInterfaces(ctx, wk.w, &sym)...) {
-			callers, cut, err := referrers(ctx, wk.w, &m, candidateLimit)
+		for i, m := range append([]viaMethod{{Symbol: sym}}, viaMethods(ctx, wk.w, &sym)...) {
+			callers, cut, err := m.callers(ctx, wk.w, candidateLimit)
 			if err != nil {
 				wk.err = err
 				return nil, nil, nil, nil
@@ -1322,7 +1402,7 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 				if k := twinOf(&c); i == 0 {
 					direct[k] = true
 				} else if !direct[k] {
-					via[k] = ownerQN(&m)
+					via[k] = ownerQN(&m.Symbol)
 				}
 				for _, r := range c.Relations {
 					if (r.TargetID == m.ID || r.TargetQualifiedName == m.QualifiedName) && exactRel(r, m.QualifiedName) {

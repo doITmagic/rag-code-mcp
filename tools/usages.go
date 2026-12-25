@@ -1229,18 +1229,26 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 		if root {
 			wk.open = len(open)
 		}
+		listed := map[string]bool{} // a function may hold hundreds of these calls
+		for _, s := range next {
+			listed[s.ID] = true
+		}
 		for _, p := range yes {
-			kept, dropped := keepWithin([]parser.Symbol{p.caller}, seen, candidateLimit)
-			wk.cut = wk.cut || dropped
-			next = append(next, kept...)
-			if k := twinOf(&p.caller); len(kept) > 0 {
-				inferred[k] = true
-				if p.via == "" {
-					direct[k] = true
-					delete(via, k)
-				} else if !direct[k] {
-					via[k] = p.via
+			if !listed[p.caller.ID] {
+				kept, dropped := keepWithin([]parser.Symbol{p.caller}, seen, candidateLimit)
+				if wk.cut = wk.cut || dropped; dropped {
+					continue
 				}
+				listed[p.caller.ID] = true
+				next = append(next, kept...)
+			}
+			k := twinOf(&p.caller)
+			inferred[k] = true
+			if p.via == "" {
+				direct[k] = true
+				delete(via, k)
+			} else if !direct[k] {
+				via[k] = p.via
 			}
 		}
 	} else {

@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,4 +30,25 @@ func TestIdleFree(t *testing.T) {
 		end()
 		require.Eventually(t, func() bool { n, _ := grammars.EmbeddedLanguageCacheStats(); return n == 0 }, 5*time.Second, 10*time.Millisecond, name)
 	}
+}
+
+// The buffers of a sync.Pool outlive one collection, so one collection left up
+// to 122 MB in an idle server until the runtime's own, two minutes later.
+func TestIdleFreeEmptiesPools(t *testing.T) {
+	old := freeAfter
+	freeAfter = 50 * time.Millisecond
+	t.Cleanup(func() { freeAfter = old })
+	var pool sync.Pool
+	func() {
+		b := make([]byte, 64<<20)
+		runtime.GC() // the one the allocation started
+		pool.Put(&b)
+	}()
+	_, _, _ = answer("ok", "", nil, nil, false)
+	require.Eventually(t, func() bool {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc < 40<<20
+	}, 5*time.Second, 50*time.Millisecond)
+	runtime.KeepAlive(&pool)
 }

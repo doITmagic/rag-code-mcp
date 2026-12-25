@@ -100,6 +100,7 @@ var freeAfter = 10 * time.Second // tests shorten it
 var idleFree = func() *time.Timer {
 	t := time.AfterFunc(time.Hour, func() {
 		parser.ReleaseParsers()
+		runtime.GC() // the buffers of a sync.Pool outlive the one collection of FreeOSMemory
 		debug.FreeOSMemory()
 	})
 	t.Stop() // armed by the first answer
@@ -368,7 +369,7 @@ func readLines(root, path string) []string {
 	if err != nil {
 		return nil
 	}
-	return strings.Split(string(data), "\n")
+	return strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n")
 }
 
 // capLines keeps the first n lines of s, each cut at maxLineBytes.

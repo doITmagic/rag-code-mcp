@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -957,6 +958,135 @@ class C
     private function mk(): BaseRepo { return new BaseRepo(); }
 }
 `}},
+		"go bare calls on the line": {"m.Queue.len", map[string]string{
+			"go.mod": "module m\n\ngo 1.22\n",
+			"q.go": `package m
+
+type Queue struct{}
+
+func (q *Queue) len() int { return 0 }
+
+type Stack struct{}
+
+func (s *Stack) len() int { return 0 }
+
+type Pool struct {
+	q *Queue
+	s *Stack
+}
+
+func NewPool() *Pool { return nil }
+`,
+			"use.go": `package m
+
+func use(xs []int) int {
+	p := NewPool()
+	a := len(xs) + p.q.len() // yes
+	b := len(xs) + p.s.len() // no
+	return a + b
+}
+
+func closure() int {
+	p := NewPool()
+	len := func() int { return 1 }
+	return len() + p.q.len() // yes
+}
+`}},
+		"go build variants": {"m.LinuxH.Flush", map[string]string{
+			"go.mod": "module m\n\ngo 1.22\n",
+			"plat.go": `package m
+
+type LinuxH struct{}
+
+func (h *LinuxH) Flush() error { return nil }
+
+type WinH struct{}
+
+func (h *WinH) Flush() error { return nil }
+`,
+			"conn_linux.go":   "package m\n\ntype conn struct {\n\th    *LinuxH\n\tboth *LinuxH\n}\n\nfunc (c *conn) handle() *LinuxH { return c.h }\n\nfunc (c *conn) same() *LinuxH { return c.h }\n",
+			"conn_windows.go": "package m\n\ntype conn struct {\n\th    *WinH\n\tboth *LinuxH\n}\n\nfunc (c *conn) handle() *WinH { return c.h }\n\nfunc (c *conn) same() *LinuxH { return c.both }\n",
+			"use_windows.go": `package m
+
+func (c *conn) stop() {
+	c.handle().Flush() // open
+	c.h.Flush() // open
+	c.same().Flush() // yes
+	c.both.Flush() // yes
+}
+`}},
+		"go receiver type parameters": {"m.Node.Do", map[string]string{
+			"go.mod": "module m\n\ngo 1.22\n",
+			"a.go": `package m
+
+type Doer interface{ Do() int }
+
+type Node struct{ v int }
+
+func (n *Node) Do() int { return n.v }
+
+type Other struct{}
+
+func (o *Other) Do() int { return 0 }
+
+type Cache[K comparable, Node Doer] struct{ last Node }
+
+func (c *Cache[K, Node]) Last() Node { return c.last }
+
+func (c *Cache[K, Node]) Get(k K) (Node, bool) { return c.last, true }
+
+func (c *Cache[K, Node]) Run() int {
+	var n Node
+	return n.Do() // open
+}
+
+func useCache(c *Cache[int, *Other]) int {
+	v, _ := c.Get(1)
+	v.Do() // open
+	return c.Last().Do() // open
+}
+`}},
+		"go field over a promoted method": {"m.Base.Do", map[string]string{
+			"go.mod": "module m\n\ngo 1.22\n",
+			"a.go": `package m
+
+type Base struct{}
+
+func (b *Base) Do() int { return 0 }
+
+type Other struct{}
+
+func (o *Other) Do() int { return 0 }
+
+type Plain struct{ *Base }
+
+type FieldWins struct {
+	Do func() int
+	*Base
+}
+
+func makePlain() *Plain { return nil }
+
+func makeField() *FieldWins { return nil }
+`,
+			"use.go": `package m
+
+func use() {
+	makePlain().Do() // yes
+	makeField().Do() // open
+}
+`}},
+		"go byte order mark": {"a.Base.Do", map[string]string{
+			"go.mod":      "module m\n\ngo 1.22\n",
+			"a/a.go":      "package a\n\ntype Base struct{}\n\nfunc (b *Base) Do() int { return 0 }\n\nfunc NewBase() *Base { return nil }\n",
+			"a/a_test.go": "\ufeffpackage a_test\n\ntype Base struct{}\n\nfunc (b *Base) Do() int { return 0 }\n\nfunc NewBase() *Base { return nil }\n",
+			"a/b_test.go": "\ufeffpackage a_test\n\nfunc use() {\n\tNewBase().Do() // no\n}\n",
+		}},
+		"python byte order mark": {"shop.models.Order.save", map[string]string{
+			"shop/__init__.py": "",
+			"shop/models.py":   "class Order:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n\n\ndef make() -> Order:\n    pass\n",
+			"shop/views.py":    "\ufefffrom shop.models import make\n\n\ndef one():\n    make().save()  # yes\n",
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newEnv(t, false, nil)
@@ -1060,6 +1190,28 @@ func TestHierarchyFollowsReceiverTypes(t *testing.T) {
 	require.Len(t, c.Children, 1)
 	assert.Equal(t, "shop.views.top", c.Children[0].QualifiedName)
 	assert.False(t, c.Children[0].Inferred)
+}
+
+// A function that calls the asked method hundreds of times is one caller:
+// joining a copy of it per call took minutes and gigabytes.
+func TestHierarchyCountsACallerOnce(t *testing.T) {
+	v := newEnv(t, false, nil)
+	const calls = 400
+	v.addFiles(t, map[string]string{
+		"go.mod":     "module m\n\ngo 1.22\n",
+		"lib/lib.go": "package lib\n\ntype A struct{}\n\nfunc (a *A) Hit(s string) {}\n\ntype B struct{}\n\nfunc (b *B) Hit(s string) {}\n\nfunc NewA() *A { return nil }\n\nfunc Name(i int) string { return \"\" }\n",
+		"g/g.go":     "package g\n\nimport \"m/lib\"\n\nfunc Giant() {\n\ta := lib.NewA()\n" + strings.Repeat("\ta.Hit(\"i\")\n\tprintln(lib.Name(1), lib.Name(2))\n", calls) + "}\n",
+	})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := v.hierarchy(t, "lib.A.Hit")
+	runtime.ReadMemStats(&after)
+	var out struct{ Incoming *Node }
+	data(t, r, &out)
+	require.Len(t, out.Incoming.Children, 1, r.Message)
+	assert.Equal(t, "m/g.Giant", out.Incoming.Children[0].QualifiedName)
+	assert.True(t, out.Incoming.Children[0].Inferred)
+	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)>>20, uint64(200), "MB allocated for one question")
 }
 
 // Calls of a deleted file are neither counted nor listed.

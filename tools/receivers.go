@@ -36,7 +36,7 @@ const (
 type pending struct {
 	caller parser.Symbol
 	rel    parser.Relation
-	nth    int    // position among the caller's relations of this name on this line
+	nth    int    // position among the caller's calls of this name on this line
 	via    string // a call through this interface, as Usage.Via
 }
 
@@ -301,13 +301,16 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 				return nil, false, err
 			}
 			for _, h := range live(w, hits) {
-				nth := map[int]int{}
+				nth, bare := map[int]int{}, ""
+				if lang == "go" { // never on a receiver, and the parser leaves out those of a builtin or a local
+					bare = parser.Qualify(h.Symbol.Module, "", sym.Name)
+				}
 				for _, rel := range h.Symbol.Relations {
 					if rel.TargetName != sym.Name {
 						continue
 					}
 					n := nth[rel.Line]
-					if rel.Kind == parser.RelCall && !rel.Value {
+					if rel.Kind == parser.RelCall && !rel.Value && (bare == "" || rel.TargetQualifiedName != bare) {
 						nth[rel.Line]++
 					}
 					qn := rel.TargetQualifiedName
@@ -491,7 +494,7 @@ func (q *question) answer(p *pending) (v string) {
 		if q.owner == "" {
 			return "open"
 		}
-		if _, local := q.lookup(u, q.sym.Name, calls[p.nth].name); u.sym.Language != "go" && (local || q.unpacked(u, q.sym.Name)) {
+		if _, local := q.lookup(u, q.sym.Name, calls[p.nth].name); local || q.unpacked(u, q.sym.Name) {
 			return "open" // const { set } = cursor; set()
 		}
 		return "no" // a method is not called without a receiver
@@ -508,12 +511,12 @@ func (q *question) answer(p *pending) (v string) {
 	return v
 }
 
-// calls are the calls of name in u by file line.
+// calls are the calls of name in u by file line, for Go those on a receiver.
 func (u *unit) calls(name string) map[int][]site {
 	if u.sites[name] == nil {
 		at := map[int][]site{}
 		walk(u.root, func(n *node) bool {
-			if recv, id, ok := u.call(n); ok && u.text(id) == name {
+			if recv, id, ok := u.call(n); ok && u.text(id) == name && (recv != nil || u.sym.Language != "go") {
 				at[id.row+u.shift] = append(at[id.row+u.shift], site{recv, id})
 			}
 			return true
@@ -705,7 +708,7 @@ func (q *question) compare(t typ) string {
 	}
 	if len(t.cls) == 0 {
 		if lang != "go" && shortName(t.qn) == shortName(q.owner) {
-			return "open" // maybe the same class, imported by a path the index does not follow (npm workspaces)
+			return "open" // maybe the same class, imported by a path the index does not follow (a package outside of the workspace globs)
 		}
 		return "no"
 	}
@@ -871,6 +874,11 @@ func (r *receivers) memberUp(t typ, name string) (m *parser.Symbol, outside []st
 					for _, s := range r.scroll("q:"+c.QualifiedName+"."+name, store.Filter{QualifiedName: c.QualifiedName + "." + name}) {
 						if s.Kind == parser.KindMethod {
 							return &s, outside
+						}
+					}
+					if c.Language == "go" {
+						if _, ok := r.declared(&c, name, t); ok { // a field hides the methods of what the struct embeds
+							return nil, nil
 						}
 					}
 				}
@@ -1339,6 +1347,11 @@ func (r *receivers) typeParam(u *unit, name string) bool {
 	if u.param == nil {
 		u.param = map[string]bool{}
 		walk(u.root, func(n *node) bool {
+			if _, l, ok := strings.Cut(u.text(u.field(n, "receiver")), "["); ok { // func (s *Stack[T]) Pop()
+				for _, p := range strings.FieldsFunc(l, func(c rune) bool { return strings.ContainsRune(",]) \t\n", c) }) {
+					u.param[p] = true
+				}
+			}
 			if t := u.typ(n); t == "type_parameter_declaration" || t == "type_parameter" && u.sym.Language == "javascript" {
 				for _, c := range named(n) {
 					u.param[u.text(c)] = true
@@ -1447,11 +1460,15 @@ func (r *receivers) memberType(t typ, name string) typ {
 				continue
 			}
 			seen[b.qn] = true
+			var vs []typ // one for each variant of the type, as Go's build tags give
 			for i := range b.cls {
 				if v, ok := r.declared(&b.cls[i], name, t); ok {
-					return v
+					vs = append(vs, v)
 				}
 				next = append(next, r.bases(&b.cls[i])...)
+			}
+			if len(vs) > 0 {
+				return join(vs...)
 			}
 		}
 		level = next
@@ -1678,12 +1695,13 @@ func (r *receivers) returned(u *unit, fn *node, self typ) typ {
 }
 
 // variants are the definitions of the name of s in its file, one in each
-// branch of an if. Of overloads only the implementation counts: its result
+// branch of an if; for Go those in every file of the package, one for each
+// build tag. Of overloads only the implementation counts: its result
 // covers theirs.
 func (r *receivers) variants(s *parser.Symbol) []parser.Symbol {
 	var all, bodies []parser.Symbol
 	for _, v := range r.scroll("q:"+s.QualifiedName, store.Filter{QualifiedName: s.QualifiedName}) {
-		if v.FilePath != s.FilePath || v.Kind != s.Kind {
+		if v.FilePath != s.FilePath && s.Language != "go" || v.Kind != s.Kind {
 			continue
 		}
 		all = append(all, v)

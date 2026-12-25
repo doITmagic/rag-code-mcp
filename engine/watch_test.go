@@ -101,7 +101,12 @@ func TestWatcherRootRemoved(t *testing.T) {
 	defer e.Close()
 	w, err := e.Workspace(root)
 	require.NoError(t, err)
+	wt := w.watch
+	wt.mu.Lock() // Stop waits for it
 	require.NoError(t, os.RemoveAll(root))
+	assert.Never(t, func() bool { return w.Status().LastError != "" }, 300*time.Millisecond, 10*time.Millisecond,
+		"a root that comes back must not be watched again while the old watcher still has to remove its watches")
+	wt.mu.Unlock()
 	require.Eventually(t, func() bool { return w.Status().LastError != "" }, 2*time.Second, 10*time.Millisecond)
 	assert.Contains(t, w.Status().LastError, "removed")
 }

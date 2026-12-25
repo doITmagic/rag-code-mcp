@@ -197,6 +197,9 @@ Targets:
   A call through `super()` is not resolved to the parent class.
 - `from m import *` is ignored, both in the file and in an `__init__.py` it goes
   through. Names it brings in stay unresolved.
+- Editing, renaming or removing an `__init__.py` does not parse again the files
+  that import through it. Their targets stay as they were until those files change
+  or are indexed again.
 - A local name hides an import in the whole function, not only after its
   assignment (`shortcut:` in `locals`). `self` and `cls` are exempt.
 - In a class body, a method does not hide a module-level function of the same

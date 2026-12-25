@@ -191,10 +191,10 @@ func Register(r *gin.Engine) {
 
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "acme.test/app/web.ListUsers", "direction": "incoming"})
 	require.Equal(t, "ok", r.Status, r.Message)
-	var tree struct{ Incoming *Node }
+	var tree struct{ Incoming *Tree }
 	data(t, r, &tree)
 	var routeLines []int
-	for _, c := range tree.Incoming.Children { // Register, which names the handler, is the other caller
+	for _, c := range tree.Incoming.Callers { // Register, which names the handler, is the other caller
 		if c.QualifiedName == qn {
 			routeLines = append(routeLines, c.StartLine)
 		}

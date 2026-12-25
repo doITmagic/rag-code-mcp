@@ -21,8 +21,8 @@ const goMod = "module example.com/app\n\ngo 1.25\n"
 func hierarchyOf(t *testing.T, v *env, symbol, direction string) map[string]string {
 	t.Helper()
 	var out struct {
-		Incoming *Node `json:"incoming"`
-		Outgoing *Node `json:"outgoing"`
+		Incoming *Tree `json:"incoming"`
+		Outgoing *Tree `json:"outgoing"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": symbol, "direction": direction, "depth": 1})
 	require.Equal(t, "ok", r.Status, r.Message)
@@ -33,7 +33,7 @@ func hierarchyOf(t *testing.T, v *env, symbol, direction string) map[string]stri
 	}
 	require.NotNil(t, root, r.Message)
 	got := map[string]string{}
-	for _, c := range root.Children {
+	for _, c := range append(root.Callers, root.Callees...) {
 		got[c.QualifiedName] = c.Via
 	}
 	return got
@@ -75,6 +75,8 @@ func TestUsagesOfGoMethodThroughInterface(t *testing.T) {
 			data(t, r, &out)
 			assert.Equal(t, run, viaOf(out.Files), s)
 			assert.Zero(t, out.Ambiguous, r.Message)
+			assert.Contains(t, r.Message, "1 are calls of an interface's method it implements, marked via")
+			assert.NotContains(t, r.Message, "confirmed", "a call through the interface may reach another type")
 			assert.Equal(t, run, hierarchyOf(t, v, s, "incoming"), s)
 		}
 		assert.Equal(t, map[string]string{mod + ".Run": ""}, viaOf(usagesOf(t, v, "api.Store.Save")))

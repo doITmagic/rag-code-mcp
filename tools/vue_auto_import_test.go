@@ -53,7 +53,7 @@ func TestHierarchyOfAutoImportedVueComponent(t *testing.T) {
 	})
 	for _, symbol := range []string{"AvatarCard", "AvatarCard.default"} {
 		var out struct {
-			Incoming *Node  `json:"incoming"`
+			Incoming *Tree  `json:"incoming"`
 			Text     string `json:"text"`
 		}
 		r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": symbol, "direction": "incoming", "depth": 1})
@@ -61,7 +61,7 @@ func TestHierarchyOfAutoImportedVueComponent(t *testing.T) {
 		data(t, r, &out)
 		require.NotNil(t, out.Incoming)
 		got := map[string]bool{}
-		for _, c := range out.Incoming.Children {
+		for _, c := range out.Incoming.Callers {
 			got[filepath.Base(c.FilePath)] = c.ByName
 		}
 		assert.Equal(t, map[string]bool{"AutoParent.vue": true, "ExplicitParent.vue": false}, got, "%s: %s", symbol, out.Text)

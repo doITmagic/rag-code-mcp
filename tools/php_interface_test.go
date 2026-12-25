@@ -59,13 +59,13 @@ func TestUsagesOfPhpMethodThroughInterface(t *testing.T) {
 		assert.Empty(t, usagesOf(t, v, `App\Repositories\Unrelated::find`))
 
 		var out struct {
-			Incoming *Node `json:"incoming"`
+			Incoming *Tree `json:"incoming"`
 		}
 		r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": `App\Repositories\EloquentUserRepository::find`, "depth": 1})
 		require.Equal(t, "ok", r.Status, r.Message)
 		data(t, r, &out)
 		got := map[string]string{}
-		for _, c := range out.Incoming.Children {
+		for _, c := range out.Incoming.Callers {
 			got[c.QualifiedName] = c.Via
 		}
 		assert.Equal(t, want, got)

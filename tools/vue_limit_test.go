@@ -21,7 +21,7 @@ func TestR3oVueHierarchyDepth(t *testing.T) {
 	})
 	for _, symbol := range []string{"AvatarCard", "Tree"} {
 		var out struct {
-			Incoming *Node  `json:"incoming"`
+			Incoming *Tree  `json:"incoming"`
 			Text     string `json:"text"`
 		}
 		r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": symbol, "direction": "incoming", "depth": 3})

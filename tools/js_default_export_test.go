@@ -49,13 +49,13 @@ func TestDefaultExportedClassMembers(t *testing.T) {
 	assert.Equal(t, "Screen", u.Files[0].Usages[0].CallerName)
 
 	var h struct {
-		Incoming *Node `json:"incoming"`
+		Incoming *Tree `json:"incoming"`
 	}
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Store.drop", "file_path": "app/base.ts"})
 	data(t, r, &h)
 	require.NotNil(t, h.Incoming, r.Message)
-	require.NotEmpty(t, h.Incoming.Children)
-	assert.Equal(t, "Store.delete", h.Incoming.Children[0].Name)
+	require.NotEmpty(t, h.Incoming.Callers)
+	assert.Equal(t, "Store.delete", h.Incoming.Callers[0].Name)
 
 	search := func(q string) []SearchHit {
 		var s struct{ Results []SearchHit }

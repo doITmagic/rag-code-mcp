@@ -74,8 +74,8 @@ func TestVerifyCallHierarchyCycle(t *testing.T) {
 		"cyc/a.fk": "func A\n  call m/cyc.B\n  call m/cyc.A\nfunc B\n  call m/cyc.A\nfunc C\n  call m/cyc.A\n",
 	})
 	var out struct {
-		Incoming *Node  `json:"incoming"`
-		Outgoing *Node  `json:"outgoing"`
+		Incoming *Tree  `json:"incoming"`
+		Outgoing *Tree  `json:"outgoing"`
 		Text     string `json:"text"`
 	}
 	done := make(chan struct{})
@@ -91,9 +91,9 @@ func TestVerifyCallHierarchyCycle(t *testing.T) {
 		t.Fatal("call hierarchy on a cycle did not return within 5 s")
 	}
 	require.NotNil(t, out.Incoming)
-	names := func(n *Node) []string {
+	names := func(n *Tree) []string {
 		var s []string
-		for _, c := range n.Children {
+		for _, c := range append(n.Callers, n.Callees...) {
 			s = append(s, c.QualifiedName)
 		}
 		return s
@@ -487,13 +487,13 @@ func TestVerifyHierarchyCapIsBreadthFirst(t *testing.T) {
 	b.WriteString("func Z\n  call m/h.R\n")
 	v.addFiles(t, map[string]string{"h/h.fk": b.String()})
 	var out struct {
-		Incoming Node `json:"incoming"`
+		Incoming Tree `json:"incoming"`
 	}
 	r, res := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/h.R", "depth": 2})
 	require.False(t, res.IsError, r.Message)
 	data(t, r, &out)
 	var direct []string
-	for _, c := range out.Incoming.Children {
+	for _, c := range out.Incoming.Callers {
 		direct = append(direct, strings.TrimPrefix(c.QualifiedName, "m/h."))
 	}
 	assert.Equal(t, []string{"A1", "A2", "A3", "Z"}, direct)

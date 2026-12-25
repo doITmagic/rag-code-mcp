@@ -333,7 +333,7 @@ of each.
 | Field | Content |
 |---|---|
 | `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
-| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, inferred?}]}]` |
+| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, type_checked?}]}]`, test files last |
 | `total` | number of usages; one caller can have several |
 | `by_name` | how many of them were matched by name only |
 | `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
@@ -428,7 +428,9 @@ The type can come from:
 Each call then has one of three outcomes:
 
 - The type is the owner of the symbol, or one that inherits the method: the call is
-  a usage with `inferred: true`. A call through an interface also has `via`.
+  a usage with `type_checked: true`, and the message counts it as confirmed. A call
+  through an interface also has `via` and is counted there instead, because the
+  object may be another implementation.
 - The type is another one: the call is left out and not counted.
 - The type is not known: the call is counted in `ambiguous_by_name` and may be in
   `unresolved`. Check these. Files that name the owner come first, then files
@@ -516,7 +518,7 @@ The comparison is not the Go type checker, and it can be wrong in these cases:
 
 `limit` counts distinct referencing symbols. It is filled with implementing types
 first, then direct callers, Vue tags, callers through an interface and
-inferred callers. Callers in
+type-checked callers. Callers in
 deleted files do not count. Within a group the store returns symbols by id, a
 hash, so a cut answer is an arbitrary sample and not the most relevant callers.
 
@@ -526,7 +528,9 @@ the message says to grep instead. Source lines are cut at 200 bytes.
 
 ### `rag_call_hierarchy`
 
-Shows the callers and callees of a function as a tree.
+Shows what calls a function and what it calls, directly or through others.
+`rag_find_usages` lists only the direct callers, with their lines, and its message
+names this tool for the rest.
 
 | Input | Type | Description |
 |---|---|---|
@@ -539,7 +543,7 @@ The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
 and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
-`via`, `by_name`, `inferred` and the Vue rules. When calls of the root's name stay
+`via`, `by_name`, `type_checked` and the Vue rules. When calls of the root's name stay
 open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
 interface are not included. Each node lists at most 50 callers.
@@ -548,14 +552,25 @@ Outgoing follows only `call` relations that the index resolved. A call to a
 qualified name that several symbols share, such as build-tagged variants, lists
 all of them.
 
-The tree is filled level by level and stops at 100 nodes per direction,
-counting the root. The deepest levels are lost first. A symbol that was already
-expanded is listed again but not followed, which is how cycles end.
+The answer is filled level by level and stops at 100 nodes per direction,
+counting the root. The direct callers always come first. Below them the code of
+every level is followed before anything in a test file (`isTestFile` in
+`tools.go`), so a function with many tests does not push the rest of the chain
+out. A symbol that was already expanded is listed again but not followed, which is
+how cycles end.
 
-`data` is `{symbol, direction, depth, incoming?, outgoing?}`. Each node has the
-fields of a candidate plus `by_name?`, `via?`, `inferred?` and `children?`.
-`incoming_truncated` or `outgoing_truncated` is `true` when a limit was reached,
-and the message says which one.
+`data` is `{symbol, direction, depth, incoming?, outgoing?}`. `incoming` is a list
+of groups, `{callers_of, file_path, callers}`, and `outgoing` is one of
+`{callees_of, file_path, callees}`; `file_path` is the file of the symbol the group
+belongs to. The first group belongs to the asked symbol. A symbol called from code
+and from tests can have two groups. The list is flat because a client may cut a
+long answer, and in a nested tree one busy branch would hide the others.
+
+Each caller or callee has `qualified_name`, `name?`, `kind`, `file_path`,
+`start_line`, `by_name?`, `via?` and `type_checked?`. Paths are relative to the
+workspace root, and every tool accepts them. `incoming_truncated` or
+`outgoing_truncated` is `true` when a limit was reached, and the message says which
+one.
 
 ```json
 {"name": "rag_call_hierarchy", "arguments": {

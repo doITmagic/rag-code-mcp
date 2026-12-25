@@ -136,7 +136,8 @@ The last column is the median; it grows with the number of symbols, because the
 names of all of them are held until the run ends. With an embedder that answers
 in 2 ms it is up to 100 MB: freed memory goes back only every 10 seconds. After
 a run the process holds 45 to 55 MB. About 24 MB of every figure is the program
-file itself.
+file itself. Go files need less, because they do not go through tree-sitter:
+nomad, with 3290 files and 30,782 symbols, peaked at 159 MB.
 
 ### Catch-up indexing
 

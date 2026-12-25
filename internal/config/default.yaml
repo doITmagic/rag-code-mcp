@@ -24,7 +24,7 @@ embed_runtime: auto
 # 3 to 4 bytes of code each). Longer symbols are found by their first part
 # only; about one in a hundred is longer than 2048. The most the built-in model
 # takes is 8192, but on a machine without a GPU one symbol of that size keeps it
-# busy for a minute and takes 1.5 GB of memory, against 0.6 GB at 2048. With your
+# busy for a minute and takes 1.5 GB of memory, against 0.7 GB at 2048. With your
 # own embed_model, at most that model's context length. Changing it makes the
 # next index run re-embed every workspace.
 embed_max_tokens: 2048

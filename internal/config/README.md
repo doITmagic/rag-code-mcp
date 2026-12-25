@@ -108,7 +108,7 @@ describes something deep inside such a symbol rarely finds it at any limit: it
 was among the first 10 results in 8% of the cases with 8192 tokens, 7% with 4096
 and 5% with 2048. In exchange, one symbol keeps a CPU busy for at most 6 seconds
 instead of a minute, during which a search has to wait, and the embedding server
-stays under 0.6 GB instead of 1.5 GB.
+stays under 0.7 GB instead of 1.5 GB.
 
 v2.0.0 and v2.0.1 wrote `8192` into `config.yaml`. That value stays, and so does
 the index made with it.

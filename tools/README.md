@@ -460,11 +460,13 @@ Limits:
   maps of the language and its frameworks.
 - At most 3000 open relations of a name are looked at, and 24 declarations are
   followed for one call.
-- The callers are parsed again for every question. With a few hundred open
-  relations that took 0.3 to 1 second, and 2 to 3 seconds in a project of 2000 Go
-  files, on a busy machine. `rag_call_hierarchy` does it for every node it expands
-  and took up to 9 seconds there at depth 4. The memory of the server grows to
-  about 250 MB meanwhile. A question with no open relations costs nothing more.
+- The callers are parsed again for every question. 31 questions about 13 projects
+  took 0.1 seconds in the middle and 1.5 at most, on two cores of an i9-14900K
+  (2026-12-25). The slowest one reads a file of 362 KB. `rag_call_hierarchy` does it
+  for every node it expands: 0.2 seconds in the middle and 1.1 at most, at depth 4.
+  On the slow cores of the same processor the slowest took 2.5 seconds. The memory
+  of the server grew to 190 MB meanwhile. A question with no open relations costs
+  nothing more.
 - A Go interface from a library that is not in the list of common ones (`loose` in
   `receivers.go`) counts as another type, even when the owner satisfies it.
 

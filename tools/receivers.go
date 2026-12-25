@@ -955,7 +955,7 @@ func (r *receivers) unit(s *parser.Symbol) *unit {
 		u.root = goNodes(u.src)
 	} else if tree, lang, err := parser.ParseTree(grammar, u.src); err == nil {
 		u.root = copyNode(tree.RootNode(), lang)
-		tree.Release()
+		parser.ReleaseTree(tree)
 	}
 	if u.root == nil {
 		return nil

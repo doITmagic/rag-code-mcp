@@ -1,6 +1,7 @@
 package javascript
 
 import (
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -76,6 +77,10 @@ func (c *fileCtx) declarer(m, name string, seen map[string]bool) string {
 // file read within the racy window of its mtime is not cached (parser.Racy).
 var barrelCache sync.Map
 
+// barrelMu lets one barrel be parsed at a time: a tree takes hundreds of times
+// the size of its file, on top of the trees of the files that import it.
+var barrelMu sync.Mutex
+
 type barrelEntry struct {
 	mtime time.Time
 	size  int64
@@ -102,6 +107,13 @@ func (c *fileCtx) barrel(m string) *barrel {
 		if !parser.InRoot(c.root, p) { // `..` or a symlinked directory leading out of the workspace
 			continue
 		}
+		barrelMu.Lock()
+		defer barrelMu.Unlock()
+		if v, ok := barrelCache.Load(key); ok { // read while this one waited
+			if e := v.(barrelEntry); e.size == info.Size() && e.mtime.Equal(info.ModTime()) && e.pkgs == pkgs {
+				return e.b
+			}
+		}
 		at := time.Now()
 		b := readBarrel(c.shared, c.root, m, p, ext)
 		if !parser.Racy(info.ModTime(), at) {
@@ -122,10 +134,11 @@ func readBarrel(shared *sync.Map, root, m, p, ext string) *barrel {
 	}
 	grammar := map[string]string{".ts": "typescript", ".tsx": "tsx"}[ext]
 	tree, lang, err := parse(parser.ParseImported, or(grammar, "javascript"), src)
-	if err != nil {
+	if err != nil { // its importers are indexed with less exact targets, and nothing else would say so
+		slog.Warn("parser/javascript: imported module not parsed, its re-exports are not followed", "file", p, "err", err)
 		return b
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	if tree.RootNode().HasError() && unbalanced(src) {
 		return b
 	}

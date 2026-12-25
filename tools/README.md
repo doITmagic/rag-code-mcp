@@ -60,6 +60,10 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`readfile.go`](readfile.go) | `rag_read_file_context` |
 | [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info` |
 
+Ten seconds after the last answer, `tools.go` gives back the memory the calls
+left behind: parsers, grammars and the text of searched files. A server can stay
+idle for days, and every open client window has its own.
+
 `tools_test.go` holds the test harness, described under [Testing](#testing).
 These test files have names that do not say enough:
 

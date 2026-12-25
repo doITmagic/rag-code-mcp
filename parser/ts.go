@@ -2,14 +2,12 @@ package parser
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
-	"golang.org/x/sync/semaphore"
 )
 
 // Tree-sitter helpers, used by every analyzer but golang and docs. Parsers are
@@ -18,9 +16,11 @@ import (
 
 // parseTimeoutMicros bounds one parse. Error recovery in gotreesitter is
 // quadratic on cascades of unclosed brackets, so garbage that passes the
-// indexer's binary check could otherwise run for minutes. A source over
-// largeSource gets 4 times as long: valid Go files of 280 to 610 KB take 2 to
-// 3 s on a fast desktop. A variable for the tests, 15 times slower with -race.
+// indexer's binary check could otherwise run for minutes, and take 1 GB. A
+// source over largeSource gets 4 times as long. Of 929 files over 24 KB of
+// local projects no hand-written one took more than 0.44 s on a slow core of a
+// desktop; bundles take up to 8 s. A variable for the tests, 15 times slower
+// with -race.
 var parseTimeoutMicros uint64 = 3 * 1000 * 1000
 
 const (
@@ -30,14 +30,14 @@ const (
 	MaxSource = 1 << 20
 )
 
-// parseMemoryBudget bounds the memory of one parse. The library tries a
-// compact engine first and, when that one runs out of budget, an older one
-// that turns valid code into ERROR nodes without a stop reason: at 128 MiB a
-// 251 KB Go test file kept 19 of its 86 functions, and 26 of 591 real files
-// over 90 KB lost symbols. At this value none does that the index takes, and
-// the peak heap stays below 0.9 GB as before, since the second parse is what
-// costs most. A parse the budget stops keeps the tree built so far.
-const parseMemoryBudget = 512 << 20
+// ParseMemoryBudget bounds the memory of one parse; the library default is
+// 512 MiB. A parse that needs more is done again by an older engine of the
+// library, which loses declarations and reports nothing. 2,355 files of 24 KB
+// to 1 MB from real projects give the same symbols at 64, 128 and 512 MiB; 28
+// of them lose some or all at 16 MiB. PHP encoding tables peak at 240 MB of
+// heap under this value and at 767 MB under 512 MiB.
+// shortcut: over 400 KB of nothing but nested literals loses its declarations.
+const ParseMemoryBudget = 128 << 20
 
 // maxNesting is how deep the brackets of a file whose parse has errors may
 // nest. Error recovery on a cascade of unclosed ones returns a tree without
@@ -78,16 +78,15 @@ func nesting(src []byte) int {
 	return deepest
 }
 
+// pooledSource is the largest source whose buffers are kept for the next
+// parse. A parser and a tree arena stay as large as the largest file they held
+// (over 100 MB for a minified bundle), so those of a larger file are dropped.
+const pooledSource = 32 << 10
+
 var (
 	poolMu sync.Mutex
-	pools  = map[poolKey]*gotreesitter.ParserPool{}
+	pools  = map[string]*gotreesitter.ParserPool{}
 )
-
-// poolKey: the timeout belongs to the pool, so large sources have their own.
-type poolKey struct {
-	grammar string
-	large   bool
-}
 
 // grammar returns the registered grammar entry for a name such as "python",
 // "php", "blade", "vue", "gdscript", "markdown".
@@ -99,31 +98,36 @@ func grammar(name string) (*grammars.LangEntry, error) {
 	return e, nil
 }
 
-func pool(name string, large bool) (*gotreesitter.ParserPool, *gotreesitter.Language, error) {
+func pool(name string) (*gotreesitter.ParserPool, *gotreesitter.Language, error) {
 	e, err := grammar(name)
 	if err != nil {
 		return nil, nil, err
 	}
 	poolMu.Lock()
 	defer poolMu.Unlock()
-	k := poolKey{name, large}
-	p, ok := pools[k]
+	p, ok := pools[name]
 	if !ok {
-		timeout := parseTimeoutMicros
-		if large {
-			timeout *= 4
-		}
-		p = gotreesitter.NewParserPool(e.Language(), gotreesitter.WithParserPoolTimeoutMicros(timeout),
-			gotreesitter.WithParserPoolMemoryBudgetBytes(parseMemoryBudget))
-		pools[k] = p
+		p = newPool(e.Language(), 0)
+		pools[name] = p
 	}
 	return p, p.Language(), nil
 }
 
+// newPool returns a pool for sources of up to size bytes.
+func newPool(lang *gotreesitter.Language, size int) *gotreesitter.ParserPool {
+	timeout := parseTimeoutMicros
+	if size > largeSource {
+		timeout *= 4
+	}
+	return gotreesitter.NewParserPool(lang, gotreesitter.WithParserPoolTimeoutMicros(timeout),
+		gotreesitter.WithParserPoolMemoryBudgetBytes(ParseMemoryBudget))
+}
+
 // ParseTree parses src with the named grammar. The returned Language is
-// needed for Node.Type and Node.ChildByFieldName.
+// needed for Node.Type and Node.ChildByFieldName. The caller gives the tree
+// back with ReleaseTree.
 func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
-	p, lang, err := pool(grammar, len(src) > largeSource)
+	p, lang, err := pool(grammar)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -141,6 +145,9 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 			return nil, nil, fmt.Errorf("parser: %s: not parsed: brackets nested %d deep (limit %d)", grammar, n, 10*maxNesting)
 		}
 	}
+	if len(src) > pooledSource {
+		p = newPool(lang, len(src)) // a parser of its own, garbage when the parse ends
+	}
 	t, err := p.Parse(src)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parser: %s: %w", grammar, err)
@@ -149,29 +156,39 @@ func ParseTree(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.La
 	// so the file counts as failed and is tried again, instead of being
 	// indexed as empty.
 	if r := t.ParseStopReason(); r == gotreesitter.ParseStopTimeout {
+		ReleaseTree(t)
 		return nil, nil, fmt.Errorf("parser: %s: parse stopped: %s", grammar, r)
 	}
-	// For other sources the parse comes first: parseMemoryBudget and the timeout
+	// For other sources the parse comes first: ParseMemoryBudget and the timeout
 	// bound it, and only it tells brackets in a string from unclosed ones.
 	if nestingGuarded[grammar] && t.RootNode().HasError() {
 		if err := CheckNesting(grammar, src); err != nil {
+			ReleaseTree(t)
 			return nil, nil, err
 		}
 	}
 	return t, lang, nil
 }
 
-// importBudget is the source bytes of imported modules parsed at once. The
-// caller's own file holds the index's parse budget meanwhile, so one budget
-// for both would deadlock.
-var importBudget = semaphore.NewWeighted(largeSource)
+// ReleaseTree gives back the memory of a tree; no node of it may be used after.
+func ReleaseTree(t *gotreesitter.Tree) {
+	big := len(t.Source()) > pooledSource
+	t.Release()
+	if big {
+		gotreesitter.DrainArenaPools()
+	}
+}
+
+// importMu lets one imported module be parsed at a time. The caller's own file
+// holds the index's parse budget meanwhile, so one budget for both would
+// deadlock.
+var importMu sync.Mutex
 
 // ParseImported is ParseTree for a module that the analyzer of another file
-// reads (a re-export): modules over largeSource are parsed one at a time.
+// reads (a re-export).
 func ParseImported(grammar string, src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
-	w := min(int64(len(src)), largeSource)
-	_ = importBudget.Acquire(context.Background(), w) // held for one parse, never nested
-	defer importBudget.Release(w)
+	importMu.Lock() // held for one parse, never nested
+	defer importMu.Unlock()
 	return ParseTree(grammar, src)
 }
 
@@ -267,11 +284,13 @@ func Lines(n *gotreesitter.Node) (int, int) {
 	return int(n.StartPoint().Row) + 1, int(n.EndPoint().Row) + 1
 }
 
-// ReleaseParsers drops the pooled parsers and tree-sitter arenas. Call it
-// after a full index run to hand memory back to the OS.
+// ReleaseParsers drops the pooled parsers, the tree-sitter arenas and the
+// decoded grammars (2 to 5 MB each, about 12 ms to decode again). Call it when
+// no parse is due soon; debug.FreeOSMemory then hands the memory back to the OS.
 func ReleaseParsers() {
 	poolMu.Lock()
-	pools = map[poolKey]*gotreesitter.ParserPool{}
+	pools = map[string]*gotreesitter.ParserPool{}
 	poolMu.Unlock()
 	gotreesitter.DrainArenaPools()
+	grammars.PurgeEmbeddedLanguageCache()
 }

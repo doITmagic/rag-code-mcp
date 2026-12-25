@@ -35,7 +35,7 @@ Everything is in `main.go`.
 | Test file | Notes |
 |:---|:---|
 | `main_test.go` | Version line, `/health`, end of stdin, warm start. |
-| `memlimit_test.go` | The memory limit and `GOMEMLIMIT`. |
+| `memlimit_test.go` | The memory limit, `GOMEMLIMIT` and `GOGC`. |
 | `zz_verify_test.go` | HTTP serving, bad config and flags, and the removal of the Ollama container. The removal tests put a fake `docker` script on `PATH` and are skipped on Windows. |
 
 ## Flags
@@ -111,11 +111,32 @@ client a process belongs to. Rotation is described in
 
 ### Memory limit
 
-`setMemoryLimit` sets the Go runtime's soft memory limit to 1 GiB. Without it,
-parallel parsing left 1.3 to 5 GB resident for minutes during indexing. The
-limit makes the garbage collector work harder but does not cap the process.
-Set `GOMEMLIMIT` to choose another value. It does not apply to
-`llama-server`, which is a separate process.
+`setMemoryLimit` makes the garbage collector run when the heap has grown by half
+instead of doubling, and sets the Go runtime's soft memory limit to 256 MiB,
+twice what one parse may hold (`parser.ParseMemoryBudget`). The limit does not
+cap the process: a large workspace can go over it. Set `GOGC` and `GOMEMLIMIT` to
+choose other values. Neither applies to `llama-server`, which is a separate
+process.
+
+Near the limit the collector runs more often and parsing gets slower. Do not set
+`GOMEMLIMIT` much lower on a slow computer: with 160 MiB, on 40% of one core, the
+parse of a 1.2 MB JavaScript module ran into its 3 second timeout, and the files
+that import the module were indexed with wrong targets.
+
+Resident memory of the server process, without `llama-server`, on two cores
+(Linux, i9-14900K, 2026-12-25), with an embedder that takes 100 ms per text:
+
+| Project | Files | Symbols | Peak, while parsing | While embedding |
+|:---|---:|---:|---:|---:|
+| bookstack | 2285 | 11,859 | 121 MB | 64 MB |
+| paperless-ngx | 1098 | 11,653 | 124 MB | 60 MB |
+| excalidraw | 962 | 35,493 | 203 MB | 77 MB |
+
+The last column is the median; it grows with the number of symbols, because the
+names of all of them are held until the run ends. With an embedder that answers
+in 2 ms it is up to 100 MB: freed memory goes back only every 10 seconds. After
+a run the process holds 45 to 55 MB. About 24 MB of every figure is the program
+file itself.
 
 ### Catch-up indexing
 

@@ -1,14 +1,20 @@
 package index
 
 import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/odvcencio/gotreesitter/grammars"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/doITmagic/rag-code-mcp/v2/embed"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 )
 
@@ -48,7 +54,7 @@ func testParseBudget(t *testing.T, size int) {
 	}
 	_, err := e.run(t, nil)
 	require.NoError(t, err)
-	assert.LessOrEqual(t, peak.Load(), int64(max(256<<10, len(big))))
+	assert.LessOrEqual(t, peak.Load(), int64(max(parseBudget, len(big))))
 	assert.GreaterOrEqual(t, peak.Load(), int64(len(big)))
 }
 
@@ -89,6 +95,77 @@ func TestLargeSourceFile(t *testing.T) {
 	_, err = e.run(t, files(b))
 	require.NoError(t, err)
 	assert.Empty(t, e.symbols(t, b))
+}
+
+// heapAnalyzer makes a symbol with 1 MiB of content of every file and records
+// the live heap the run had by then.
+type heapAnalyzer struct {
+	live  *[]uint64
+	files int
+}
+
+func (heapAnalyzer) Language() string     { return "heap" }
+func (heapAnalyzer) Extensions() []string { return []string{".heap"} }
+func (a heapAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
+	if len(f.Source) == parseBudget && len(*a.live) < a.files { // files of the budget's size come one at a time
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		*a.live = append(*a.live, m.HeapAlloc)
+	}
+	return parser.Finalize(f, []parser.Symbol{{Name: filepath.Base(f.Path), Kind: parser.KindChunk, Content: strings.Repeat("x", 1<<20)}}), nil
+}
+
+// The name pass reads every file before any is embedded: it must not hold
+// their content meanwhile.
+func TestNamePassHoldsNoContent(t *testing.T) {
+	var live []uint64
+	const files = 40
+	parser.Register(heapAnalyzer{&live, files})
+	e := newEnv(t)
+	for i := range files {
+		e.write(t, fmt.Sprintf("%02d.heap", i), strings.Repeat("x", parseBudget))
+	}
+	_, err := e.run(t, nil)
+	require.NoError(t, err)
+	require.Len(t, live, files)
+	assert.Less(t, int64(live[files-1])-int64(live[0]), int64(10<<20), "40 MiB of content were parsed")
+}
+
+// treeAnalyzer parses with tree-sitter, as the real analyzers do.
+type treeAnalyzer struct{}
+
+func (treeAnalyzer) Language() string     { return "tree" }
+func (treeAnalyzer) Extensions() []string { return []string{".tree"} }
+func (treeAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
+	tree, _, err := parser.ParseTree("python", f.Source)
+	if err != nil {
+		return nil, err
+	}
+	defer parser.ReleaseTree(tree)
+	return parser.Finalize(f, []parser.Symbol{{Name: "x", Kind: parser.KindChunk, Content: string(f.Source)}}), nil
+}
+
+// The embedding is the long part of a run: the parsers and grammars are gone
+// by then, in a files run too, and after the run.
+func TestNoParserHeldWhileEmbedding(t *testing.T) {
+	parser.Register(treeAnalyzer{})
+	e := newEnv(t)
+	held := []int{}
+	h := &hookEmbedder{Fake: embed.Fake{Dim: 8}, before: func(context.Context, int32) error {
+		n, _ := grammars.EmbeddedLanguageCacheStats()
+		held = append(held, n)
+		return nil
+	}}
+	f := e.write(t, "a.tree", "x = 1\n")
+	_, err := e.run(t, func(o *Options) { o.Embedder = h })
+	require.NoError(t, err)
+	e.write(t, "a.tree", "x = 12\n")
+	_, err = e.run(t, func(o *Options) { o.Embedder = h; o.Files = []string{f} })
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 0}, held)
+	n, _ := grammars.EmbeddedLanguageCacheStats()
+	assert.Zero(t, n)
 }
 
 // Files are embedded in batches, so a batch must still resolve calls into

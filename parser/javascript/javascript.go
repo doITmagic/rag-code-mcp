@@ -97,7 +97,7 @@ func (analyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 				return nil, err
 			}
 			if tree != nil {
-				defer tree.Release()
+				defer parser.ReleaseTree(tree)
 				scripts = append(scripts, script{b, c, tree})
 			}
 		}
@@ -181,7 +181,7 @@ func analyzeScript(grammar string, src []byte, shared *sync.Map, wsRoot, module,
 	if err != nil || tree == nil {
 		return nil, nil, err
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	syms, rels := c.emit(tree)
 	if len(syms) == 0 && c.hidden(tree.RootNode(), false) {
 		return nil, nil, fmt.Errorf("parser: %s: not parsed: syntax errors left no declaration", grammar)
@@ -251,10 +251,10 @@ func parse(parseTree func(string, []byte) (*gotreesitter.Tree, *gotreesitter.Lan
 		return tree, lang, nil
 	}
 	if refused(again, lang) {
-		again.Release()
+		parser.ReleaseTree(again)
 		return tree, lang, nil
 	}
-	tree.Release()
+	parser.ReleaseTree(tree)
 	return again, lang, nil
 }
 
@@ -277,7 +277,7 @@ func scanScript(grammar string, src []byte, shared *sync.Map, wsRoot, module, di
 	// The parse comes first, bounded by parser.ParseTree's timeout and memory
 	// budget: only it tells an apostrophe in JSX text (Don't) from a string.
 	if tree.RootNode().HasError() && unbalanced(src) {
-		tree.Release()
+		parser.ReleaseTree(tree)
 		// an error, so the file counts as failed instead of indexed as empty
 		return nil, nil, fmt.Errorf("parser: %s: not parsed: syntax errors and more than %d unclosed brackets", grammar, maxUnclosed)
 	}

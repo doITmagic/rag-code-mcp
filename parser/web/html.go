@@ -40,7 +40,7 @@ func (htmlAnalyzer) Analyze(f parser.File) ([]parser.Symbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Release()
+	defer parser.ReleaseTree(tree)
 	c := &htmlCtx{f: f, lang: lang, module: moduleName(f), lines: newLineIndex(f.Source)}
 	name := stem(f.Path)
 	c.syms = append(c.syms, parser.Symbol{

@@ -1,6 +1,8 @@
 package javascript
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,4 +127,19 @@ func TestHugeBarrelNotRead(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(ws, "barrel.ts"), []byte(src+pad), 0o644))
 		assert.Equal(t, want, callTarget(t, ws, "app.ts", call, "app.run"), size)
 	}
+}
+
+// A module whose parse fails (here the nesting limit, on a slow computer the
+// timeout) leaves its importers with the plain target, and the log says so.
+func TestBarrelNotParsedIsLogged(t *testing.T) {
+	var log bytes.Buffer
+	old := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(old) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "barrel.js"), []byte("export { aaa as pub } from './impl';\n"+strings.Repeat("(", 1100)), 0o644))
+	call := "import { pub } from './barrel';\nexport function run() { pub(); }\n"
+	assert.Equal(t, "barrel.pub", callTarget(t, ws, "app.js", call, "app.run"))
+	assert.Contains(t, log.String(), "barrel.js")
+	assert.Contains(t, log.String(), "not parsed")
 }

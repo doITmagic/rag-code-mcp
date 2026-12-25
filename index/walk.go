@@ -27,13 +27,13 @@ const (
 	// (bulk), and documents, HTML and Godot scenes are data: hundreds of
 	// chunks nobody asks for by name.
 	largeFile = 256 << 10
-	// parseBudget is the source bytes parsed at once, whatever the CPU count:
-	// tree-sitter can need ~2000x a file's size while it parses. A file over it
-	// takes all of it, so it is parsed alone. The modules it imports have a
-	// budget of their own (parser.ParseImported).
-	parseBudget = largeFile
-	// Two workers: slower on many cores, but a parser keeps the buffers of
-	// the largest file it parsed, and a laptop needs its CPU for the embedding model.
+	// Source bytes parsed at once, whatever the CPU count; a file of this size
+	// or more is parsed alone. A minified bundle needs up to 1000 times its
+	// size. The modules a file imports are parsed one at a time besides
+	// (parser.ParseImported).
+	parseBudget = 64 << 10
+	// Two workers: slower on many cores, but each holds a tree of 15 MB or
+	// more, and a laptop needs its CPU for the embedding model.
 	parseWorkers = 2
 	headSize     = 8 << 10 // bytes inspected for the binary (NUL) check and by bulk
 	// A line this long in the head means minified code or data: the longest
@@ -41,8 +41,9 @@ const (
 	maxHeadLine = 2 << 10
 )
 
-// batchBytes is the source size parsed, embedded and upserted per batch.
-var batchBytes int64 = 4 << 20
+// batchBytes is the source size parsed, embedded and upserted per batch: the
+// symbols of one batch are held until the last of them is embedded.
+var batchBytes int64 = 1 << 20
 
 var lockfiles = map[string]bool{
 	"package-lock.json": true, "yarn.lock": true, "pnpm-lock.yaml": true,

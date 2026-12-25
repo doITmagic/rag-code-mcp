@@ -101,6 +101,11 @@ version until their MCP client restarts them. In the meantime `Replaced` is true
 in each of them, and `tools` adds `RestartNote` to the answers, so that the agent
 asks the user to reconnect.
 
+Restart all AI clients after an update from v2.0.1 or older. An old server that
+stays open can take over the file watcher from a new one that closes, and it
+drops the source files over 256 KiB, which it does not index. The next new server
+puts them back, but has to embed them again.
+
 The keys `auto_update` and `update_source` are described in
 [config](../config/README.md). The first one controls only this automatic
 update: `-update` and the check in `rag_server_info` work without it.

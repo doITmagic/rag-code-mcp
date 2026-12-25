@@ -252,8 +252,8 @@ import path.
 
 A new version or dependency in a `package.json` therefore parses nothing again.
 The first full run over an index that has no key yet for such a monorepo parses
-its JavaScript files once. Their symbols do not change, so nothing is embedded
-again.
+its JavaScript files once. Only the symbols that this version reads differently
+are embedded again.
 
 If the walk finds more than `MaxFiles` files, the run stops with
 `ErrTooManyFiles`. A collection that was just created or empty is deleted, so

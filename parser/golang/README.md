@@ -327,6 +327,8 @@ Relations:
 - The index binds a call on an operand of unknown type by name, and only to a
   concrete method, never to an interface's. An explicit query for a name that an
   interface shares with its implementation asks which one is meant.
+- A call of a struct field that hides a method of an embedded type
+  (`type Mock struct { Do func(); *Base }`, `m.Do()`) is linked to that method.
 - A conversion to a type declared in another file or package, `T(x)` or
   `pkg.T(x)`, is recorded as a `call`.
 - `m[k](x)` is written like the generic call `F[T](x)` and is recorded as a `call`

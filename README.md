@@ -98,9 +98,10 @@ With `auto_update: false` in `config.yaml` nothing is installed on its own, and
 `rag_server_info` still tells you when there is a newer version. More in
 [internal/update](internal/update/README.md).
 
-Files that did not change keep the symbols the older version found. If a release
-note says that a language is read better, ask your assistant to index the project
-from scratch (`rag_index_workspace` with `mode: "recreate"`).
+Files that did not change keep the symbols the older version found, except the
+JavaScript files of a monorepo, which are read once more. If a release note says
+that a language is read better, ask your assistant to index the project from
+scratch (`rag_index_workspace` with `mode: "recreate"`).
 
 ### Uninstall
 
@@ -185,12 +186,15 @@ the answers compared with a list checked by hand:
 | 65 short questions | 98% | 98% | 7% more | 7% less |
 | 36 hard questions, medium and large projects | 95% | 97% | 2% less | 3% less |
 
-Most of these differences are small enough to be chance. The clearest ones, all
-on the hard questions: Sonnet cost 15% less, finding the callers of a method with
-a common name cost 16% less, and working out what a change of an interface
-touches cost 18% more. Among the short questions, those that describe code
-without naming it were answered just as well without RagCode, and 3 seconds
-sooner. On small projects RagCode saved nothing.
+On the short questions both differences are real: with RagCode the answers came
+later and cost less. Haiku gained nothing there, it took 14% longer and cost 13%
+more. The questions that describe code without naming it were answered just as
+well without RagCode, and 3 seconds sooner.
+
+On the hard questions the overall differences are small enough to be chance.
+The clearest parts: Sonnet cost 15% less, finding the callers of a
+method with a common name cost 16% less, and working out what a change of an
+interface touches cost 18% more. On small projects RagCode saved nothing.
 
 So do not install it for the token bill. It is worth having on a large code base,
 for questions about who calls what. We did not measure models that run locally.

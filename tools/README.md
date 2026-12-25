@@ -447,15 +447,18 @@ type stays unknown in these cases:
   `x.constructor === T`, `is_a`, a TypeScript `x is T` function, also inside
   `filter()`.
 - A base class of the owner, a Python `Protocol` or a TypeScript interface.
+- In Go, a field or a method that the files for different systems (`_linux.go`,
+  `_windows.go`, build tags) declare with different types, and a struct field that
+  hides a method of the same name from an embedded type.
 - A library interface that the owner may satisfy, such as `io.Closer`. A Go
   interface with one method counts only in the package of the owner, because
   many types satisfy it by chance.
 
 Limits:
 
-- It is not a type checker. A package that the index does not resolve, such as an
-  npm workspace, counts as a library, and a type from it is another type unless it
-  has the owner's name.
+- It is not a type checker. A package that the index does not resolve, such as one
+  found only through a `{a,b}` pattern of a JavaScript workspace, counts as a
+  library, and a type from it is another type unless it has the owner's name.
 - A generic class is read without its type arguments, except for the lists and
   maps of the language and its frameworks.
 - At most 3000 open relations of a name are looked at, and 24 declarations are
@@ -476,7 +479,9 @@ A call on a variable typed with an interface points to the interface's method,
 not to an implementation. For PHP and Go methods the tool adds those calls.
 `via` holds the interface's qualified name. The object at run time may be a
 different implementation. A query for the interface's own method lists the same
-calls without `via`.
+calls without `via`. A call that the index linked by name alone (`by_name`) is
+listed only for the implementation, because such a call never links to a Go
+interface's method.
 
 *PHP* follows the declared `implements` and `extends`, including parent classes
 and interfaces that extend others. A trait method or an inherited method also
@@ -711,7 +716,9 @@ Describes the server. It has no input and no `index` block, and it never waits.
 
 The values of `embedder.state` and the meaning of `error` are in
 [embed](../embed/README.md#llama). `idle_stop` is how long the loaded model stays
-in memory after the last call, or `never`.
+in memory after the last call, or `never`. After an index run that read long
+texts it is [2 minutes at most](../embed/README.md#idle-stop), whatever the
+answer shows.
 
 `roots` normally shows the saved status of each root. A root that this server is
 indexing or has queued shows live numbers instead. `missing` means that the

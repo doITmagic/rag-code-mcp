@@ -119,9 +119,9 @@ choose other values. Neither applies to `llama-server`, which is a separate
 process.
 
 Near the limit the collector runs more often and parsing gets slower. Do not set
-`GOMEMLIMIT` much lower on a slow computer: with 160 MiB, on 40% of one core, the
-parse of a 1.2 MB JavaScript module ran into its 3 second timeout, and the files
-that import the module were indexed with wrong targets.
+`GOMEMLIMIT` much lower on a slow computer: the parse of a large file can then
+run into its [timeout](../../parser/README.md#tree-sitter-helpers-tsgo), and the
+file counts as failed.
 
 Resident memory of the server process, without `llama-server`, on two cores
 (Linux, i9-14900K, 2026-12-25), with an embedder that takes 100 ms per text:

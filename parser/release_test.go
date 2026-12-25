@@ -30,7 +30,8 @@ func TestLargeTreeLeavesNoBuffers(t *testing.T) {
 		runtime.ReadMemStats(&m)
 		return int64(m.HeapAlloc)
 	}
-	t.Cleanup(ReleaseParsers)
+	defer func(old uint64) { parseTimeoutMicros = old; ReleaseParsers() }(parseTimeoutMicros)
+	parseTimeoutMicros *= 100 // -race
 	parse("f(1)")
 	before := live()
 	parse(big.String())

@@ -17,16 +17,19 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/doITmagic/rag-code-mcp/v2/engine"
 	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/app"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/uninstall"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
+	"github.com/doITmagic/rag-code-mcp/v2/tools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -48,8 +51,11 @@ func main() {
 	flag.Parse()
 	// Parsing stops at the first non-flag argument; flags after it would be ignored silently.
 	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "unexpected argument %q (flags only; see -h)\n", flag.Arg(0))
-		os.Exit(2)
+		if err := command(*cfgPath, flag.Args()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
 	}
 
 	if *showVersion {
@@ -76,6 +82,50 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// command answers one terminal command (tools.Commands) about the project
+// around the current directory, from the index the servers keep up to date: it
+// starts no index run and no watcher.
+func command(cfgPath string, args []string) error {
+	if !slices.Contains([]string{"show", "uses", "callers", "find"}, args[0]) {
+		return fmt.Errorf("unexpected argument %q (see -h); commands:\n%s", args[0], tools.Commands)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	setMemoryLimit()
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	cfg.WatchEnabled, cfg.AutoIndex, cfg.EmbedWarmStart = false, false, false
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	known, err := engine.ReadRoots()
+	if err != nil {
+		return err
+	}
+	root := dir
+	for !slices.Contains(known, root) {
+		up := filepath.Dir(root)
+		if up == root {
+			return fmt.Errorf("%s is in no indexed project", dir)
+		}
+		root = up
+	}
+	a, err := app.New(app.Options{Config: cfg, Version: Version})
+	if err != nil {
+		return err
+	}
+	defer a.Close(context.Background())
+	out, err := tools.Command(ctx, a.Engine, cfg, root, args[0], args[1:])
+	fmt.Print(out)
+	return err
 }
 
 // updateNow is -update: install a newer release from update_source (GitHub

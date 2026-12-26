@@ -36,7 +36,7 @@ func TestGrepIgnoredFilesUseUpTheCap(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("r%05d.fk", i)), []byte("func R\n"), 0o644))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/z.fk"), []byte("func Z\n  uses seoField\n"), 0o644))
-	hits, cut := v.t.grep(context.Background(), v.root, v.root, "seoField")
+	hits, cut := v.t.grep(context.Background(), v.root, v.root, "seoField", grepHits)
 	require.Len(t, hits, 1, "the only real file holding the word was never read (cut=%v)", cut)
 	assert.False(t, cut)
 }
@@ -53,7 +53,7 @@ func TestGrepUnreadableDirStopsSearch(t *testing.T) {
 	require.NoError(t, os.Chmod(locked, 0))
 	t.Cleanup(func() { os.Chmod(locked, 0o755) })
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/z.fk"), []byte("func Z\n  uses lockField\n"), 0o644))
-	hits, cut := v.t.grep(context.Background(), v.root, v.root, "lockField")
+	hits, cut := v.t.grep(context.Background(), v.root, v.root, "lockField", grepHits)
 	require.Len(t, hits, 1, "pkg/z.fk comes after db-data and was never read (cut=%v)", cut)
 }
 
@@ -67,17 +67,17 @@ func TestGrepIgnoresDiacritics(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/d.fk"),
 		[]byte("func D\n  label Salvează\n  label Salveaza\n  label Salveazăă\n  label Șterge țară\n"), 0o644))
 	for _, word := range []string{"Salveaza", "Salvează"} {
-		hits, cut := v.t.grep(context.Background(), v.root, v.root, word)
+		hits, cut := v.t.grep(context.Background(), v.root, v.root, word, grepHits)
 		require.Len(t, hits, 2, word)
 		assert.Equal(t, "label Salvează", hits[0].Text, word)
 		assert.Equal(t, 2, hits[0].Line, word)
 		assert.Equal(t, 3, hits[1].Line, word)
 		assert.False(t, cut)
 	}
-	hits, _ := v.t.grep(context.Background(), v.root, v.root, "Sterge")
+	hits, _ := v.t.grep(context.Background(), v.root, v.root, "Sterge", grepHits)
 	require.Len(t, hits, 1)
 	assert.Equal(t, "label Șterge țară", hits[0].Text)
-	hits, _ = v.t.grep(context.Background(), v.root, v.root, "tara")
+	hits, _ = v.t.grep(context.Background(), v.root, v.root, "tara", grepHits)
 	assert.Len(t, hits, 1)
 }
 
@@ -110,7 +110,7 @@ func TestGrepReadsFileWithLateNULByte(t *testing.T) {
 	v := newEnv(t, false, nil)
 	body := "func N\n" + strings.Repeat("  label padding padding padding\n", 400) + "  label late\x00sentinel Zebra\n"
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/n.fk"), []byte(body), 0o644))
-	hits, _ := v.t.grep(context.Background(), v.root, v.root, "Zebra")
+	hits, _ := v.t.grep(context.Background(), v.root, v.root, "Zebra", grepHits)
 	require.Len(t, hits, 1)
 	assert.Equal(t, 402, hits[0].Line)
 }

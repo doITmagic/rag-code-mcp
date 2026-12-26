@@ -100,7 +100,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 	var g *grepRun
 	defer func() { g.stop() }()
 	if isIdentifier(in.Query) {
-		g = t.startGrep(ctx, w.Root, f.PathPrefix, in.Query)
+		g = t.startGrep(ctx, w.Root, f.PathPrefix, in.Query, grepHits)
 		exact, err := byName(ctx, w, f, in.Query, max(exactLimit, in.Limit+1))
 		if err != nil {
 			return t.searchErr(ctx, w, in, f, err)

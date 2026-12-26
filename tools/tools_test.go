@@ -787,12 +787,12 @@ func TestGrepBesideIndex(t *testing.T) {
 func TestGrepTruncated(t *testing.T) {
 	v := newEnv(t, false, nil)
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/many.fk"), []byte("func Many\n"+strings.Repeat("  uses manyField\n", grepHits+5)), 0o644))
-	hits, cut := v.t.grep(context.Background(), v.root, v.root, "manyField")
+	hits, cut := v.t.grep(context.Background(), v.root, v.root, "manyField", grepHits)
 	assert.Len(t, hits, grepHits)
 	assert.True(t, cut)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	hits, cut = v.t.grep(ctx, v.root, v.root, "manyField")
+	hits, cut = v.t.grep(ctx, v.root, v.root, "manyField", grepHits)
 	assert.Empty(t, hits)
 	assert.True(t, cut, "a cancelled search is not a complete one")
 	g := &grepRun{word: "manyField", cancel: func() {}, done: make(chan struct{}), truncated: true}

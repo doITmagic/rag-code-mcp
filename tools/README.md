@@ -54,6 +54,7 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`grep.go`](grep.go) | the text search that runs beside an index lookup |
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
 | [`compact.go`](compact.go) | the one-line rows of both |
+| [`textcheck.go`](textcheck.go) | the [text check](#text-check) of `rag_find_usages` |
 | [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
 | [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
 | [`receivers_go.go`](receivers_go.go) | reads the source of a Go caller for them with `go/parser`, the other languages use tree-sitter |
@@ -370,6 +371,7 @@ of each.
 | `by_name` | how many of them were matched by name only |
 | `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
 | `unresolved` | the first 20 of those, one line each with the file in front |
+| `text_only` | source lines that may use the symbol and are not known to the index, see [Text check](#text-check) |
 | `truncated` | `true` when there are, or may be, more callers than listed |
 
 #### One line per usage
@@ -623,6 +625,35 @@ the answer therefore also lists:
 In Go only the methods of types that satisfy the interface count. For an interface
 with a single method they must be in its own package, because many types satisfy it
 by chance. `rag_call_hierarchy` does not follow overrides downwards.
+
+#### Text check
+
+An agent that gets a list of usages often searches the name again, to see whether the
+list is complete. For a function or a method the tool does this itself. It
+searches the name as a whole word in the source files of the symbol's language and says
+in the message where the lines went:
+
+```
+text check: "fire" is on 9 lines of the php files: 5 in this list, 3 declarations,
+imports, comments or other text, 1 not known to the index, in data.text_only
+```
+
+The other groups are the calls in `data.unresolved` and the usages of other symbols of
+that name. When no line is left over, the message ends with `a grep finds nothing more`.
+
+`text_only` holds the first 10 lines that are left, code before tests and calls before
+other lines. Typical ones are calls in a callback at the top level of a module, a mock such as
+`@patch("shop.tasks.run")` and a method passed as a value. They may belong to another
+symbol of that name.
+
+A line counts as other text when the name stands only in a comment, a docstring, prose
+in a string or an assignment, or, for a method, has no object in front. This is decided
+from the text and not by a parser, so it can be wrong for unusual code. A name built at run
+time is found by neither search.
+
+There is no check when the list is empty (the message then gives the [text
+search](#the-grep-lines) instead), when it was cut by `limit`, or when the name is on more than
+2000 lines.
 
 #### Limits
 

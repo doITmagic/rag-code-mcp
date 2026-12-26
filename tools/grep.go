@@ -45,10 +45,10 @@ type grepRun struct {
 // startGrep searches the source files under start (root when empty) for the
 // last segment of name (the whole name when that starts with no letter, _ or $) as a
 // whole word. It is bounded by work (grepFiles,
-// grepHits), not by a clock: a slow disk only takes longer, and the request's
+// most lines), not by a clock: a slow disk only takes longer, and the request's
 // own context ends it. Call stop when the index answered, or add to wait for
 // the lines.
-func (t *tools) startGrep(ctx context.Context, root, start, name string) *grepRun {
+func (t *tools) startGrep(ctx context.Context, root, start, name string, most int) *grepRun {
 	word := name[strings.LastIndexAny(name, ".:/\\")+1:]
 	if r, _ := utf8.DecodeRuneInString(word); r != '_' && r != '$' && !unicode.IsLetter(r) {
 		word = name // "model-v3.1" is one name, not the word "1"
@@ -64,7 +64,7 @@ func (t *tools) startGrep(ctx context.Context, root, start, name string) *grepRu
 	ctx, g.cancel = context.WithCancel(ctx)
 	go func() {
 		defer close(g.done)
-		g.hits, g.truncated = t.grep(ctx, root, start, word)
+		g.hits, g.truncated = t.grep(ctx, root, start, word, most)
 	}()
 	return g
 }
@@ -92,6 +92,9 @@ func (g *grepRun) add(msg string, data map[string]any) string {
 	}
 	<-g.done
 	g.cancel()
+	if len(g.hits) > grepHits {
+		g.hits, g.truncated = g.hits[:grepHits], true
+	}
 	if len(g.hits) == 0 && !g.truncated {
 		where := ""
 		if g.under != "" {
@@ -114,9 +117,9 @@ func (g *grepRun) add(msg string, data map[string]any) string {
 	return msg + "; " + note
 }
 
-// grep returns at most grepHits lines of at most grepFiles source files that
+// grep returns at most most lines of at most grepFiles source files that
 // hold word as a whole word; truncated says the search stopped early.
-func (t *tools) grep(ctx context.Context, root, start, word string) (hits []GrepHit, truncated bool) {
+func (t *tools) grep(ctx context.Context, root, start, word string, most int) (hits []GrepHit, truncated bool) {
 	// Compared without diacritics on both sides: "Salveaza" finds "Salvează".
 	plain := unaccent([]byte(word))
 	if len(plain) == 0 { // only combining marks: an empty pattern would match every line
@@ -133,7 +136,7 @@ func (t *tools) grep(ctx context.Context, root, start, word string) (hits []Grep
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
 	for i, path := range files {
-		if ctx.Err() != nil || int(found.Load()) > grepHits { // later files cannot reach the first grepHits lines
+		if ctx.Err() != nil || int(found.Load()) > most { // later files cannot reach the first lines
 			break
 		}
 		sem <- struct{}{}
@@ -145,7 +148,7 @@ func (t *tools) grep(ctx context.Context, root, start, word string) (hits []Grep
 			}
 			sc := bufio.NewScanner(bytes.NewReader(src))
 			sc.Buffer(nil, len(src)+1)
-			for n := 1; sc.Scan() && len(per[i]) <= grepHits; n++ {
+			for n := 1; sc.Scan() && len(per[i]) <= most; n++ {
 				if re.Match(unaccent(sc.Bytes())) {
 					per[i] = append(per[i], GrepHit{FilePath: path, Line: n, Text: lineText([]string{sc.Text()}, 1), Match: "grep"})
 					found.Add(1)
@@ -157,8 +160,8 @@ func (t *tools) grep(ctx context.Context, root, start, word string) (hits []Grep
 	for _, h := range per {
 		hits = append(hits, h...)
 	}
-	if len(hits) > grepHits {
-		return hits[:grepHits], true
+	if len(hits) > most {
+		return hits[:most], true
 	}
 	return hits, truncated || ctx.Err() != nil
 }

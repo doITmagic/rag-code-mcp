@@ -417,7 +417,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if res != nil {
 		return res, nil, nil
 	}
-	g := t.startGrep(ctx, w.Root, "", in.Symbol)
+	g := t.startGrep(ctx, w.Root, "", in.Symbol, checkHits)
 	defer g.stop()
 	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
@@ -605,6 +605,20 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	if total > 0 && (sym.Kind == parser.KindFunction || sym.Kind == parser.KindMethod) {
 		msg += "; direct callers only: rag_call_hierarchy follows the chain above them"
+		if !cut && !many {
+			var listed, unknown []spot
+			for _, f := range files {
+				for _, u := range f.Usages {
+					if u.Kind != relOverrides {
+						listed = append(listed, spot{f.FilePath, u.Line})
+					}
+				}
+			}
+			for _, p := range open {
+				unknown = append(unknown, spot{p.caller.FilePath, p.rel.Line})
+			}
+			msg += textCheck(ctx, w, g, sym, listed, unknown, data)
+		}
 	}
 	if total == 0 { // nothing in the index: show where the text has the name
 		msg = g.add(msg, data)
@@ -1440,7 +1454,7 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 	if res != nil {
 		return res, nil, nil
 	}
-	g := t.startGrep(ctx, w.Root, "", in.Symbol)
+	g := t.startGrep(ctx, w.Root, "", in.Symbol, grepHits)
 	defer g.stop()
 	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {

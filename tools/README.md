@@ -650,7 +650,8 @@ imports, comments or other text, 1 not known to the index, in data.text_only
 ```
 
 The other groups are the calls in `data.unresolved` and the usages of other symbols of
-that name. When no line is left over, the message ends with `a grep finds nothing more`.
+that name, with up to 6 of those symbols: `3 of other symbols of that name
+(DrawShapeTrail.endPath, LaserTrails.endPath)`. When no line is left over, the message ends with `a grep finds nothing more`.
 
 `text_only` holds the first 10 lines that are left, code before tests and calls before
 other lines. Typical ones are calls in a callback at the top level of a module, a mock such as

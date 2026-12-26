@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	checkHits = 2000 // lines with the name a text check looks at, more are not checked
-	textOnly  = 10   // of those the index does not know, how many are shown
-	callSpan  = 30   // lines from the start of a call to the name in it: a chain over several lines
+	checkHits  = 2000 // lines with the name a text check looks at, more are not checked
+	textOnly   = 10   // of those the index does not know, how many are shown
+	otherNames = 6    // other symbols of the name that are named
+	callSpan   = 30   // lines from the start of a call to the name in it: a chain over several lines
 )
 
 // Lines that name a function without using it. The declarations come from the
@@ -37,8 +38,9 @@ type spot struct {
 // textCheck compares the source lines holding the name of sym with what the
 // index knows about them, so an agent need not grep the name again to see
 // whether the answer is complete. listed and open are the calls the answer
-// holds. "" when the lines are too many to say.
-func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser.Symbol, listed, open []spot, data map[string]any) string {
+// holds; others are the symbols of the name that calls were left out for, named
+// so that an agent need not look those lines up. "" when the lines are too many to say.
+func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser.Symbol, listed, open []spot, others []string, data map[string]any) string {
 	<-g.done
 	if g.truncated || g.word != sym.Name {
 		return ""
@@ -51,13 +53,15 @@ func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser
 			text[spot{h.FilePath, h.Line}] = h.Text
 		}
 	}
-	mark := func(s spot, as string) {
+	mark := func(s spot, as string) bool {
 		at := lines[s.file]
 		if i := sort.SearchInts(at, s.line); i < len(at) && at[i] <= s.line+callSpan {
 			if k := (spot{s.file, at[i]}); group[k] == "" {
 				group[k] = as
+				return true
 			}
 		}
+		return false
 	}
 	for _, s := range listed {
 		mark(s, "listed")
@@ -78,7 +82,11 @@ func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser
 				}
 				for _, r := range h.Symbol.Relations {
 					if r.TargetName == sym.Name && r.Kind != parser.RelImports {
-						mark(spot{h.Symbol.FilePath, r.Line}, "other")
+						if mark(spot{h.Symbol.FilePath, r.Line}, "other") && r.TargetQualifiedName != "" {
+							if o := shortRef(r.TargetQualifiedName); !slices.Contains(others, o) {
+								others = append(others, o)
+							}
+						}
 					}
 				}
 			}
@@ -108,9 +116,18 @@ func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser
 		}
 		n[as]++
 	}
+	slices.Sort(others)
+	others = slices.Compact(others)
+	named := ""
+	if k := len(others); k > 0 {
+		if named = " (" + strings.Join(others[:min(k, otherNames)], ", "); k > otherNames {
+			named += fmt.Sprintf(" and %d more", k-otherNames)
+		}
+		named += ")"
+	}
 	var parts []string
 	for _, p := range []struct{ as, says string }{
-		{"listed", "in this list"}, {"open", "in data.unresolved"}, {"other", "of other symbols of that name"}, {"no use", "declarations, imports, comments or other text"},
+		{"listed", "in this list"}, {"open", "in data.unresolved"}, {"other", "of other symbols of that name" + named}, {"no use", "declarations, imports, comments or other text"},
 	} {
 		if n[p.as] > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", n[p.as], p.says))
@@ -211,4 +228,10 @@ func noCode(lines []string, n int, lang string) bool {
 		}
 	}
 	return false
+}
+
+// shortRef is Class.method of a qualified name.
+func shortRef(qn string) string {
+	parts := strings.Split(strings.ReplaceAll(parser.Normalize(qn), ".default", ""), ".")
+	return strings.Join(parts[max(0, len(parts)-2):], ".")
 }

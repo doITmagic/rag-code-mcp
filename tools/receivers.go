@@ -364,6 +364,7 @@ type receivers struct {
 	busy    map[string]bool     // symbols whose type is being worked out: recursion ends as unknown
 	steps   int
 	over    map[string]string // class of a method overriding the asked one -> its shown name; filled by findUsages
+	others  []string          // the methods of the name on the classes a call was left out for, for the text check
 }
 
 func newReceivers(ctx context.Context, w *engine.Workspace) *receivers {
@@ -823,6 +824,9 @@ func (q *question) verdict(t typ, p *pending) string {
 	if !ok {
 		v = q.compare(t)
 		q.seen[key] = v
+		if v == "no" && t.qn != "" {
+			q.others = append(q.others, shortName(classRef(t.qn))+"."+q.sym.Name)
+		}
 	}
 	if via, ok := strings.CutPrefix(v, "via "); ok {
 		p.via = via

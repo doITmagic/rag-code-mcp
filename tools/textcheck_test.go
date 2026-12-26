@@ -23,7 +23,7 @@ func TestTextCheckOfUsages(t *testing.T) {
 	})
 	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Order.close"})
 	require.Equal(t, "ok", r.Status, r.Message)
-	assert.Contains(t, r.Message, `; text check: "close" is on 9 lines of the python files: 1 in this list, 1 in data.unresolved, 1 of other symbols of that name, 3 declarations, imports, comments or other text, 3 not known to the index, in data.text_only`)
+	assert.Contains(t, r.Message, `; text check: "close" is on 9 lines of the python files: 1 in this list, 1 in data.unresolved, 1 of other symbols of that name (Shop.close), 3 declarations, imports, comments or other text, 3 not known to the index, in data.text_only`)
 	var out struct {
 		TextOnly []string `json:"text_only"`
 	}

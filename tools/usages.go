@@ -617,7 +617,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 			for _, p := range open {
 				unknown = append(unknown, spot{p.caller.FilePath, p.rel.Line})
 			}
-			msg += textCheck(ctx, w, g, sym, listed, unknown, data)
+			msg += textCheck(ctx, w, g, sym, listed, unknown, r.others, data)
 		}
 	}
 	if total == 0 { // nothing in the index: show where the text has the name

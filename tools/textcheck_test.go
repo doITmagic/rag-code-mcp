@@ -28,7 +28,7 @@ func TestTextCheckOfUsages(t *testing.T) {
 		TextOnly []string `json:"text_only"`
 	}
 	data(t, r, &out)
-	assert.Equal(t, []string{"shop/late.py:4 Shop().close()", "shop/late.py:3 late = [Shop.close]", "shop/views.py:16 return map(o.close, [1])"}, out.TextOnly)
+	assert.Equal(t, []string{"shop/late.py:4 Shop().close()", "shop/late.py:3 late: late = [Shop.close]", "shop/views.py:16 three: return map(o.close, [1])"}, out.TextOnly)
 
 	v.addFiles(t, map[string]string{"shop/late.py": "", "shop/views.py": "from shop.models import Order\n\n\ndef one(o: Order):\n    o.close()\n"})
 	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Order.close"})
@@ -89,4 +89,33 @@ func TestTextUseNeedsTheLinesAbove(t *testing.T) {
 	assert.True(t, noCode([]string{"import {", "  type Order,", "  run,", `} from "./shop";`}, 3, "javascript"))
 	assert.True(t, noCode([]string{"/*", "  run() starts it", "*/"}, 2, "javascript"))
 	assert.False(t, noCode([]string{`const all = "src/*";`, "run()"}, 2, "javascript"))
+}
+
+// A call in a member or constant that is no symbol of the index (a throttled
+// function, an action object) says whose code it is: without it an agent
+// answered "no other caller" or opened the file.
+func TestTextOnlyLinesNameWhatHoldsThem(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"src/portal.ts": "export class Portal {\n  cast(n: number) {}\n}\n",
+		"src/collab.ts": "import { Portal } from './portal';\nimport { throttle } from 'x';\n\nexport class Collab {\n  portal = new Portal();\n\n" +
+			"  queue = throttle(() => {\n    this.portal.cast(\n      1,\n    );\n  }, 10);\n}\n\n" +
+			"export const action = register({\n  perform: () => {\n    const p = new Portal();\n    p.cast(2);\n  },\n});\n",
+		"shop/__init__.py": "",
+		"shop/models.py":   "class Order:\n    def close(self):\n        pass\n\n\ndef end(o: Order):\n    o.close()\n",
+		"shop/late.py":     "from shop.models import Order\n\n\nclass Late:\n    done = [Order.close]\n\n    def run(self):\n        x = [Order.close]\n\n\nOrder.close()\n",
+		"app/Order.php":    "<?php\nclass Order {\n  public function shut() {}\n  public function end() {\n    $this->shut();\n  }\n}\n",
+		"app/late.php":     "<?php\nclass Late {\n  public function run() {\n    return [Order::class, 'shut'];\n  }\n}\n",
+	})
+	ask := func(symbol string) []string {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct {
+			TextOnly []string `json:"text_only"`
+		}
+		data(t, r, &out)
+		return out.TextOnly
+	}
+	assert.Equal(t, []string{"src/collab.ts:8 Collab.queue: this.portal.cast("}, ask("Portal.cast"))
+	assert.Equal(t, []string{"shop/late.py:11 Order.close()", "shop/late.py:5 Late.done: done = [Order.close]", "shop/late.py:8 Late.run: x = [Order.close]"}, ask("Order.close"))
+	assert.Equal(t, []string{"app/late.php:4 Late.run: return [Order::class, 'shut'];"}, ask("Order.shut"))
 }

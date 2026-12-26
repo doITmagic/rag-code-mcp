@@ -660,6 +660,11 @@ other lines. Typical ones are calls in a callback at the top level of a module, 
 `@patch("shop.tasks.run")` and a method passed as a value. They may belong to another
 symbol of that name.
 
+Each line names the function, member or constant it is in, also one that is no symbol of
+the index: `src/collab.ts:984 Collab.queue: this.portal.cast(` for a call inside
+`queue = throttle(() => {...})`. A line at the top level of a file has no name, nor has one
+in a file over 256 KiB.
+
 A line counts as other text when the name stands only in a comment, a docstring, prose
 in a string or an assignment, or, for a method, has no object in front. This is decided
 from the text and not by a parser, so it can be wrong for unusual code. A name built at run

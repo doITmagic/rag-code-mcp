@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -38,13 +39,14 @@ type spot struct {
 // textCheck compares the source lines holding the name of sym with what the
 // index knows about them, so an agent need not grep the name again to see
 // whether the answer is complete. listed and open are the calls the answer
-// holds; others are the symbols of the name that calls were left out for, named
+// holds; recv.others are the symbols of the name that calls were left out for, named
 // so that an agent need not look those lines up. "" when the lines are too many to say.
-func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser.Symbol, listed, open []spot, others []string, data map[string]any) string {
+func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser.Symbol, listed, open []spot, recv *receivers, data map[string]any) string {
 	<-g.done
 	if g.truncated || g.word != sym.Name {
 		return ""
 	}
+	others := recv.others
 	lines, group := map[string][]int{}, map[spot]string{}
 	text := map[spot]string{}
 	for _, h := range g.hits {
@@ -145,11 +147,59 @@ func textCheck(ctx context.Context, w *engine.Workspace, g *grepRun, sym *parser
 		}
 		var out []string
 		for _, s := range rest[:min(len(rest), textOnly)] {
-			out = append(out, fmt.Sprintf("%s:%d %s", relPath(w.Root, s.file), s.line, text[s]))
+			out = append(out, fmt.Sprintf("%s:%d %s%s", relPath(w.Root, s.file), s.line, recv.holder(s, sym.Language), text[s]))
 		}
 		data["text_only"] = out
 	}
 	return fmt.Sprintf("; text check: %q is on %d lines of the %s files: %s%s", sym.Name, len(text), sym.Language, strings.Join(parts, ", "), end)
+}
+
+// reHolder are the kinds of source nodes that give their name to the code in them.
+var reHolder = regexp.MustCompile(`^(class|interface|trait|enum|function|method|public_field|field|generator_function|abstract_class)_(declaration|definition)$|^variable_declarator$`)
+
+// holder is "Class.member: " or "name: " of what is declared around a line,
+// also of what is no symbol of the index: queue = throttle(() => {...}). ""
+// for a line outside of all, or a file that is not parsed.
+func (r *receivers) holder(s spot, lang string) string {
+	lines := readLines(r.w.Root, s.file)
+	src := strings.Join(lines, "\n")
+	if s.line > len(lines) || len(src) > maxHeld/4 {
+		return ""
+	}
+	if lang == "php" { // unit writes it
+		src = strings.Replace(src, "<?php", "", 1)
+	}
+	u := r.unit(&parser.Symbol{ID: "file:" + s.file, FilePath: s.file, Language: lang, Content: src, StartLine: 1})
+	if u == nil {
+		return ""
+	}
+	rows := bytes.SplitAfterN(u.src, []byte("\n"), s.line+1)
+	at := 0
+	for _, l := range rows[:s.line-1] {
+		at += len(l)
+	}
+	at += len(rows[s.line-1]) - len(bytes.TrimLeft(rows[s.line-1], " \t"))
+	var names []string
+	inner := true // what a class holds gives a name too, what a function holds does not
+	walk(u.root, func(n *node) bool {
+		if int(n.from) > at || int(n.to) <= at || !inner {
+			return false
+		}
+		if reHolder.MatchString(n.kind) {
+			if name := u.text(u.field(n, "name", "property")); name != "" {
+				names = append(names, name)
+				inner = !strings.Contains(n.kind, "function") && !strings.Contains(n.kind, "method") && !strings.Contains(n.kind, "field") && n.kind != "variable_declarator"
+			}
+		} else if n.kind == "assignment" && lang == "python" {
+			names = append(names, u.text(u.field(n, "left")))
+			inner = false
+		}
+		return true
+	})
+	if len(names) == 0 {
+		return ""
+	}
+	return strings.Join(names, ".") + ": "
 }
 
 // textUse says whether a source line may use the function or method name: the

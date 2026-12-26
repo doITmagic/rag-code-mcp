@@ -417,7 +417,10 @@ queues a full run, since the file may now be an older copy.
 `rag_index_workspace` calls `WriteIDERules` when `auto_create_ide_rules` is on.
 The engine never calls it by itself. It writes:
 
-- `.ragcode/RAGCODE.md`, a short guide to the tools for AI agents;
+- `.ragcode/RAGCODE.md`, a short guide to the tools for AI agents, and to the
+  command `ragcode` when it is installed next to the running server
+  (`CommandRules`). The guide names the whole path of the command when the `PATH` of
+  the server does not lead to it;
 - `.ragcode/.gitignore` with `*`, which keeps the directory out of git without
   touching the project's own ignore file;
 - one pointer line, `IDEPointer`, in the agent instruction files.

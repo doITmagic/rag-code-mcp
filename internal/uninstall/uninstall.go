@@ -35,7 +35,7 @@ type Options struct {
 
 // owned lists what RagCode writes below its global directory: a directory and a
 // pattern for the names in it.
-var owned = []string{"config.yaml", "roots.json*", "bin/rag-code-mcp*", "bin/.rag-code-mcp-*", "logs/ragcode.log*",
+var owned = []string{"config.yaml", "roots.json*", "bin/rag-code-mcp*", "bin/.rag-code-mcp-*", "bin/ragcode", "bin/ragcode.*", "logs/ragcode.log*",
 	"cache/update.*", "cache/llama.lock", "cache/ollama-removed", "cache/ollama-volume-pending", "index/ragcode-" + strings.Repeat("[0-9a-f]", 16), "llama/b[0-9]*-cpu", "llama/b[0-9]*-vulkan", "llama/.b[0-9]*", "llama/.download-*",
 	"models/" + llama.ModelName + ".gguf", "models/.download-*", "run/llama-*.json"}
 

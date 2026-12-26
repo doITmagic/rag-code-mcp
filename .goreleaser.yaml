@@ -152,6 +152,7 @@ brews:
     install: |
       bin.install "rag-code-mcp"
       bin.install "rag-code-install"
+      bin.install_symlink "rag-code-mcp" => "ragcode"
     
     test: |
       system "#{bin}/rag-code-mcp --version"

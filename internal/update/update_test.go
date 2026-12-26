@@ -364,3 +364,39 @@ func TestGetSaysWhenARequestLimitEnds(t *testing.T) {
 	h := http.Header{"Retry-After": {"90"}}
 	assert.WithinDuration(t, time.Now().Add(90*time.Second), retryAt(h), 5*time.Second)
 }
+
+// The command ragcode is the server under a short name. It follows the binary
+// through an update and takes the place of a link that leads elsewhere.
+func TestLinkCommand(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, binaryName())
+	require.NoError(t, os.WriteFile(bin, []byte("one"), 0o755))
+	same := func() bool {
+		a, err := os.Stat(CommandPath(bin))
+		require.NoError(t, err)
+		b, err := os.Stat(bin)
+		require.NoError(t, err)
+		return os.SameFile(a, b)
+	}
+	require.NoError(t, LinkCommand(bin))
+	assert.True(t, same())
+	require.NoError(t, LinkCommand(bin)) // nothing to do
+
+	next := filepath.Join(dir, "next")
+	require.NoError(t, os.WriteFile(next, []byte("two"), 0o755))
+	require.NoError(t, Replace(next, bin))
+	require.NoError(t, LinkCommand(bin))
+	assert.True(t, same())
+	b, err := os.ReadFile(CommandPath(bin))
+	require.NoError(t, err)
+	assert.Equal(t, "two", string(b))
+
+	require.NoError(t, os.Remove(CommandPath(bin)))
+	require.NoError(t, os.WriteFile(CommandPath(bin), []byte("old"), 0o755))
+	require.NoError(t, LinkCommand(bin))
+	assert.True(t, same())
+	left, err := filepath.Glob(filepath.Join(dir, "*.new"))
+	require.NoError(t, err)
+	assert.Empty(t, left)
+	assert.Error(t, LinkCommand(filepath.Join(dir, "none", "rag-code-mcp")))
+}

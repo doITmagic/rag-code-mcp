@@ -304,6 +304,14 @@ func run(ctx context.Context, cfgPath, httpAddr, logLevel string) error {
 	}
 	log := config.NewLogger(cfg.LogLevel, out).With("pid", os.Getpid()) // every server process writes the same file
 
+	bin := uninstall.Binary(config.HomeDir())
+	exe, err := os.Executable()
+	installed := err == nil && sameFile(exe, bin)
+	if installed { // before app.New, whose instructions name the command
+		if err := update.LinkCommand(bin); err != nil {
+			log.Warn("the command ragcode could not be made", "err", err)
+		}
+	}
 	a, err := app.New(app.Options{Config: cfg, Version: Version, Log: log})
 	if err != nil {
 		return err
@@ -312,13 +320,11 @@ func run(ctx context.Context, cfgPath, httpAddr, logLevel string) error {
 	// disk is not cut off with its state half written.
 	defer a.Close(context.Background())
 	log.Info("rag-code-mcp starting", "version", Version, "http", httpAddr)
-	if exe, err := os.Executable(); err == nil {
-		if bin := uninstall.Binary(config.HomeDir()); sameFile(exe, bin) {
-			update.Remember(bin) // tool answers ask for a restart once it is replaced
-			// Only the installed binary: a build run from elsewhere (a test, a
-			// second home) must not remove a container another install uses.
-			go removeOllama(ctx, config.HomeDir(), log)
-		}
+	if installed {
+		update.Remember(bin) // tool answers ask for a restart once it is replaced
+		// Only the installed binary: a build run from elsewhere (a test, a
+		// second home) must not remove a container another install uses.
+		go removeOllama(ctx, config.HomeDir(), log)
 	}
 	if cfg.AutoUpdate {
 		go autoUpdate(ctx, cfg.UpdateSource, log)

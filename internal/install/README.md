@@ -20,7 +20,7 @@ graph LR
     IN -->|Targets, Write, Remove| IDE[internal/idepaths]
     IN -->|Ask, Mark, Binary, StopProcess, FindOllama,<br/>DropOllamaContainer, RemoveOllamaVolume| UN[internal/uninstall]
     IN -->|FromConfig, ServerPaths, Ensure| LL[internal/llama]
-    IN -->|Replace| UPD[internal/update]
+    IN -->|Replace, LinkCommand| UPD[internal/update]
     IN -->|removal of v1| DOCKER[docker CLI]
     UN --> DOCKER
 ```
@@ -65,7 +65,7 @@ flowchart TD
     B -- no --> X[error]
     B -- yes --> C{already installed and not -y?}
     C -- answer no --> Y[error: cancelled]
-    C -- yes / -y --> E[StopProcess, copy binary]
+    C -- yes / -y --> E[StopProcess, copy binary,<br/>link the command ragcode]
     E --> F[config.Load: keep or write config.yaml]
     F --> D[removeV1 if ~/.local/share/ragcode exists]
     D --> H[remove ragcode-ollama container and volume;<br/>stop left-over llama-server]
@@ -87,6 +87,9 @@ Servers running from the installed path are stopped before the copy. The new
 file is written next to the old one and renamed over it, because writing into a
 binary that is still running fails with "text file busy". Windows needs an
 extra move, which [`update.Replace`](../update/README.md) handles.
+
+Then [`update.LinkCommand`](../update/README.md#key-types-and-functions) makes the
+command `ragcode` next to it. If that fails, the installer warns and goes on.
 
 ### Config
 
@@ -207,6 +210,8 @@ are recognised. A path that cannot be resolved counts as inside.
 
 ## Known limitations
 
+- The command `ragcode` reads `~/.ragcode` too, unless `RAGCODE_HOME` is set in the
+  terminal where it runs.
 - The client entries carry `--config` but not `RAGCODE_HOME`. After an install
   into a custom directory, that variable must also be set where the client starts
   the server. Without it the server keeps its index and logs in `~/.ragcode`.

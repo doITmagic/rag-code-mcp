@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/doITmagic/rag-code-mcp/v2/index"
+	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 )
 
 const ideRules = `# RagCode MCP
@@ -52,12 +53,32 @@ A name is send, User.send, a qualified name or path/file.go:send. Use grep for
 text that is no symbol: messages, struct fields, configuration.
 `
 
-// CommandRules is commandRules when the command is on the PATH, "" otherwise.
+var executable = os.Executable // tests replace it
+
+// CommandRules is commandRules when the command is installed next to this
+// server, "" otherwise. Where the PATH does not lead to it (the installer
+// leaves the PATH of Windows alone, and a desktop program may not read
+// ~/.bashrc) the rules name its whole path.
 func CommandRules() string {
-	if _, err := exec.LookPath("ragcode"); err != nil {
+	exe, err := executable()
+	if err != nil {
 		return ""
 	}
-	return commandRules
+	command := update.CommandPath(exe)
+	ours, err := os.Stat(command)
+	if err != nil {
+		return ""
+	}
+	if found, err := exec.LookPath("ragcode"); err == nil {
+		if fi, err := os.Stat(found); err == nil && os.SameFile(fi, ours) {
+			return commandRules
+		}
+	}
+	command = filepath.ToSlash(command) // a backslash is an escape in Git Bash
+	if strings.Contains(command, " ") {
+		command = `"` + command + `"`
+	}
+	return strings.NewReplacer("command ragcode", "command "+command, "- ragcode ", "- "+command+" ").Replace(commandRules)
 }
 
 // IDEPointer is the line WriteIDERules adds to the PointerFiles.

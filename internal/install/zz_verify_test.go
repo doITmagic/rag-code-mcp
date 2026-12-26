@@ -46,7 +46,7 @@ func TestVerifyReinstallAndZsh(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "v2", string(data))
 	entries, _ := os.ReadDir(binDir)
-	assert.Len(t, entries, 1, "no temp files left in bin/")
+	assert.Len(t, entries, 2, "no temp files left in bin/: the server and the command")
 	rc, _ := os.ReadFile(filepath.Join(home, ".zshrc"))
 	assert.Equal(t, 1, strings.Count(string(rc), "# RagCode MCP"))
 	assert.NoFileExists(t, filepath.Join(home, ".bashrc"))

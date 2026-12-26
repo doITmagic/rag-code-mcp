@@ -7,6 +7,9 @@ configuration, opens the log file, builds the server with
 [`internal/app`](../../internal/app/README.md) and serves MCP until it is
 stopped.
 
+The same program, under the name `ragcode`, answers the
+[terminal commands](#terminal-commands) and exits.
+
 `main.go` holds only what belongs to the process: flags, signals, the memory
 limit, the choice between stdio and HTTP, and shutdown. It also starts the
 automatic update and the cleanup of the old Ollama container.
@@ -53,9 +56,34 @@ Everything is in `main.go`.
 directly instead of using the daily cache. If another process is installing an
 update at that moment, it says so and exits with 1.
 
-Go accepts both `-flag` and `--flag`. A positional argument is refused with
-exit code 2, because Go stops parsing at the first one and would silently
-ignore every flag after it.
+Go accepts both `-flag` and `--flag`. The first argument that is no flag must be
+one of the terminal commands. Anything else is refused with exit code 2, because
+Go stops parsing there and would silently ignore every flag after it.
+
+## Terminal commands
+
+| Command | Answer |
+|:---|:---|
+| `show NAME...` | The code of functions, methods and types, and who uses each. |
+| `show FILE...`, `show FILE:10-40...` | The outline of a file, or some of its lines. |
+| `uses NAME...` | Every reference, as `rag_find_usages` finds them. |
+| `callers NAME...` | The callers, up to four levels, as `rag_call_hierarchy` finds them. |
+| `find "TEXT"...` | A search by meaning, words or exact code, as in `rag_search`. |
+
+A name may be `send`, `User.send`, a qualified name, or `path/file.go:send`. A
+command takes no options. `ragcode` alone, or with `-h`, prints the usage. What an
+answer holds is described in [tools](../../tools/README.md#terminal-commands).
+
+`command` in `main.go` looks for the project upwards from the current directory: the
+first directory that is in `roots.json`. Outside an indexed project it says so and
+exits with 2. It reads the index the servers keep and starts no index run and no file
+watcher, so with no server running the index may be older than the files. The code it
+shows always comes from the files. `find` needs the embedding model: it uses the one
+of a running server, or loads it for this call.
+
+`~/.ragcode/bin/ragcode` is a link to the server binary.
+[`update.LinkCommand`](../../internal/update/README.md#key-types-and-functions) makes
+it, at install and at every start of the installed server.
 
 ## Startup sequence
 
@@ -69,6 +97,9 @@ sequenceDiagram
     M->>C: Load(-config)
     M->>M: apply -log-level
     M->>C: OpenLogFile, NewLogger
+    opt this is ~/.ragcode/bin/rag-code-mcp
+        M->>M: update.LinkCommand (the command ragcode)
+    end
     M->>A: New(Options{Config, Version, Log})
     opt this is ~/.ragcode/bin/rag-code-mcp
         M->>M: update.Remember(installed binary)

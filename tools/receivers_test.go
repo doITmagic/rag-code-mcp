@@ -1398,3 +1398,30 @@ func TestHooksOfABaseClass(t *testing.T) {
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "lock", "depth": 3})
 	assert.Contains(t, fmt.Sprint(r.Data), "src/base.Mail.send")
 }
+
+// A call on an object declared with a class above the asked method's may run
+// it, in TypeScript and Python as in PHP: marked via that class.
+func TestCallsOnTheTypeAbove(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"src/find.ts": "export abstract class Finder {\n  abstract find(q: string): string[];\n}\n\nexport class PgFinder extends Finder {\n  find(q: string) { return [q]; }\n}\n\n" +
+			"export class Other {\n  find(q: string) { return []; }\n}\n",
+		"src/use.ts":       "import { Finder } from './find';\n\nexport function use(f: Finder) {\n  return f.find('x');\n}\n",
+		"shop/__init__.py": "",
+		"shop/find.py": "class Finder:\n    def look(self):\n        pass\n\n\nclass PgFinder(Finder):\n    def look(self):\n        pass\n\n\n" +
+			"class Mixin:\n    def look(self):\n        pass\n\n\nclass Both(PgFinder, Mixin):\n    pass\n",
+		"shop/use.py": "from shop.find import Finder, Mixin\n\n\ndef use(f: Finder):\n    return f.look()\n\n\ndef mix(m: Mixin):\n    return m.look()\n",
+	})
+	for symbol, want := range map[string][]string{"PgFinder.find": {"use via src/find.Finder"}, "PgFinder.look": {"use via shop.find.Finder"}} {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct{ Files []FileUsages }
+		data(t, r, &out)
+		var got []string
+		for _, f := range out.Files {
+			for _, u := range f.Usages {
+				got = append(got, shortName(u.Caller)+" via "+u.Via)
+			}
+		}
+		assert.Equal(t, want, got, "%s: %s", symbol, r.Message)
+	}
+}

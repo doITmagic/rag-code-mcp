@@ -456,6 +456,7 @@ type question struct {
 	sym    *parser.Symbol
 	owner  string          // classKey of its class, "" for a function
 	up     map[string]bool // what the owner and the classes inheriting the member extend and implement
+	above  map[string]bool // of these, what the owner does
 	ifaces map[string]bool // classKeys of the interfaces it is called through (viaInterfaces)
 	seen   map[string]string
 	sets   *goSets
@@ -470,7 +471,7 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	if len(ps) == 0 {
 		return nil, nil
 	}
-	q := &question{receivers: r, sym: sym, up: map[string]bool{}, ifaces: map[string]bool{}, seen: map[string]string{}}
+	q := &question{receivers: r, sym: sym, up: map[string]bool{}, above: map[string]bool{}, ifaces: map[string]bool{}, seen: map[string]string{}}
 	switch sym.Language {
 	case "go", "python", "javascript", "php":
 	default:
@@ -573,12 +574,18 @@ func (q *question) supertypes() {
 	for _, m := range viaInterfaces(q.ctx, q.w, q.sym) {
 		q.ifaces[ownerKey(&m)] = true
 	}
-	for len(todo) > 0 && len(q.up) < maxScrollUp {
+	q.climb(q.class(q.owner), q.above)
+	q.climb(todo, q.up)
+}
+
+// climb adds to up what the classes todo extend and implement, directly and through others.
+func (q *question) climb(todo []parser.Symbol, up map[string]bool) {
+	for len(todo) > 0 && len(up) < maxScrollUp {
 		c := todo[0]
 		todo = todo[1:]
 		for _, b := range q.bases(&c) {
-			if b.qn != "" && b.qn != q.owner && !q.up[b.qn] {
-				q.up[b.qn] = true
+			if b.qn != "" && b.qn != q.owner && !up[b.qn] {
+				up[b.qn] = true
 				todo = append(todo, b.cls...)
 			}
 		}
@@ -866,8 +873,14 @@ func (q *question) compare(t typ) string {
 			return "yes" // has the member unchanged, also when it has subclasses itself and so is in up
 		case q.ifaces[t.qn] && lang != "go", q.up[t.qn] && len(t.cls) > 0 && t.cls[0].Kind == parser.KindInterface && lang != "go":
 			return "via " + t.cls[0].QualifiedName
-		case q.up[t.qn] && lang != "go" && len(t.cls) > 0 && q.hook(t):
-			return "via " + t.cls[0].QualifiedName
+		case q.up[t.qn] && lang != "go" && len(t.cls) > 0:
+			switch m, outside := q.memberUp(t, q.sym.Name); {
+			case m == nil && len(outside) == 0: // a hook: no class from t up declares it, the call runs a subclass's
+				return "via " + t.cls[0].QualifiedName
+			case m != nil && q.above[t.qn]:
+				return "via " + ownerQN(m)
+			}
+			return "open"
 		case q.up[t.qn], len(t.cls) == 0 && loose[t.qn]:
 			return "open" // a base class or io.Closer: the object may be the asked one
 		}
@@ -914,13 +927,6 @@ func (q *question) compare(t typ) string {
 		return "open" // nothing shows where the member comes from
 	}
 	return "no"
-}
-
-// hook: neither the class nor those above it, all known, declare the asked
-// member, so a call of it on their object runs a subclass's.
-func (q *question) hook(t typ) bool {
-	m, outside := q.memberUp(t, q.sym.Name)
-	return m == nil && len(outside) == 0
 }
 
 func protocol(qn string) bool { return qn == "typing.Protocol" || qn == "typing_extensions.Protocol" }

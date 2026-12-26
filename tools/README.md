@@ -620,12 +620,12 @@ Left out, because they never reach the asked method:
   `self::save()` in PHP, `Base.make()` in JavaScript
 - private methods and constructors
 
-A call linked by name alone is left out too. In PHP a call on a parameter or
-property typed with the base class counts. In TypeScript and Python such a call
-is in `unresolved`, unless the method is a hook: neither the base class nor any class
-above it declares it, as in `this.beforeSend?.()`, so the call can only run a
-subclass's method. It is then listed with `via`. When a class above comes from a
-library, which may declare the method, the call stays in `unresolved`. A class between the two that overrides the calling method is
+A call linked by name alone is left out too. A call on a parameter, variable or
+property typed with a class above the asked one counts, with `via`: `f.find()` for
+`f: Finder` may run `PgFinder.find`. So does a hook, a method that neither the base class
+nor any class above it declares, as in `this.beforeSend?.()`: the call can only run a
+subclass's method. When a class above comes from a library, which may declare the
+method, the call stays in `unresolved`. A class between the two that overrides the calling method is
 not noticed, so its base's call is still listed. GDScript is not covered.
 
 #### Methods that override the asked one

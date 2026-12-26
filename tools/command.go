@@ -126,7 +126,7 @@ func (t *tools) show(ctx context.Context, req *mcp.CallToolRequest, w *engine.Wo
 	var b strings.Builder
 	if len(hits) == 0 { // an inherited method, or only text
 		sym, _, _ := inheritedMethod(ctx, w, arg, store.Filter{})
-		if sym == nil {
+		if sym == nil || sym.Metadata[inheritedMark] != "" { // a library's method, or none: no code to show
 			return "== " + arg + "\n" + plain(t.findUsages(ctx, req, UsagesInput{WorkspaceRoot: w.Root, Symbol: arg}))
 		}
 		fmt.Fprintf(&b, "%s is inherited:\n", arg)
@@ -282,8 +282,8 @@ func plain(res *mcp.CallToolResult, _ any, _ error) string {
 		b.WriteString(commandNames.Replace(raiseLimit.ReplaceAllString(r.Message, "")) + "\n")
 	}
 	keys := make([]string, 0, len(r.Data))
-	for k := range r.Data {
-		if k != "symbol" {
+	for k, v := range r.Data {
+		if k != "symbol" && k != "direction" && k != "depth" && v != false { // what the command itself asked for, and flags not set
 			keys = append(keys, k)
 		}
 	}

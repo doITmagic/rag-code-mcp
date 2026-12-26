@@ -79,3 +79,27 @@ func TestCommandNamesNoLimit(t *testing.T) {
 	res, _, _ := answer("ok", "only the first 100 referencing symbols: raise limit for the rest; 3 more", nil, nil, false)
 	assert.Equal(t, "only the first 100 referencing symbols; 3 more\n", plain(res, nil, nil))
 }
+
+// A method a class may get from a library has no code to show: the first line
+// of the class was printed as if it were the method.
+func TestCommandShowMethodFromLibrary(t *testing.T) {
+	fullRows = false
+	defer func() { fullRows = true }()
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "from django.db import models\n\n\nclass Order(models.Model):\n    pass\n",
+		"shop/views.py":    "from shop.models import Order\n\n\ndef direct(o: Order):\n    o.save()\n\n\ndef other(thing):\n    thing.archive()\n",
+	})
+	out, err := Command(context.Background(), v.e, v.t.cfg, v.root, "show", []string{"Order.save", "Order.archive"})
+	require.NoError(t, err)
+	assert.NotContains(t, out, "== shop/models.py")
+	assert.Equal(t, 2, strings.Count(out, "outside the project, or does not have it"), out)
+	assert.Contains(t, out, "direct: o.save()")
+	assert.NotContains(t, out, "grep_truncated")
+
+	out, err = Command(context.Background(), v.e, v.t.cfg, v.root, "callers", []string{"direct"})
+	require.NoError(t, err)
+	assert.NotContains(t, out, "depth:") // always the same: only noise
+	assert.NotContains(t, out, "direction:")
+}

@@ -52,3 +52,25 @@ func TestCommandShowReadsTheFileOnDiskAndNoSecrets(t *testing.T) {
 	assert.NotContains(t, out, "KEY=abc")
 	assert.Equal(t, 2, strings.Count(out, "secret file"))
 }
+
+// Models asked for file:Name, as the answers write it, and for --help.
+func TestCommandFileAndNameAndHelp(t *testing.T) {
+	fullRows = false
+	defer func() { fullRows = true }()
+	v := newEnv(t, true, nil)
+	out, err := Command(context.Background(), v.e, v.t.cfg, v.root, "show", []string{"other/c.fk:Dup"})
+	require.NoError(t, err)
+	assert.Contains(t, out, "== other/c.fk:1-1 function Dup")
+	assert.NotContains(t, out, "pkg/b.fk")
+	for _, verb := range []string{"uses", "callers"} {
+		out, err = Command(context.Background(), v.e, v.t.cfg, v.root, verb, []string{"pkg/b.fk:Dup"}) // Baz calls this one
+		require.NoError(t, err)
+		assert.Contains(t, out, "Baz", verb)
+		out, err = Command(context.Background(), v.e, v.t.cfg, v.root, verb, []string{"other/c.fk:Dup"})
+		require.NoError(t, err)
+		assert.NotContains(t, out, "Baz", verb)
+	}
+	_, err = Command(context.Background(), v.e, v.t.cfg, v.root, "uses", []string{"--limit", "5", "Foo"})
+	assert.ErrorContains(t, err, "takes no options")
+	assert.ErrorContains(t, err, "ragcode show NAME")
+}

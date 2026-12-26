@@ -48,6 +48,10 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	doUninstall := flag.Bool("uninstall", false, "remove RagCode MCP from this machine and exit")
 	doUpdate := flag.Bool("update", false, "install a newer release over the installed binary and exit")
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "Commands, run inside an indexed project:\n%s\n\nServer flags:\n", tools.Commands)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	// Parsing stops at the first non-flag argument; flags after it would be ignored silently.
 	if flag.NArg() > 0 {

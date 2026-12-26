@@ -44,6 +44,11 @@ func Command(ctx context.Context, e *engine.Engine, cfg config.Config, root, ver
 	if len(args) == 0 {
 		return "", fmt.Errorf("nothing to look for\n%s", Commands)
 	}
+	for _, a := range args {
+		if verb != "find" && strings.HasPrefix(a, "-") {
+			return "", fmt.Errorf("%s: a command takes no options\n%s", a, Commands)
+		}
+	}
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "command"}}
 	var one func(string) string
 	switch verb {
@@ -51,11 +56,13 @@ func Command(ctx context.Context, e *engine.Engine, cfg config.Config, root, ver
 		one = func(a string) string { return t.show(ctx, req, w, a) }
 	case "uses":
 		one = func(a string) string {
-			return plain(t.findUsages(ctx, req, UsagesInput{WorkspaceRoot: root, Symbol: a}))
+			file, name := fileAndName(w.Root, a)
+			return plain(t.findUsages(ctx, req, UsagesInput{WorkspaceRoot: root, Symbol: name, FilePath: file}))
 		}
 	case "callers":
 		one = func(a string) string {
-			return plain(t.callHierarchy(ctx, req, HierarchyInput{WorkspaceRoot: root, Symbol: a, Depth: 4}))
+			file, name := fileAndName(w.Root, a)
+			return plain(t.callHierarchy(ctx, req, HierarchyInput{WorkspaceRoot: root, Symbol: name, FilePath: file, Depth: 4}))
 		}
 	case "find":
 		one = func(a string) string {
@@ -80,6 +87,19 @@ func Command(ctx context.Context, e *engine.Engine, cfg config.Config, root, ver
 
 var fileArg = regexp.MustCompile(`^(.+?)(?::(\d+)(?:-(\d+))?)?$`)
 
+// fileAndName splits path/file.go:Name, as the answers write a symbol, when
+// that file exists; any other argument is a name.
+func fileAndName(root, arg string) (file, name string) {
+	if i := strings.LastIndex(arg, ":"); i > 0 && i < len(arg)-1 {
+		if p, err := insideRoot(root, arg[:i]); err == nil {
+			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+				return p, arg[i+1:]
+			}
+		}
+	}
+	return "", arg
+}
+
 func (t *tools) show(ctx context.Context, req *mcp.CallToolRequest, w *engine.Workspace, arg string) string {
 	m := fileArg.FindStringSubmatch(arg)
 	if strings.ContainsAny(m[1], "./") {
@@ -91,7 +111,8 @@ func (t *tools) show(ctx context.Context, req *mcp.CallToolRequest, w *engine.Wo
 			}
 		}
 	}
-	hits, err := byName(ctx, w, store.Filter{}, arg, candidateLimit)
+	file, arg := fileAndName(w.Root, arg)
+	hits, err := byName(ctx, w, store.Filter{FilePath: file}, arg, candidateLimit)
 	if err != nil {
 		return plain(lookupErr(ctx, w, err))
 	}

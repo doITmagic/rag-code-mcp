@@ -72,6 +72,7 @@ func fakeLlamaServer() {
 	port, model := "", ""
 	ctxSize, batch := 0, 0
 	sleep := "" // the value of --sleep-idle-seconds; empty when the flag is missing
+	device := ""
 	args := os.Args[1:]
 	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
@@ -85,6 +86,8 @@ func fakeLlamaServer() {
 			batch, _ = strconv.Atoi(args[i+1])
 		case "--sleep-idle-seconds":
 			sleep = args[i+1]
+		case "--device":
+			device = args[i+1]
 		}
 	}
 	// A model trained for less than -c: the server caps the slot at it.
@@ -98,6 +101,13 @@ func fakeLlamaServer() {
 	}
 	if os.Getenv("RAGCODE_FAKE_MODE") == "exit" {
 		fmt.Fprintln(os.Stderr, "error: failed to load model "+model)
+		os.Exit(1)
+	}
+	if os.Getenv("RAGCODE_FAKE_MODE") == "gpu-full" && device != "none" { // no video memory left
+		n, _ := strconv.Atoi(os.Getenv("RAGCODE_FAKE_LOAD_MS"))
+		time.Sleep(time.Duration(n) * time.Millisecond)
+		fakeLog("gpu-full")
+		fmt.Fprintln(os.Stderr, "failed to allocate compute pp buffers")
 		os.Exit(1)
 	}
 	key := os.Getenv("LLAMA_API_KEY")
@@ -963,20 +973,59 @@ func TestLlamaCloseEndsACallWaitingForTheModel(t *testing.T) {
 	waitDead(t, pid)
 }
 
-func TestLlamaVulkanExitHint(t *testing.T) {
+// A Vulkan server that cannot start, as with the video memory taken by another
+// program, is started again on the CPU, for the same call.
+func TestLlamaFullGPUFallsBackToCPU(t *testing.T) {
+	l, rt, log := newTestLlama(t)
+	rt.name = "llama.cpp b1 (vulkan)"
+	t.Setenv("RAGCODE_FAKE_MODE", "gpu-full")
+	_, err := l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	assert.Len(t, logLines(t, log, "gpu-full"), 1)
+	assert.Len(t, logLines(t, log, "start "), 1)
+	assert.Equal(t, "llama.cpp b1 (vulkan), on the CPU: it did not start on the GPU", l.Status().Runtime)
+	assert.Empty(t, l.Status().Error)
+
+	// The next server tries the GPU again.
+	t.Setenv("RAGCODE_FAKE_MODE", "")
+	pid := serverPid(t, l)
+	l.sem <- struct{}{}
+	l.drop()
+	<-l.sem
+	waitDead(t, pid)
+	_, err = l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	assert.Equal(t, "llama.cpp b1 (vulkan)", l.Status().Runtime)
+}
+
+// A search that gives up before the GPU start fails must not make the next
+// one begin with the GPU again: it would never get past it.
+func TestLlamaFullGPUSeenByTheNextCall(t *testing.T) {
+	l, rt, log := newTestLlama(t)
+	rt.name = "llama.cpp b1 (vulkan)"
+	t.Setenv("RAGCODE_FAKE_MODE", "gpu-full")
+	t.Setenv("RAGCODE_FAKE_LOAD_MS", "400")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := l.Embed(ctx, []string{"a"})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Eventually(t, func() bool { return len(logLines(t, log, "gpu-full")) == 1 }, 5*time.Second, 20*time.Millisecond)
+	_, err = l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	assert.Len(t, logLines(t, log, "gpu-full"), 1)
+}
+
+// With the CPU failing too, the error is that of the CPU, after one try on each.
+func TestLlamaVulkanAndCPUFail(t *testing.T) {
 	l, rt, _ := newTestLlama(t)
 	rt.name = "llama.cpp b1 (vulkan)"
 	t.Setenv("RAGCODE_FAKE_MODE", "exit")
 	_, err := l.Embed(context.Background(), []string{"a"})
 	require.ErrorIs(t, err, ErrUnavailable)
 	assert.Contains(t, err.Error(), "failed to load model")
-	assert.Contains(t, err.Error(), "embed_runtime: cpu")
-	assert.Contains(t, l.Status().Error, "embed_runtime: cpu")
-
-	rt.name = "llama.cpp b1 (cpu)"
-	_, err = l.Embed(context.Background(), []string{"a"})
-	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "embed_runtime")
+	assert.Contains(t, l.Status().Error, "failed to load model")
+	assert.EqualValues(t, 2, rt.ensures.Load())
 }
 
 // One idle timer serves every release, and the last use pushes it back.

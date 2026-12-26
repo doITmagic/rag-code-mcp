@@ -114,7 +114,7 @@ func (d *DB) conn(coll string, create bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vecdb: open %s: %w", path, err)
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + textSchema); err != nil {
 		db.Close()
 		if !create && errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound

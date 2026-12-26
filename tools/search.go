@@ -24,7 +24,8 @@ import (
 const (
 	minScore       = 0.55
 	exactLimit     = 20
-	nearLimit      = 3 // semantic neighbours of a name only the text search finds
+	nearLimit      = 3  // semantic neighbours of a name only the text search finds
+	fuseFrom       = 50 // hits taken from each search of a description, at least
 	maxSearchLimit = 100
 	compactAbove   = 4
 	contentCap     = 200    // lines per result
@@ -35,7 +36,7 @@ const (
 // SearchInput is the input of rag_search.
 type SearchInput struct {
 	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Query         string   `json:"query" jsonschema:"An identifier or qualified name (exact match) or a natural-language description (semantic)."`
+	Query         string   `json:"query" jsonschema:"An identifier or qualified name (exact match) or a natural-language description (searched by meaning and by words)."`
 	Limit         int      `json:"limit,omitempty" jsonschema:"Maximum results, default 10, at most 100."`
 	FilePath      string   `json:"file_path,omitempty" jsonschema:"File being edited; results near it rank higher."`
 	Language      string   `json:"language,omitempty" jsonschema:"Only this language, as rag_server_info lists them (go, python, php, javascript for JS/TS/Vue, ...); any other is an input error."`
@@ -54,7 +55,7 @@ type SearchHit struct {
 	EndLine       int     `json:"end_line"`
 	Signature     string  `json:"signature,omitempty"` // not repeated when content holds it
 	Score         float32 `json:"score"`
-	Match         string  `json:"match"` // exact|name|semantic|fallback
+	Match         string  `json:"match"` // exact|name|semantic|text|fallback
 	Content       string  `json:"content,omitempty"`
 }
 
@@ -142,12 +143,25 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 			hits = append(hits, toHit(h.Symbol, 1, match))
 		}
 	}
-	sem, err := w.Search(ctx, in.Query, f, in.Limit*2)
+	described := !isIdentifier(in.Query)
+	want := in.Limit * 2
+	if described {
+		want = max(want, fuseFrom)
+	}
+	sem, err := w.Search(ctx, in.Query, f, want)
 	if err != nil {
 		return t.searchErr(ctx, w, in, f, err)
 	}
-	for _, h := range merge(sem) {
-		if k := twinOf(&h.Symbol); h.Score >= minScore && !seen[k] {
+	sem = slices.DeleteFunc(merge(sem), func(h store.Hit) bool { return h.Score < minScore })
+	if described {
+		worded, err := w.SearchText(ctx, in.Query, false, f, want)
+		if err != nil {
+			return t.searchErr(ctx, w, in, f, err)
+		}
+		hits = fuse(sem, merge(worded))
+	}
+	for _, h := range sem {
+		if k := twinOf(&h.Symbol); !described && !seen[k] {
 			seen[k] = true
 			hits = append(hits, toHit(h.Symbol, h.Score, "semantic"))
 		}
@@ -315,6 +329,29 @@ func nameScore(s parser.Symbol, query string, words []string) float32 {
 		return 0
 	}
 	return 0.6 * float32(n) / float32(len(words))
+}
+
+// fuse joins the nearest symbols by meaning and the best ones by words into one
+// list. The two scores do not compare, so a hit counts by its place in each
+// list (reciprocal rank fusion, with the usual constant 60): the score is 1 for
+// the first of both lists and at most 0.5 for a hit of one list.
+func fuse(near, worded []store.Hit) []SearchHit {
+	var hits []SearchHit
+	at := map[twinKey]int{}
+	add := func(list []store.Hit, match string) {
+		for place, h := range list {
+			score := 30 / float32(60+place)
+			if i, ok := at[twinOf(&h.Symbol)]; ok {
+				hits[i].Score += score
+				continue
+			}
+			at[twinOf(&h.Symbol)] = len(hits)
+			hits = append(hits, toHit(h.Symbol, score, match))
+		}
+	}
+	add(near, "semantic")
+	add(worded, "text")
+	return hits
 }
 
 // contentLeftOut adds to msg that left results came without their content.

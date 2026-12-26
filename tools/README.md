@@ -284,6 +284,16 @@ nearest symbols are fetched. Those with a score of at least 0.55 are added as
 `match: "semantic"`. When the name is unknown to the index but the text search
 found lines, at most 3 hits are returned, because the lines are the real answer.
 
+A description, any query that does not look like an identifier, is searched in
+two ways: by meaning, as above, and by its words in the name, path, signature,
+documentation and content of the symbols (BM25, see
+[store](../store/README.md)). Each search gives at least 50 hits. `fuse` joins
+the two lists by the place a hit has in each: the first of both lists gets score
+1, a hit of one list at most 0.5. A hit only the words found has `match:
+"text"`. On 304 queries that coding agents had written, with known answers, a
+right symbol was among the first 10 for 63% of them, and for 54% by meaning
+alone (2026-12-26).
+
 Ranking uses `file_path` when it is given. A hit in the same directory gets its
 score multiplied by 1.15, and one in the same top-level directory by 1.05. A hit
 in a test file is multiplied by 0.9, unless `file_path` is a test too. Scores

@@ -20,7 +20,7 @@ or workspaces. Keep it so: it could then move to its own repository unchanged.
 ```mermaid
 graph LR
     ENG[engine / index] --> ST[store.SQLite]
-    ST -->|Ensure, Upsert, Delete, Search, Scan, Points, Shrink, Drop| VDB[vecdb.DB]
+    ST -->|Ensure, Upsert, Delete, Search, SearchText, FillText, Scan, Points, Shrink, Drop| VDB[vecdb.DB]
     VDB --> F1[(~/.ragcode/index/ragcode-aaaa/index.db)]
     VDB --> F2[(~/.ragcode/index/ragcode-bbbb/index.db)]
 ```
@@ -34,6 +34,7 @@ graph LR
 | [`doc.go`](doc.go) | Package documentation |
 | [`vecdb.go`](vecdb.go) | `DB`, the schema, connections, and the life of a collection: `Ensure`, `Exists`, `Dim`, `Shrink`, `Drop` |
 | [`query.go`](query.go) | Points and conditions: `Upsert`, `Delete`, `Search`, `Scan`, `Points` |
+| [`text.go`](text.go) | The word index: `SearchText`, `FillText` |
 
 `concurrency_test.go` hooks into the SQLite operations to force a given
 interleaving of two callers. `vecdb_unix_test.go` has the `unix` build tag and
@@ -74,6 +75,7 @@ CREATE TABLE fields(
 );
 CREATE INDEX fields_lookup ON fields(name, value, pk);
 CREATE INDEX fields_pk ON fields(pk);
+CREATE VIRTUAL TABLE text USING fts5(title, body, content='', contentless_delete=1);  -- rowid = pk
 ```
 
 `meta` holds the row `dim`, with the vector size. **A collection exists
@@ -99,8 +101,9 @@ concurrent use, and several processes may use the same directory. After
 | `Shrink` | Gives free space in the file back to the disk when there is a lot of it. See [Free space](#free-space). |
 | `Upsert` | Inserts or replaces by id, in one transaction. The fields of a replaced point are replaced as well. |
 | `Delete` | Refuses an empty condition, which would match everything. |
-| `Search`, `Scan` | With `limit <= 0` they return nothing and do not look at the collection, so a missing one is not reported. |
+| `Search`, `SearchText`, `Scan` | With `limit <= 0` they return nothing and do not look at the collection, so a missing one is not reported. |
 | `Points` | Returns vectors and payloads, but not the fields. It has no limit. |
+| `FillText` | Adds the words of points that have none. Call it before relying on `SearchText` for a file an older release may have written. |
 | `Reopens` | See [Transactions and WAL](#transactions-and-wal). |
 
 ### `Point`, `Match`, `Cond`, `Hit`
@@ -148,6 +151,19 @@ table, through a page cache of only 2 MB.
 `PRAGMA mmap_size` brought that search down to about 150 ms. It is not set,
 because with a memory map an I/O error or a truncated file kills the process
 instead of returning an error.
+
+### Word search
+
+`Upsert` puts the words of `Point.Title` and `Point.Text` into the FTS5 table
+`text`, which keeps no copy of them. `SearchText` returns the points that hold
+any of the words, or all of them, ordered by BM25 with the title weighing eight
+times the text. It added 4% to the size of 14 indexes (1.9 GB), and a search
+took 4 ms at the median (2026-12-26, Linux, i9-14900K).
+
+Two triggers on `points` remove the words of a deleted or replaced point. They
+also run when an older release, which does not know the table, writes the file.
+`FillText` adds the words that are missing. For 31,797 points it took 3.3 s on
+two cores.
 
 ### Size and dimension checks
 

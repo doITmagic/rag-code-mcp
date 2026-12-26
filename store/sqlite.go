@@ -39,6 +39,9 @@ func mapErr(err error) error {
 
 func (s *SQLite) EnsureCollection(ctx context.Context, name string, dim int) (bool, error) {
 	rec, err := s.db.Ensure(ctx, name, dim)
+	if err == nil && !rec {
+		err = s.fillText(ctx, name)
+	}
 	return rec, mapErr(err)
 }
 
@@ -67,7 +70,8 @@ func (s *SQLite) Upsert(ctx context.Context, collection string, items []Item) er
 		if err != nil {
 			return fmt.Errorf("store: symbol %s: %w", it.Symbol.ID, err)
 		}
-		pts = append(pts, vecdb.Point{ID: it.Symbol.ID, Vector: it.Vector, Payload: payload, Fields: fields(&it.Symbol)})
+		title, body := text(&it.Symbol)
+		pts = append(pts, vecdb.Point{ID: it.Symbol.ID, Vector: it.Vector, Payload: payload, Fields: fields(&it.Symbol), Title: title, Text: body})
 	}
 	return mapErr(s.db.Upsert(ctx, collection, pts))
 }

@@ -16,6 +16,8 @@ type Point struct {
 	Vector  []float32
 	Payload []byte
 	Fields  map[string][]string
+	Title   string // words SearchText finds, separated by spaces; they weigh more than those of Text
+	Text    string
 }
 
 // Match is true for a point when any value it stores under Field is one of
@@ -148,6 +150,11 @@ func (d *DB) Upsert(ctx context.Context, coll string, pts []Point) error {
 		return d.wrap(coll, err)
 	}
 	defer add.Close()
+	words, err := tx.PrepareContext(ctx, insertText)
+	if err != nil {
+		return d.wrap(coll, err)
+	}
+	defer words.Close()
 	for _, p := range pts {
 		var pk int64
 		payload := p.Payload
@@ -158,6 +165,9 @@ func (d *DB) Upsert(ctx context.Context, coll string, pts []Point) error {
 			return d.wrap(coll, err)
 		}
 		if _, err := clear.ExecContext(ctx, pk); err != nil {
+			return d.wrap(coll, err)
+		}
+		if _, err := words.ExecContext(ctx, pk, p.Title, p.Text); err != nil { // the old ones went with the trigger
 			return d.wrap(coll, err)
 		}
 		for name, vals := range p.Fields {

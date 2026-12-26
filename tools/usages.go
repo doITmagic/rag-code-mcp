@@ -378,12 +378,13 @@ type UsagesInput struct {
 type Usage struct {
 	Caller     string `json:"caller"`                // qualified name of the referencing symbol
 	CallerName string `json:"caller_name,omitempty"` // its shownName
-	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports
+	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports; overrides: the caller is a method that overrides or implements the symbol
 	Line       int    `json:"line"`
 	Text       string `json:"text,omitempty"`
 	CallerDef  int    `json:"caller_start_line"`
 	ByName     bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
 	Via        string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
+	On         string `json:"on,omitempty"`      // a call made on this class, whose own method overrides the symbol
 	// the receiver's type was found in the source for this answer (receivers.go); "inferred" was read as a guess by small models
 	TypeChecked bool `json:"type_checked,omitempty"`
 }
@@ -430,6 +431,10 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		return lookupErr(ctx, w, err)
 	}
 	r := newReceivers(ctx, w)
+	over, manyOver := overriders(ctx, w, r, sym)
+	for _, m := range over {
+		r.over[ownerKey(&m)] = ownerQN(&m)
+	}
 	all := len(callers)
 	callers, links, inferred, open := r.check(sym, callers, ps)
 	if err := ctx.Err(); err != nil {
@@ -438,7 +443,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	wrong := all - len(callers) // callers left out: they count for the limit
 	byFile := map[string]*FileUsages{}
 	lines := map[string][]string{}
-	total, guessed, viaCount, found := 0, 0, 0, 0
+	total, guessed, viaCount, found, onCount := 0, 0, 0, 0, 0
 	usage := func(c parser.Symbol, u Usage) {
 		g := byFile[c.FilePath]
 		if g == nil {
@@ -450,6 +455,8 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		g.Usages = append(g.Usages, u)
 		total++
 		switch {
+		case u.On != "":
+			onCount++
 		case u.Via != "":
 			viaCount++
 		case u.TypeChecked:
@@ -459,14 +466,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 			guessed++
 		}
 	}
-	add := func(callers []parser.Symbol, sym *parser.Symbol, via string, match func(*parser.Symbol, parser.Relation) bool) {
+	add := func(callers []parser.Symbol, sym *parser.Symbol, via, on string, match func(*parser.Symbol, parser.Relation) bool) {
 		for _, c := range callers {
 			for i, r := range c.Relations {
 				k := linkKey{c.ID, i}
 				if !match(&c, r) || links.wrong[k] {
 					continue
 				}
-				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via}
+				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via, On: on}
 				if v, ok := links.yes[k]; ok {
 					u.ByName, u.TypeChecked, u.Via = false, true, v
 				}
@@ -483,14 +490,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	callers, dropped = keepWithin(callers, seen, in.Limit)
 	cut = cut || dropped
-	add(callers, sym, "", (&viaMethod{Symbol: *sym}).match(w.Root))
+	add(callers, sym, "", "", (&viaMethod{Symbol: *sym}).match(w.Root))
 	tags, isTag, err := vueTags(ctx, w, sym, in.Limit)
 	if err != nil {
 		return lookupErr(ctx, w, err)
 	}
 	tags, dropped = keepWithin(tags, seen, in.Limit)
 	cut = cut || dropped
-	add(tags, sym, "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
+	add(tags, sym, "", "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
 	for _, m := range viaMethods(ctx, w, sym) {
 		// at most len(seen) of them were counted already: in.Limit rows hold every new one that fits
 		vc, vcut, err := m.callers(ctx, w, in.Limit)
@@ -499,14 +506,28 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 		vc, dropped := keepWithin(vc, seen, in.Limit)
 		cut = cut || vcut || dropped
-		add(vc, &m.Symbol, ownerQN(&m.Symbol), m.match(w.Root))
+		add(vc, &m.Symbol, ownerQN(&m.Symbol), "", m.match(w.Root))
+	}
+	over, dropped = keepWithin(over, seen, in.Limit)
+	cut = cut || dropped
+	for _, m := range over {
+		usage(m, Usage{Caller: m.QualifiedName, CallerName: shownName(m), Kind: relOverrides, Line: m.StartLine, CallerDef: m.StartLine})
+	}
+	for _, m := range over {
+		oc, ocut, err := referrers(ctx, w, &m, in.Limit)
+		if err != nil {
+			return lookupErr(ctx, w, err)
+		}
+		oc, dropped := keepWithin(oc, seen, in.Limit)
+		cut = cut || ocut || dropped
+		add(oc, &m, "", ownerQN(&m), (&viaMethod{Symbol: m}).match(w.Root))
 	}
 	for _, p := range inferred {
 		if _, dropped := keepWithin([]parser.Symbol{p.caller}, seen, in.Limit); dropped {
 			cut = true
 			continue
 		}
-		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, TypeChecked: true})
+		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, On: p.on, TypeChecked: true})
 	}
 	n := min(len(seen)+wrong, max(len(seen), in.Limit))
 	files := make([]FileUsages, 0, len(byFile))
@@ -539,6 +560,15 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		if len(outside) > 0 {
 			msg += "; the methods of " + strings.Join(outside, ", ") + ", which it embeds, were not checked"
 		}
+	}
+	if len(over) > 0 {
+		msg += fmt.Sprintf("; %d are the methods that override or implement it, kind overrides", len(over))
+		if manyOver {
+			msg += " (more exist, the first are listed)"
+		}
+	}
+	if onCount > 0 {
+		msg += fmt.Sprintf("; %d are calls on the classes of those methods, marked on: they run the override, not this method", onCount)
 	}
 	if viaCount > 0 {
 		msg += fmt.Sprintf("; %d are calls of the method it implements or overrides, marked via the interface or base class (the object may be of another class)", viaCount)
@@ -939,6 +969,70 @@ func goVia(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []
 		}
 	}
 	return out
+}
+
+// relOverrides is the Usage.Kind of the methods found by overriders; the index
+// has no such relation.
+const relOverrides = "overrides"
+
+// overriders lists the methods that override or implement the method sym:
+// those of the classes below its own, and for a Go interface those of the
+// types that satisfy it. more: over candidateLimit exist.
+func overriders(ctx context.Context, w *engine.Workspace, r *receivers, sym *parser.Symbol) (out []parser.Symbol, more bool) {
+	if sym.Kind != parser.KindMethod || sym.Owner == "" || !overridable(sym) {
+		return nil, false
+	}
+	seen := map[string]bool{sym.ID: true}
+	add := func(m *parser.Symbol) {
+		if m != nil && !seen[m.ID] && m.Metadata["interface"] != "true" {
+			seen[m.ID] = true
+			out = append(out, *m)
+		}
+	}
+	switch sym.Language {
+	case "go":
+		if sym.Metadata["interface"] != "true" {
+			return nil, false
+		}
+		for _, i := range r.class(ownerKey(sym)) {
+			impls, _ := goImplementers(ctx, w, &i, store.MaxScroll)
+			lone := len(newGoSets(ctx, w).need(i.QualifiedName)) < 2
+			for _, c := range impls {
+				if !lone || c.Module == sym.Module { // many types satisfy a one-method interface by chance
+					add(r.member(typ{kind: tObj, qn: classKey(&c), cls: []parser.Symbol{c}}, sym.Name))
+				}
+			}
+		}
+	case "javascript", "php", "python":
+		down, done := []string{ownerQN(sym)}, map[string]bool{ownerQN(sym): true}
+		for len(down) > 0 && len(out) <= candidateLimit {
+			q := down[0]
+			down = down[1:]
+			subs, err := w.Scroll(ctx, store.Filter{Language: sym.Language, Kinds: []parser.Kind{parser.KindClass, parser.KindInterface}, TargetQualifiedNames: []string{q}}, store.MaxScroll)
+			if err != nil {
+				return out, true
+			}
+			for _, h := range live(w, subs) {
+				c := h.Symbol
+				if done[c.QualifiedName] || !slices.ContainsFunc(c.Relations, func(l parser.Relation) bool {
+					return (l.Kind == parser.RelExtends || l.Kind == parser.RelImplements) && l.TargetQualifiedName == q
+				}) {
+					continue
+				}
+				done[c.QualifiedName] = true
+				down = append(down, c.QualifiedName)
+				for _, m := range r.scroll("q:"+c.QualifiedName+"."+sym.Name, store.Filter{QualifiedName: c.QualifiedName + "." + sym.Name}) {
+					if m.Kind == parser.KindMethod {
+						add(&m)
+					}
+				}
+			}
+		}
+	}
+	if len(out) > candidateLimit {
+		return out[:candidateLimit], true
+	}
+	return out, false
 }
 
 // goImplementers lists at most limit+1 workspace types that satisfy the Go

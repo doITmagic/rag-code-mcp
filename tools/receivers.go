@@ -40,6 +40,7 @@ type pending struct {
 	rel    parser.Relation
 	nth    int    // position among the caller's calls of this name on this line
 	via    string // a call through this interface, as Usage.Via
+	on     string // a call on this class, as Usage.On
 	linked bool   // the index tied it to the asked symbol by its name alone
 	at     int    // linked: index of rel in caller.Relations
 	likely bool   // the receiver is named like the asked symbol's class: order.save()
@@ -362,10 +363,11 @@ type receivers struct {
 	heads   map[string][]string // the import lines of a file
 	busy    map[string]bool     // symbols whose type is being worked out: recursion ends as unknown
 	steps   int
+	over    map[string]string // class of a method overriding the asked one -> its shown name; filled by findUsages
 }
 
 func newReceivers(ctx context.Context, w *engine.Workspace) *receivers {
-	return &receivers{ctx: ctx, w: w, units: map[string]*unit{}, fields: map[string]bound{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, busy: map[string]bool{}}
+	return &receivers{ctx: ctx, w: w, units: map[string]*unit{}, fields: map[string]bound{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, busy: map[string]bool{}, over: map[string]string{}}
 }
 
 func (r *receivers) scroll(key string, f store.Filter) []parser.Symbol {
@@ -623,8 +625,9 @@ func (q *question) answer(p *pending) (v string) {
 	t := q.eval(u, recv)
 	v = q.careful(t, p)
 	if v == "yes" {
+		on := p.on
 		for _, t := range q.guards(u, recv) {
-			if q.steps = 0; q.verdict(t, p) != "yes" {
+			if q.steps = 0; q.verdict(t, p) != "yes" || p.on != on {
 				return "open" // checked to be some other type before the call
 			}
 		}
@@ -825,6 +828,10 @@ func (q *question) verdict(t typ, p *pending) string {
 		p.via = via
 		return "yes"
 	}
+	if on, ok := strings.CutPrefix(v, "on "); ok {
+		p.on = on
+		return "yes"
+	}
 	return v
 }
 
@@ -873,6 +880,8 @@ func (q *question) compare(t typ) string {
 	switch {
 	case m != nil && ownerKey(m) == q.owner:
 		return "yes"
+	case m != nil && q.over[ownerKey(m)] != "":
+		return "on " + q.over[ownerKey(m)]
 	case m != nil && lang == "go" && m.Metadata["interface"] == "true": // a struct embedding an interface
 		return q.compare(typ{kind: tObj, qn: ownerKey(m), cls: q.class(ownerKey(m))})
 	case t.cls[0].Kind == parser.KindInterface && lang == "javascript", slices.ContainsFunc(outside, protocol), m != nil && lang == "python" && q.structural(ownerKey(m)):

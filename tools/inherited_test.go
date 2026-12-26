@@ -79,7 +79,7 @@ def base(o: Order):
 	}
 	r, got, open := ask("Order.save")
 	assert.Equal(t, "ok", r.Status)
-	assert.ElementsMatch(t, []string{"shop.models.Order.close false", "shop.views.direct true", "shop.views.made true", "shop.views.below true"}, got)
+	assert.ElementsMatch(t, []string{"shop.models.Order.close false", "shop.views.direct true", "shop.views.made true", "shop.views.below true", "shop.models.Strict.save false", "shop.views.overrides true"}, got)
 	assert.Contains(t, r.Message, "Order declares no save of its own: it gets it from django.db.models.Model, outside the project")
 	require.Len(t, open, 2)
 	assert.Equal(t, "shop.views.named", open[0].Caller)

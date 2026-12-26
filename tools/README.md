@@ -364,14 +364,14 @@ of each.
 | Field | Content |
 |---|---|
 | `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
-| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, type_checked?}]}]`, test files last |
+| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, on?, type_checked?}]}]`, test files last |
 | `total` | number of usages; one caller can have several |
 | `by_name` | how many of them were matched by name only |
 | `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
 | `unresolved` | the first 20 of those, `[{caller, file_path, line, text, likely?}]` |
 | `truncated` | `true` when there are, or may be, more callers than listed |
 
-`kind` is `call`, `extends`, `implements`, `uses_type` or `imports`. `caller_name`
+`kind` is `call`, `extends`, `implements`, `uses_type`, `imports` or `overrides`. `caller_name`
 is the caller's own name when `caller` does not tell it (a default export).
 
 #### Which symbol is meant
@@ -588,11 +588,25 @@ property typed with the base class counts. In TypeScript and Python such a call
 is in `unresolved`. A class between the two that overrides the calling method is
 not noticed, so its base's call is still listed. GDScript is not covered.
 
+#### Methods that override the asked one
+
+A method of a base class or an interface changes together with the methods that
+override or implement it. For Go interfaces, JavaScript, TypeScript, PHP and Python
+the answer therefore also lists:
+
+- those methods, as usages of kind `overrides`, at most 50
+- the calls on their classes, with the class in `on`. Such a call runs the override
+  and not the asked method, so the message counts it apart.
+
+In Go only the methods of types that satisfy the interface count. For an interface
+with a single method they must be in its own package, because many types satisfy it
+by chance. `rag_call_hierarchy` does not follow overrides downwards.
+
 #### Limits
 
 `limit` counts distinct referencing symbols. It is filled with implementing types
-first, then direct callers, Vue tags, callers through an interface and
-type-checked callers. Callers in
+first, then direct callers, Vue tags, callers through an interface, overriding
+methods with the calls on their classes, and type-checked callers. Callers in
 deleted files do not count. Within a group the store returns symbols by id, a
 hash, so a cut answer is an arbitrary sample and not the most relevant callers.
 

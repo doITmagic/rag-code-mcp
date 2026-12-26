@@ -1116,6 +1116,9 @@ func use() {
 			confirmed, via := 0, 0
 			for _, f := range out.Files {
 				for _, u := range f.Usages {
+					if u.On != "" || u.Kind == relOverrides { // TestUsagesOfOverriddenMethod
+						continue
+					}
 					if u.Via != "" {
 						via++
 					} else if u.TypeChecked {

@@ -20,7 +20,7 @@ code and how they refer to each other:
   kinds narrow it.
 - rag_find_usages: the references to a symbol, resolved through imports and types;
   for an interface also the types that implement it.
-- rag_call_hierarchy: callers and callees of a function.
+- rag_call_hierarchy: callers and callees of a function, also through other functions.
 - rag_list_package_exports: the public surface of a package.
 - rag_read_file_context: a symbol with its relations, a line range or a file outline.
 - rag_index_workspace: index now. Runs start on their own; call it only after

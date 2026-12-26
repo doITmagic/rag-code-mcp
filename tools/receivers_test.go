@@ -72,7 +72,7 @@ def local(n):
 }
 
 // Each call line of the sources says what the answer for the asked symbol has
-// to make of it: "yes" an inferred usage, "via" one through an interface,
+// to make of it: "yes" a type_checked usage, "via" one through an interface,
 // "stored" one the index already links, "open" listed as unresolved, "no" left out.
 func TestReceiverTypes(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -1113,12 +1113,18 @@ func use() {
 				require.NoError(t, err)
 				return fmt.Sprintf("%s:%d", filepath.ToSlash(rel), line)
 			}
+			confirmed, via := 0, 0
 			for _, f := range out.Files {
 				for _, u := range f.Usages {
+					if u.Via != "" {
+						via++
+					} else if u.TypeChecked {
+						confirmed++
+					}
 					switch {
 					case u.Via != "":
 						got[at(f.FilePath, u.Line)] = "via"
-					case u.Inferred:
+					case u.TypeChecked:
 						got[at(f.FilePath, u.Line)] = "yes"
 					case u.Kind == "call":
 						got[at(f.FilePath, u.Line)] = "stored"
@@ -1130,6 +1136,8 @@ func use() {
 				assert.Contains(t, u.Text, "(")
 			}
 			assert.Equal(t, len(out.Unresolved), out.Ambiguous)
+			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed: ", confirmed)), r.Message)
+			assert.Equal(t, via > 0, strings.Contains(r.Message, fmt.Sprintf("; %d are calls of the method it implements or overrides", via)), r.Message)
 			for _, k := range slices.Sorted(maps.Keys(want)) {
 				p, _, _ := strings.Cut(k, ":")
 				var n int
@@ -1163,12 +1171,12 @@ func TestUnresolvedListIsShortAndRanked(t *testing.T) {
 	assert.Equal(t, 31, out.Ambiguous)
 	require.Len(t, out.Unresolved, maxOpen)
 	assert.Equal(t, "zz.near.near", out.Unresolved[0].Caller)
-	assert.Contains(t, r.Message, "31 more relations")
-	assert.Contains(t, r.Message, "check them")
+	assert.Contains(t, r.Message, "not in this list: 31 other calls")
+	assert.Contains(t, r.Message, "see data.unresolved (the first 20)")
 
 	b, err := json.Marshal(v.hierarchy(t, "shop.models.Order.save"))
 	require.NoError(t, err)
-	assert.Contains(t, string(b), "31 more calls")
+	assert.Contains(t, string(b), "not in this tree: 31 other calls")
 }
 
 // The incoming tree has the same callers as rag_find_usages, marked the same.
@@ -1180,16 +1188,16 @@ func TestHierarchyFollowsReceiverTypes(t *testing.T) {
 		"shop/views.py":    "from shop.models import Item, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(i: Item):\n    i.save()\n\n\ndef top():\n    one(None)\n",
 	})
 	r := v.hierarchy(t, "shop.models.Order.save")
-	var out struct{ Incoming *Node }
+	var out struct{ Incoming *Tree }
 	data(t, r, &out)
-	require.Len(t, out.Incoming.Children, 1, r.Message)
-	c := out.Incoming.Children[0]
+	require.Len(t, out.Incoming.Callers, 1, r.Message)
+	c := out.Incoming.Callers[0]
 	assert.Equal(t, "shop.views.one", c.QualifiedName)
-	assert.True(t, c.Inferred)
+	assert.True(t, c.TypeChecked)
 	assert.False(t, c.ByName)
-	require.Len(t, c.Children, 1)
-	assert.Equal(t, "shop.views.top", c.Children[0].QualifiedName)
-	assert.False(t, c.Children[0].Inferred)
+	require.Len(t, c.Callers, 1)
+	assert.Equal(t, "shop.views.top", c.Callers[0].QualifiedName)
+	assert.False(t, c.Callers[0].TypeChecked)
 }
 
 // A function that calls the asked method hundreds of times is one caller:
@@ -1206,11 +1214,11 @@ func TestHierarchyCountsACallerOnce(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	r := v.hierarchy(t, "lib.A.Hit")
 	runtime.ReadMemStats(&after)
-	var out struct{ Incoming *Node }
+	var out struct{ Incoming *Tree }
 	data(t, r, &out)
-	require.Len(t, out.Incoming.Children, 1, r.Message)
-	assert.Equal(t, "m/g.Giant", out.Incoming.Children[0].QualifiedName)
-	assert.True(t, out.Incoming.Children[0].Inferred)
+	require.Len(t, out.Incoming.Callers, 1, r.Message)
+	assert.Equal(t, "m/g.Giant", out.Incoming.Callers[0].QualifiedName)
+	assert.True(t, out.Incoming.Callers[0].TypeChecked)
 	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)>>20, uint64(200), "MB allocated for one question")
 }
 
@@ -1268,4 +1276,81 @@ func (v *env) hierarchy(t *testing.T, symbol string) Response {
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": symbol})
 	require.Equal(t, "ok", r.Status, r.Message)
 	return r
+}
+
+// A small local model read "worked out from the receiver's type, marked
+// inferred" as "the type is unknown", dropped a complete list and went on for
+// 34 calls. The answer says that these usages are confirmed, keeps the open
+// calls apart from them, and names the tool that follows the chain.
+func TestAnswerSaysWhatIsConfirmed(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "class Order:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n",
+		"shop/views.py":    "from shop.models import Item, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(x):\n    x.save()\n",
+	})
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
+	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed: the receiver's type in the source is shop.models.Order or inherits the method from it, marked type_checked")
+	assert.Contains(t, r.Message, `; not in this list: 1 other calls named "save" whose receiver type is unknown or only a base class, see data.unresolved`)
+	assert.Contains(t, r.Message, "direct callers only: rag_call_hierarchy follows the chain above them")
+	assert.NotContains(t, fmt.Sprint(r.Data), "inferred")
+
+	h := v.hierarchy(t, "shop.models.Order.save")
+	assert.Contains(t, h.Message, "incoming: 1 direct callers")
+	assert.Contains(t, h.Message, "type_checked marks a caller confirmed by the receiver's type in the source")
+	assert.Contains(t, h.Message, `not in this tree: 1 other calls named "save" whose receiver type is unknown or only a base class`)
+	assert.NotContains(t, fmt.Sprint(h.Data), "inferred")
+}
+
+// The tree is short and in the order that matters: code before tests, paths
+// from the root, no ids, and callers named callers. The chain through the code
+// is there even when the tests alone would fill the node cap.
+func TestHierarchyPutsCodeBeforeTests(t *testing.T) {
+	v := newEnv(t, false, nil)
+	var tests strings.Builder
+	tests.WriteString("package a\n\n")
+	for i := range 45 {
+		fmt.Fprintf(&tests, "func Aid%02d() { stop() }\n\nfunc Use%02dA() { Aid%02d() }\n\nfunc Use%02dB() { Aid%02d() }\n\n", i, i, i, i, i)
+		fmt.Fprintf(&tests, "func Gc%02d() { stopGC() }\n\n", i)
+	}
+	for i := range 10 {
+		fmt.Fprintf(&tests, "func Zed%02d() { zed() }\n\n", i)
+	}
+	v.addFiles(t, map[string]string{
+		"go.mod":      "module m\n\ngo 1.22\n",
+		"a/z.go":      "package a\n\nfunc stop() {}\n\nfunc stopGC() { stop() }\n\nfunc zed() { stopGC() }\n\nfunc Public() { zed() }\n\nfunc Top() { Public() }\n",
+		"a/a_test.go": tests.String(),
+	})
+	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/a.stop", "depth": 4})
+	require.Equal(t, "ok", r.Status, r.Message)
+	var out struct{ Incoming *Tree }
+	data(t, r, &out)
+	require.Len(t, out.Incoming.Callers, 46)
+	first := out.Incoming.Callers[0]
+	assert.Equal(t, "m/a.stopGC", first.QualifiedName)
+	assert.Equal(t, filepath.Join("a", "z.go"), first.FilePath)
+	assert.Empty(t, first.ID)
+	require.NotEmpty(t, first.Callers)
+	require.NotEmpty(t, first.Callers[0].Callers)
+	public := first.Callers[0].Callers[0]
+	assert.Equal(t, "m/a.Public", public.QualifiedName)
+	require.NotEmpty(t, public.Callers)
+	assert.Equal(t, "m/a.Top", public.Callers[0].QualifiedName)
+	assert.Contains(t, r.Message, "callers in test files come last")
+	assert.Contains(t, r.Message, "incoming capped at 100 nodes")
+	assert.Contains(t, r.Message, "incoming: 46 direct callers")
+
+	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "m/a.stop"})
+	var u struct{ Files []FileUsages }
+	data(t, r, &u)
+	require.Len(t, u.Files, 2)
+	assert.Equal(t, "z.go", filepath.Base(u.Files[0].FilePath), "code before tests")
+
+	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/a.Public", "direction": "outgoing"})
+	var down struct{ Outgoing *Tree }
+	data(t, r, &down)
+	require.Len(t, down.Outgoing.Callees, 1)
+	assert.Empty(t, down.Outgoing.Callers)
+	assert.Equal(t, "m/a.zed", down.Outgoing.Callees[0].QualifiedName)
+	assert.Contains(t, r.Message, "outgoing: 1 direct callees")
 }

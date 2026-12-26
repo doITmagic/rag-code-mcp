@@ -28,11 +28,11 @@
     },
     {
       "name": "rag_find_usages",
-      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. data.unresolved lists calls of that name whose receiver type is unknown: check them."
+      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. type_checked marks calls confirmed by the receiver's type in the source; data.unresolved lists other calls of that name, whose receiver type is unknown."
     },
     {
       "name": "rag_call_hierarchy",
-      "description": "Callers (incoming) and callees (outgoing) of a function as a tree, up to depth 4."
+      "description": "Callers (incoming) and callees (outgoing) of a function, level by level up to depth 4: the tool for chains, what reaches a function directly or through others."
     },
     {
       "name": "rag_list_package_exports",

@@ -72,11 +72,11 @@ func TestUsagesStayInTheirLanguage(t *testing.T) {
 
 	rh, res := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Parse", "file_path": "pkg/target.fk", "direction": "incoming"})
 	require.False(t, res.IsError, rh.Message)
-	var h struct{ Incoming *Node }
+	var h struct{ Incoming *Tree }
 	data(t, rh, &h)
 	require.NotNil(t, h.Incoming)
-	require.Len(t, h.Incoming.Children, 1)
-	assert.Equal(t, "m/app.Page", h.Incoming.Children[0].QualifiedName)
+	require.Len(t, h.Incoming.Callers, 1)
+	assert.Equal(t, "m/app.Page", h.Incoming.Callers[0].QualifiedName)
 
 	ra, res := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Save", "file_path": "pkg/s.fk"})
 	require.False(t, res.IsError, ra.Message)
@@ -203,12 +203,12 @@ function write(value) {}
 		"src/b.ts": "export class Other { get entry() { return 2; } }\n",
 	})
 	var h struct {
-		Outgoing *Node `json:"outgoing"`
+		Outgoing *Tree `json:"outgoing"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "src/a.Cart.entry", "direction": "outgoing", "depth": 1})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Outgoing.Children, 2, "control: selecting by qualified name merges the getter and setter")
+	require.Len(t, h.Outgoing.Callees, 2, "control: selecting by qualified name merges the getter and setter")
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "entry", "direction": "outgoing", "depth": 1})
 	require.Equal(t, "ambiguous", r.Status, r.Message)
 	var amb struct {
@@ -226,7 +226,7 @@ function write(value) {}
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
 	var names []string
-	for _, child := range h.Outgoing.Children {
+	for _, child := range h.Outgoing.Callees {
 		names = append(names, child.QualifiedName)
 	}
 	assert.ElementsMatch(t, []string{"src/a.read", "src/a.write"}, names, "a candidate id must select the same merged symbol as its qualified name and file")

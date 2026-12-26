@@ -437,27 +437,27 @@ func TestFindUsages(t *testing.T) {
 func TestCallHierarchy(t *testing.T) {
 	v := newEnv(t, true, nil)
 	var out struct {
-		Incoming *Node `json:"incoming"`
-		Outgoing *Node `json:"outgoing"`
+		Incoming *Tree `json:"incoming"`
+		Outgoing *Tree `json:"outgoing"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Foo", "direction": "both", "depth": 9})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &out)
 	require.NotNil(t, out.Incoming)
-	require.Len(t, out.Incoming.Children, 1)
-	assert.Equal(t, "m/pkg.Bar", out.Incoming.Children[0].QualifiedName)
-	require.Len(t, out.Incoming.Children[0].Children, 1, "depth 2+: Baz calls Bar")
-	assert.Equal(t, "m/other.Baz", out.Incoming.Children[0].Children[0].QualifiedName)
-	assert.Empty(t, out.Outgoing.Children)
+	require.Len(t, out.Incoming.Callers, 1)
+	assert.Equal(t, "m/pkg.Bar", out.Incoming.Callers[0].QualifiedName)
+	require.Len(t, out.Incoming.Callers[0].Callers, 1, "depth 2+: Baz calls Bar")
+	assert.Equal(t, "m/other.Baz", out.Incoming.Callers[0].Callers[0].QualifiedName)
+	assert.Empty(t, out.Outgoing.Callees)
 
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Baz", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &out)
-	require.Len(t, out.Outgoing.Children, 2)
-	assert.Equal(t, "m/pkg.Bar", out.Outgoing.Children[0].QualifiedName)
-	assert.Equal(t, "m/pkg.Dup", out.Outgoing.Children[1].QualifiedName)
-	require.Len(t, out.Outgoing.Children[0].Children, 1)
-	assert.Equal(t, "m/pkg.Foo", out.Outgoing.Children[0].Children[0].QualifiedName)
+	require.Len(t, out.Outgoing.Callees, 2)
+	assert.Equal(t, "m/pkg.Bar", out.Outgoing.Callees[0].QualifiedName)
+	assert.Equal(t, "m/pkg.Dup", out.Outgoing.Callees[1].QualifiedName)
+	require.Len(t, out.Outgoing.Callees[0].Callees, 1)
+	assert.Equal(t, "m/pkg.Foo", out.Outgoing.Callees[0].Callees[0].QualifiedName)
 
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Dup"})
 	assert.Equal(t, "ambiguous", r.Status)
@@ -840,6 +840,7 @@ func TestHelpers(t *testing.T) {
 	}
 	assert.True(t, isTestFile("/w/pkg/a_test.go"))
 	assert.True(t, isTestFile("/w/tests/a.php"))
+	assert.True(t, isTestFile("/w/pkg/testdata/prog/main.go"))
 	assert.False(t, isTestFile("/w/pkg/a.go"))
 	assert.Equal(t, "a\nb\n… (truncated)", capLines("a\nb\nc", 2))
 	assert.Equal(t, "a\nb", capLines("a\nb", 2))
@@ -880,13 +881,13 @@ func TestEditAndDeleteKeepResultsRight(t *testing.T) {
 	require.Eventually(t, func() bool { s := w.Status(); return !s.Running && !s.Queued && s.Done > 0 }, 10*time.Second, 20*time.Millisecond)
 
 	var out struct {
-		Outgoing *Node `json:"outgoing"`
+		Outgoing *Tree `json:"outgoing"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Baz", "direction": "outgoing", "depth": 1})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &out)
-	require.Len(t, out.Outgoing.Children, 2, "Baz still calls the moved Bar")
-	assert.Equal(t, 4, out.Outgoing.Children[0].StartLine)
+	require.Len(t, out.Outgoing.Callees, 2, "Baz still calls the moved Bar")
+	assert.Equal(t, 4, out.Outgoing.Callees[0].StartLine)
 
 	require.NoError(t, os.Remove(filepath.Join(v.root, "other", "c.fk")))
 	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Baz"})
@@ -935,12 +936,12 @@ func TestSameQualifiedNameVariants(t *testing.T) {
 	assert.Equal(t, 1, out.Total)
 	assert.Zero(t, out.AmbiguousByName, r.Message)
 
-	var h struct{ Outgoing *Node }
+	var h struct{ Outgoing *Tree }
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "UseLk", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Outgoing.Children, 2, "both variants, not the other language's")
-	for _, c := range h.Outgoing.Children {
+	require.Len(t, h.Outgoing.Callees, 2, "both variants, not the other language's")
+	for _, c := range h.Outgoing.Callees {
 		assert.NotEqual(t, ".fk2", filepath.Ext(c.FilePath))
 	}
 }
@@ -997,21 +998,21 @@ func TestResolveByNameAndFile(t *testing.T) {
 	assert.Contains(t, r.Message, "by name only")
 
 	var h struct {
-		Outgoing *Node
+		Outgoing *Tree
 	}
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "tick", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Outgoing.Children, 2)
-	for _, c := range h.Outgoing.Children {
+	require.Len(t, h.Outgoing.Callees, 2)
+	for _, c := range h.Outgoing.Callees {
 		assert.Equal(t, c.QualifiedName == "m/gem.Close", c.ByName, c.QualifiedName)
 	}
-	var in struct{ Incoming *Node }
+	var in struct{ Incoming *Tree }
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Close"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &in)
-	require.Len(t, in.Incoming.Children, 1)
-	assert.True(t, in.Incoming.Children[0].ByName)
+	require.Len(t, in.Incoming.Callers, 1)
+	assert.True(t, in.Incoming.Callers[0].ByName)
 }
 
 // rag_server_info shows a root this process is indexing or has queued with
@@ -1091,18 +1092,18 @@ func TestOverloadsAreOneSymbol(t *testing.T) {
 		assert.Equal(t, 3, out.Symbol.StartLine, "the implementation")
 		assert.Equal(t, 1, out.Total)
 	}
-	var h struct{ Outgoing *Node }
+	var h struct{ Outgoing *Tree }
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "useRef", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Outgoing.Children, 1)
-	assert.Equal(t, "m/ts.helper", h.Outgoing.Children[0].QualifiedName)
+	require.Len(t, h.Outgoing.Callees, 1)
+	assert.Equal(t, "m/ts.helper", h.Outgoing.Callees[0].QualifiedName)
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/ts.res", "file_path": "ts/h.fk", "direction": "both"})
 	require.Equal(t, "ok", r.Status, r.Message)
-	var hb struct{ Incoming, Outgoing *Node }
+	var hb struct{ Incoming, Outgoing *Tree }
 	data(t, r, &hb)
-	assert.Len(t, hb.Outgoing.Children, 2, "getter and setter callees")
-	assert.Len(t, hb.Incoming.Children, 1)
+	assert.Len(t, hb.Outgoing.Callees, 2, "getter and setter callees")
+	assert.Len(t, hb.Incoming.Callers, 1)
 }
 
 // A short directory name lists the files directly in that directory even
@@ -1187,17 +1188,17 @@ func TestQualifiedCallBoundByNameIsByName(t *testing.T) {
 	require.Len(t, out.Files, 1, r.Message)
 	assert.True(t, out.Files[0].Usages[0].ByName)
 	assert.Equal(t, 1, out.ByName)
-	var h struct{ Incoming, Outgoing *Node }
+	var h struct{ Incoming, Outgoing *Tree }
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/b.backWithError"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Incoming.Children, 1)
-	assert.True(t, h.Incoming.Children[0].ByName)
+	require.Len(t, h.Incoming.Callers, 1)
+	assert.True(t, h.Incoming.Callers[0].ByName)
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/a.Caller", "direction": "outgoing"})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Len(t, h.Outgoing.Children, 1)
-	assert.True(t, h.Outgoing.Children[0].ByName)
+	require.Len(t, h.Outgoing.Callees, 1)
+	assert.True(t, h.Outgoing.Callees[0].ByName)
 }
 
 // switchEmbedder blocks multi-text (indexing) batches while block is set,
@@ -1348,13 +1349,13 @@ func TestUsagesLimitAndTruncated(t *testing.T) {
 		assert.Equal(t, c.cut, strings.Contains(r.Message, "raise limit"), r.Message)
 	}
 	var h struct {
-		Incoming          *Node
+		Incoming          *Tree
 		IncomingTruncated bool `json:"incoming_truncated"`
 	}
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/lim.T", "depth": 1})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	assert.Len(t, h.Incoming.Children, 50)
+	assert.Len(t, h.Incoming.Callers, 50)
 	assert.True(t, h.IncomingTruncated)
 	assert.Contains(t, r.Message, "first 50 callers")
 }
@@ -1406,24 +1407,24 @@ func TestTwinsAreOneEntry(t *testing.T) {
 		"src/index.fkm": "func internal\n",
 		"t/lk_a.fk":     "func Lk\n", "t/lk_b.fk": "func Lk\n", "x/lk.fk": "func Lk\n", "t/uselk.fk": "func UseLk\n  call m/t.Lk\n",
 	})
-	qns := func(ns []*Node) (out []string) {
+	qns := func(ns []*Tree) (out []string) {
 		for _, n := range ns {
 			out = append(out, n.QualifiedName)
 		}
 		return out
 	}
-	var h struct{ Incoming, Outgoing *Node }
+	var h struct{ Incoming, Outgoing *Tree }
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "Top", "direction": "outgoing", "depth": 4})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Equal(t, []string{"m/t.User"}, qns(h.Outgoing.Children))
-	require.Equal(t, []string{"m/t.IsPlain"}, qns(h.Outgoing.Children[0].Children))
-	assert.Equal(t, []string{"m/t.Deep"}, qns(h.Outgoing.Children[0].Children[0].Children))
+	require.Equal(t, []string{"m/t.User"}, qns(h.Outgoing.Callees))
+	require.Equal(t, []string{"m/t.IsPlain"}, qns(h.Outgoing.Callees[0].Callees))
+	assert.Equal(t, []string{"m/t.Deep"}, qns(h.Outgoing.Callees[0].Callees[0].Callees))
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/t.Deep", "depth": 3})
 	require.Equal(t, "ok", r.Status, r.Message)
 	data(t, r, &h)
-	require.Equal(t, []string{"m/t.IsPlain"}, qns(h.Incoming.Children), "both twins call Deep: one caller")
-	assert.Equal(t, []string{"m/t.User"}, qns(h.Incoming.Children[0].Children))
+	require.Equal(t, []string{"m/t.IsPlain"}, qns(h.Incoming.Callers), "both twins call Deep: one caller")
+	assert.Equal(t, []string{"m/t.User"}, qns(h.Incoming.Callers[0].Callers))
 
 	var u struct {
 		Total           int `json:"total"`
@@ -1586,21 +1587,21 @@ func TestHierarchyNestedTwinsKeepCalls(t *testing.T) {
 	v.addFiles(t, map[string]string{
 		"tw/accessors.fk": "func Property\n  call m/tw.Read\nfunc Property\n  call m/tw.Write\nfunc Read\nfunc Write\nfunc Caller\n  call m/tw.Property\n",
 	})
-	var direct, nested struct{ Outgoing *Node }
+	var direct, nested struct{ Outgoing *Tree }
 	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/tw.Property", "direction": "outgoing", "depth": 1})
 	data(t, r, &direct)
-	if direct.Outgoing == nil || len(direct.Outgoing.Children) != 2 {
+	if direct.Outgoing == nil || len(direct.Outgoing.Callees) != 2 {
 		t.Fatalf("setup: direct Property lookup should contain both accessor calls: %+v", direct.Outgoing)
 	}
 	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "m/tw.Caller", "direction": "outgoing", "depth": 2})
 	data(t, r, &nested)
-	if nested.Outgoing == nil || len(nested.Outgoing.Children) != 1 {
+	if nested.Outgoing == nil || len(nested.Outgoing.Callees) != 1 {
 		t.Fatalf("setup: Caller should call Property: %+v", nested.Outgoing)
 	}
-	property := nested.Outgoing.Children[0]
-	if len(property.Children) != 2 {
+	property := nested.Outgoing.Callees[0]
+	if len(property.Callees) != 2 {
 		var got []string
-		for _, n := range property.Children {
+		for _, n := range property.Callees {
 			got = append(got, n.QualifiedName)
 		}
 		t.Fatalf("nested Property lost accessor calls: got %v; want [m/tw.Read m/tw.Write]", got)

@@ -19,9 +19,9 @@ import (
 
 // IndexInput is the input of rag_index_workspace.
 type IndexInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Mode          string `json:"mode,omitempty" jsonschema:"incremental (default: changed files only) or recreate (drop the collection and re-embed everything)."`
-	Confirm       bool   `json:"confirm,omitempty" jsonschema:"Set true only when a tool answered that workspace_root is doubtful and the user then confirmed, in this conversation, that they want exactly this directory. Never set it on your own."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	Mode          string `json:"mode,omitempty" jsonschema:"incremental (default) or recreate."`
+	Confirm       bool   `json:"confirm,omitempty" jsonschema:"True only when a tool called workspace_root doubtful and the user then confirmed this directory in this conversation, never on your own."`
 }
 
 func (t *tools) indexWorkspace(ctx context.Context, req *mcp.CallToolRequest, in IndexInput) (*mcp.CallToolResult, any, error) {

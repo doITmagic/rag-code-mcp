@@ -79,13 +79,13 @@ func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version s
 
 func (t *tools) register(server *mcp.Server) {
 	server.AddReceivingMiddleware(rootMiddleware)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the indexed code: exact match by (qualified) name when the query is an identifier, exact text when it is a piece of code such as items()->delete(), otherwise a search by meaning and by words together. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."}, t.search)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file. For an interface also the types that implement it, for a method of an interface or base class also the methods that override it and the calls on their classes. One line per usage: line, calling function, source text; those marked by name need a check, the others are confirmed. data.unresolved lists other calls of that name, whose receiver type is unknown."}, t.findUsages)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, level by level up to depth 4: the tool for chains, what reaches a function directly or through others."}, t.callHierarchy)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the code: by exact name for an identifier, by exact text for a piece of code such as items()->delete(), otherwise by meaning and words. Narrow it with language, path_prefix or kinds. The code itself comes with up to 4 results, or with full=true."}, t.search)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every reference to a symbol (calls, extends, implements, uses), one line each: line, calling function, source. For an interface or a base class also the types and methods that implement or override it and the calls on them. Those marked by name need a check, the others are confirmed. The message compares the list with a text search of the name: no grep needed after it."}, t.findUsages)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, also through other functions, up to depth 4."}, t.callHierarchy)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_list_package_exports", Description: "The exported symbols of a package or module, grouped by kind."}, t.listExports)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_read_file_context", Description: "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."}, t.readFile)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."}, t.indexWorkspace)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, uptime, embedder state, update availability, registered languages and known workspaces."}, t.serverInfo)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace; runs start on their own. mode=incremental reads the changed files; mode=recreate drops the index and builds it again, which can take hours."}, t.indexWorkspace)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, state, updates, languages and known workspaces."}, t.serverInfo)
 }
 
 // ---- responses ----

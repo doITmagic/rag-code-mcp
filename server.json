@@ -1,6 +1,6 @@
 {
   "name": "ragcode",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Local semantic code intelligence over MCP: semantic and exact search, usages, call hierarchy, package exports and file context. Indexes Go, PHP (and Blade), Python, JavaScript/TypeScript (and Vue), GDScript, HTML with Go templates, and Markdown/JSON/YAML/TOML docs into an embedded SQLite index per workspace; embeddings from a small model that RagCode runs itself (llama.cpp), with no Docker or Ollama.",
   "homepage": "https://github.com/doITmagic/rag-code-mcp",
   "license": "MIT",

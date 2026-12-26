@@ -143,6 +143,17 @@ func (w *Workspace) Search(ctx context.Context, query string, f store.Filter, li
 	return hits, w.mapErr(ctx, err)
 }
 
+// SearchText returns the symbols that hold words of query, best first. Like
+// Scroll it needs no embedder.
+func (w *Workspace) SearchText(ctx context.Context, query string, all bool, f store.Filter, limit int) ([]store.Hit, error) {
+	hits, err := w.e.store.SearchText(ctx, w.Collection, query, all, f, limit)
+	w.resyncIfReopened()
+	if errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+		return hits, w.notIndexed()
+	}
+	return hits, err
+}
+
 // Scroll lists symbols matching f without a vector. It never reads the vector
 // size nor starts the embedder: only a missing collection is ErrNotIndexed,
 // any other error comes back as it is.

@@ -24,11 +24,11 @@
   "tools": [
     {
       "name": "rag_search",
-      "description": "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."
+      "description": "Search the indexed code: by exact (qualified) name for an identifier, by exact text for a piece of code, otherwise by meaning and words. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. One line per result; the code itself comes with up to 4 results, or with full=true."
     },
     {
       "name": "rag_find_usages",
-      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. type_checked marks calls confirmed by the receiver's type in the source; data.unresolved lists other calls of that name, whose receiver type is unknown."
+      "description": "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. One line per usage; the message says how many are confirmed. data.unresolved lists other calls of that name, whose receiver type is unknown; data.text_only the lines a text search finds that the index does not know."
     },
     {
       "name": "rag_call_hierarchy",
@@ -44,7 +44,7 @@
     },
     {
       "name": "rag_index_workspace",
-      "description": "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."
+      "description": "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the index and embeds everything again, a complete one only with force=true."
     },
     {
       "name": "rag_server_info",

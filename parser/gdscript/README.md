@@ -40,7 +40,7 @@ adds that folder to every `res://` path it reads. With
 
 If you add or remove a `project.godot`, only files parsed afterwards see it.
 The others keep their old targets until they change or the index is recreated
-(`rag_index_workspace` with `mode=recreate`).
+(`rag_index_workspace` with `mode=recreate` and `force=true`).
 
 A relative path (`"../base.gd"`) starts from the directory of the file that
 contains it. A `uid://` path cannot be mapped and gives an empty target.

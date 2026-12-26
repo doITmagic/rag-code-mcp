@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/doITmagic/rag-code-mcp/v2/store"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -42,7 +44,7 @@ type Response struct {
 
 // IndexInfo summarizes the workspace index state inside a response.
 type IndexInfo struct {
-	State   string `json:"state"`          // not_indexed|queued|indexing|done|failed
+	State   string `json:"state"`          // not_indexed|queued|indexing|updating|done|failed
 	Done    int    `json:"done,omitempty"` // files of the run; only while it is not done
 	Total   int    `json:"total,omitempty"`
 	Branch  string `json:"branch,omitempty"`
@@ -53,12 +55,16 @@ type IndexInfo struct {
 }
 
 type tools struct {
+	settled  sync.Map // root -> when an answer last waited in settle
 	e        *engine.Engine
 	cfg      config.Config
 	version  string
 	started  time.Time
 	releases string // GitHub release URL of this version (update.Source); tests point it at a local server
 	http     *http.Client
+
+	rootsMu sync.Mutex
+	roots   map[*mcp.ServerSession][]string // the projects each session has asked about
 
 	refreshing atomic.Bool    // a background release check is running
 	bg         sync.WaitGroup // background work, for tests to wait on
@@ -73,19 +79,21 @@ func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version s
 }
 
 func (t *tools) register(server *mcp.Server) {
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."}, t.search)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. type_checked marks calls confirmed by the receiver's type in the source; data.unresolved lists other calls of that name, whose receiver type is unknown."}, t.findUsages)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, level by level up to depth 4: the tool for chains, what reaches a function directly or through others."}, t.callHierarchy)
+	server.AddReceivingMiddleware(rootMiddleware)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the code: by exact name for an identifier, by exact text for a piece of code such as items()->delete(), otherwise by meaning and words. Narrow it with language, path_prefix or kinds. The code itself comes with up to 4 results, or with full=true."}, t.search)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every reference to a symbol (calls, extends, implements, uses), one line each: line, calling function, source. For an interface or a base class also the types and methods that implement or override it and the calls on them. Those marked by name need a check, the others are confirmed. The message compares the list with a text search of the name: no grep needed after it."}, t.findUsages)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, also through other functions, up to depth 4."}, t.callHierarchy)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_list_package_exports", Description: "The exported symbols of a package or module, grouped by kind."}, t.listExports)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_read_file_context", Description: "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."}, t.readFile)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."}, t.indexWorkspace)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, uptime, embedder state, update availability, registered languages and known workspaces."}, t.serverInfo)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace; runs start on their own. mode=incremental reads the changed files; mode=recreate builds a broken index again, which can take hours; a complete one only with force."}, t.indexWorkspace)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, state, updates, languages and known workspaces."}, t.serverInfo)
 }
 
 // ---- responses ----
 
 // reply answers from the index: an ok answer while a run is in progress or
-// queued is indexing, since the results may be incomplete.
+// queued is indexing, since the results may be incomplete. Over an index that
+// was complete it stays ok and says what is missing.
 func reply(status, msg string, data any, w *engine.Workspace) (*mcp.CallToolResult, any, error) {
 	return answer(status, msg, data, w, true)
 }
@@ -113,7 +121,14 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	r := Response{Status: status, Message: msg, Data: data}
 	if w != nil {
 		r.Index = indexInfo(w)
-		if st := r.Index.State; partial && status == "ok" && (st == "indexing" || st == "queued") {
+		if st := r.Index.State; partial && status == "ok" && st == "updating" {
+			// Said to be incomplete, an agent reads all the code again.
+			note := "; the index is complete up to its last run, files changed after it are being looked for"
+			if n := r.Index.Total - r.Index.Done; n > 0 {
+				note = fmt.Sprintf("; the index is complete except for %d changed files being read again", n)
+			}
+			r.Message = strings.TrimPrefix(r.Message+note, "; ")
+		} else if partial && status == "ok" && (st == "indexing" || st == "queued") {
 			r.Status = "indexing"
 			r.Message = strings.TrimPrefix(r.Message+"; index run in progress: results may be incomplete until it ends", "; ")
 		}
@@ -128,13 +143,19 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	if update.Replaced() {
 		r.Message = strings.TrimPrefix(r.Message+"; "+update.RestartNote, "; ")
 	}
+	text, err := encode(r)
+	if err != nil {
+		return fail("cannot encode the response: " + err.Error())
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+}
+
+func encode(r any) (string, error) {
 	var b strings.Builder
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // an agent reads this: \u003c for every < costs 6 characters
-	if err := enc.Encode(r); err != nil {
-		return fail("cannot encode the response: " + err.Error())
-	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(b.String(), "\n")}}}, nil, nil
+	err := enc.Encode(r)
+	return strings.TrimSuffix(b.String(), "\n"), err
 }
 
 // fail is a tool error: one actionable sentence, IsError set.
@@ -150,6 +171,12 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 		info.Error = s.Error // after a restart: the error index_status.json kept
 	}
 	switch {
+	case updating(s):
+		info.State = "updating"
+		info.Error = "" // of a run that waits for another process: the same thing twice
+		if s.Phase == "done" {
+			info.Done, info.Total = 0, 0 // of the run before
+		}
 	case s.Running:
 		info.State = "indexing"
 	case s.Queued:
@@ -173,41 +200,141 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 
 // ---- workspace resolution ----
 
-// resolveRoot returns the workspace for root; "" falls back to the client's
-// roots when it lists exactly one.
-func (t *tools) resolveRoot(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, error) {
-	if strings.TrimSpace(root) == "" {
-		missing := errors.New("workspace_root is missing: pass the absolute path of the project directory")
-		// A client that did not declare roots need not answer roots/list: asking would hang the call.
-		if p := req.Session.InitializeParams(); p == nil || p.Capabilities == nil || p.Capabilities.RootsV2 == nil {
-			return nil, missing
-		}
-		res, err := req.Session.ListRoots(ctx, nil)
-		if err != nil || len(res.Roots) != 1 {
-			n := 0
-			if res != nil {
-				n = len(res.Roots)
+type assumedKey struct{} // context key of the *string resolveRoot leaves the root in that it assumed
+
+// rootMiddleware lists workspace_root as required, since models leave out what
+// is optional, while a call without it still gets to resolveRoot. An answer
+// about a root that was assumed starts with that root.
+func rootMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		assumed := ""
+		res, err := next(context.WithValue(ctx, assumedKey{}, &assumed), method, req)
+		switch r := res.(type) {
+		case *mcp.ListToolsResult:
+			if r == nil {
+				break
 			}
-			slog.Debug("tools: no usable client root", "err", err, "roots", n)
-			return nil, missing
-		}
-		u, err := url.Parse(res.Roots[0].URI)
-		if err != nil || u.Scheme != "file" {
-			return nil, errors.New("the client root is not a file:// URI: pass workspace_root, the absolute path of the project directory")
-		}
-		root = u.Path
-		if h := u.Host; h != "" && !strings.EqualFold(h, "localhost") {
-			if runtime.GOOS != "windows" {
-				return nil, fmt.Errorf("the client root %s is on host %s, not a local path: pass workspace_root, the absolute path of the project directory on this machine", res.Roots[0].URI, h)
+			list := *r
+			list.Tools = slices.Clone(r.Tools)
+			for i, tl := range list.Tools {
+				if s, ok := tl.InputSchema.(*jsonschema.Schema); ok && s.Properties["workspace_root"] != nil {
+					tool, schema := *tl, *s // the server checks calls against its own copy
+					schema.Required = append([]string{"workspace_root"}, s.Required...)
+					tool.InputSchema, list.Tools[i] = &schema, &tool
+				}
 			}
-			root = "//" + h + root // file://wsl.localhost/Ubuntu/x is the UNC path \\wsl.localhost\Ubuntu\x
+			return &list, err
+		case *mcp.CallToolResult:
+			if assumed == "" || r == nil || len(r.Content) != 1 {
+				break
+			}
+			text, ok := r.Content[0].(*mcp.TextContent)
+			if !ok {
+				break
+			}
+			note := "workspace_root was missing: used " + assumed + ", the project of this session's earlier calls; check that it is the one you mean and pass it on every call"
+			var a struct {
+				Response
+				Data json.RawMessage `json:"data,omitempty"` // as it is
+			}
+			if r.IsError || json.Unmarshal([]byte(text.Text), &a) != nil {
+				text.Text = note + "; " + text.Text
+				break
+			}
+			a.Message = strings.TrimSuffix(note+"; "+a.Message, "; ")
+			if s, err := encode(a); err == nil {
+				text.Text = s
+			}
 		}
-		if runtime.GOOS == "windows" && len(root) > 2 && root[0] == '/' && root[2] == ':' {
-			root = root[1:] // file:///c:/x parses to /c:/x
-		}
-		root = filepath.FromSlash(root)
+		return res, err
 	}
-	return t.e.Workspace(root)
+}
+
+// resolveRoot returns the workspace for root; "" falls back to the client's
+// roots when it lists exactly one, then to the only project the session has
+// asked about.
+func (t *tools) resolveRoot(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, error) {
+	if strings.TrimSpace(root) != "" {
+		w, err := t.e.Workspace(root)
+		if err == nil {
+			t.remember(req, w.Root)
+		}
+		return w, err
+	}
+	w, err := t.clientRoot(ctx, req)
+	if !errors.Is(err, errNoRoot) || req.Params.Name == "rag_index_workspace" { // what changes an index names its project
+		return w, err
+	}
+	t.rootsMu.Lock()
+	known := slices.Clone(t.roots[req.Session])
+	t.rootsMu.Unlock()
+	switch len(known) {
+	case 0:
+		return nil, err
+	case 1:
+		if w, err = t.e.Workspace(known[0]); err == nil {
+			if assumed, ok := ctx.Value(assumedKey{}).(*string); ok {
+				*assumed = w.Root
+			}
+		}
+		return w, err
+	}
+	return nil, fmt.Errorf("%w; this session asked about several: %s", errNoRoot, strings.Join(known, ", "))
+}
+
+// remember notes that the session of req asked about root. Over HTTP every
+// request is a session of its own: there is nothing to remember.
+func (t *tools) remember(req *mcp.CallToolRequest, root string) {
+	if req.Extra != nil && req.Extra.Header != nil {
+		return
+	}
+	t.rootsMu.Lock()
+	defer t.rootsMu.Unlock()
+	if !slices.Contains(t.roots[req.Session], root) {
+		if t.roots == nil {
+			t.roots = map[*mcp.ServerSession][]string{}
+		}
+		t.roots[req.Session] = append(t.roots[req.Session], root)
+	}
+}
+
+var errNoRoot = errors.New("workspace_root is missing: pass the absolute path of the project directory")
+
+// clientRoot is the workspace of the one root the client lists; errNoRoot when
+// it lists none or several.
+func (t *tools) clientRoot(ctx context.Context, req *mcp.CallToolRequest) (*engine.Workspace, error) {
+	// A client that did not declare roots need not answer roots/list: asking would hang the call.
+	if p := req.Session.InitializeParams(); p == nil || p.Capabilities == nil || p.Capabilities.RootsV2 == nil {
+		return nil, errNoRoot
+	}
+	res, err := req.Session.ListRoots(ctx, nil)
+	if err != nil || len(res.Roots) != 1 {
+		n := 0
+		if res != nil {
+			n = len(res.Roots)
+		}
+		slog.Debug("tools: no usable client root", "err", err, "roots", n)
+		return nil, errNoRoot
+	}
+	u, err := url.Parse(res.Roots[0].URI)
+	if err != nil || u.Scheme != "file" {
+		return nil, errors.New("the client root is not a file:// URI: pass workspace_root, the absolute path of the project directory")
+	}
+	root := u.Path
+	if h := u.Host; h != "" && !strings.EqualFold(h, "localhost") {
+		if runtime.GOOS != "windows" {
+			return nil, fmt.Errorf("the client root %s is on host %s, not a local path: pass workspace_root, the absolute path of the project directory on this machine", res.Roots[0].URI, h)
+		}
+		root = "//" + h + root // file://wsl.localhost/Ubuntu/x is the UNC path \\wsl.localhost\Ubuntu\x
+	}
+	if runtime.GOOS == "windows" && len(root) > 2 && root[0] == '/' && root[2] == ':' {
+		root = root[1:] // file:///c:/x parses to /c:/x
+	}
+	w, err := t.e.Workspace(filepath.FromSlash(root))
+	if err == nil {
+		t.remember(req, w.Root)
+	}
+	return w, err
 }
 
 // resolve is the part of open that every tool shares: the workspace for root,
@@ -230,7 +357,32 @@ func (t *tools) resolve(ctx context.Context, req *mcp.CallToolRequest, root stri
 // which may be downloading its model, loading it or short of memory. A missing
 // index comes back from the first read as not_indexed.
 func (t *tools) openLookup(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
-	return t.resolve(ctx, req, root)
+	w, res := t.resolve(ctx, req, root)
+	if res == nil {
+		t.settle(ctx, w)
+	}
+	return w, res
+}
+
+var settleFor = time.Second // tests change it
+
+// settle waits a moment while a run looks for the changed files of a complete
+// index, at the start of a server mostly: it is over in less, and the answer
+// then needs no word about it. Once in a while only, for a run that goes on.
+func (t *tools) settle(ctx context.Context, w *engine.Workspace) {
+	if at, ok := t.settled.Load(w.Root); !updating(w.Status()) || ok && time.Since(at.(time.Time)) < 30*time.Second {
+		return
+	}
+	t.settled.Store(w.Root, time.Now())
+	for end := time.Now().Add(settleFor); updating(w.Status()) && time.Now().Before(end) && ctx.Err() == nil; {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// updating: a run is waiting or in progress and the one before it got through,
+// also when it has not written its first status yet (Phase is still "done").
+func updating(s engine.Status) bool {
+	return s.Running && (s.Complete || s.Phase == "done") || s.Queued && !s.Running && s.Phase == "done"
 }
 
 // open resolves the root and checks the dependencies of a search: the embedder
@@ -241,6 +393,7 @@ func (t *tools) open(ctx context.Context, req *mcp.CallToolRequest, root string)
 	if res != nil {
 		return nil, res
 	}
+	t.settle(ctx, w)
 	if ok, msg := w.Ready(ctx); !ok && msg != engine.ErrNotIndexed.Error() {
 		status := "dependency_down"
 		if strings.HasPrefix(msg, embed.ErrLowMemory.Error()) {

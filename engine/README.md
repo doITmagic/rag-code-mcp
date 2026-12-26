@@ -32,11 +32,11 @@ agents to use the RagCode tools.
 graph TD
     Main[cmd/rag-code-mcp] -->|Resume| Engine
     App[internal/app] -->|New, Close| Engine
-    Tools[tools] -->|Workspace, ConfirmRoot, Index,<br/>Search, Scroll, Status| Engine
+    Tools[tools] -->|Workspace, ConfirmRoot, Index,<br/>Search, SearchText, Scroll, Status| Engine
     Uninstall[internal/uninstall] -->|ReadRoots, PointerFiles,<br/>IDEPointer| Engine
     Engine -->|Run, locks, status| Index[index]
     Engine -->|embed the query| Embed[embed]
-    Engine -->|Search, Scroll| Store[store]
+    Engine -->|Search, SearchText, Scroll| Store[store]
     Engine -->|ForFile| Parser[parser]
     Engine --> Config[internal/config]
     Engine --> FS[fsnotify]
@@ -58,7 +58,7 @@ as "no".
 | File | Contents |
 |------|----------|
 | `engine.go` | `Engine`, root validation, `roots.json`, `Resume`, `Close`, the job queue and its retries |
-| `workspace.go` | `Workspace`: `Status`, `Index`, `IndexFiles`, `Search`, `Scroll`, `Ready` |
+| `workspace.go` | `Workspace`: `Status`, `Index`, `IndexFiles`, `Search`, `SearchText`, `Scroll`, `Ready` |
 | `watch.go` | the file watcher, and which server process watches a root |
 | `nonotify_linux.go`, `nonotify_other.go` | `noNotify`, which detects a file system that reports no changes |
 | `iderules.go` | `WriteIDERules` and the pointer lines |
@@ -397,7 +397,7 @@ returns the embedder's error and queues nothing.
 vector size. Vectors of two models cannot be compared, even when they have the
 same size. The model is read from the index's `state.json` before the query is
 embedded, and again whenever that file changes, since another server may have
-rebuilt the index. `Scroll` needs no vector and still answers.
+rebuilt the index. `SearchText` and `Scroll` need no vector and still answer.
 
 `Search` and `Ready` do not wait for a download of the runtime or the model,
 which can take minutes. `Search` returns an error that wraps `embed.ErrFetching`,

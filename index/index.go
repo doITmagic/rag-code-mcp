@@ -101,6 +101,7 @@ type Status struct {
 	Error     string    `json:"error,omitempty"`
 	Phase     string    `json:"phase"`               // scanning|parsing|embedding|done|failed
 	Recreated bool      `json:"recreated,omitempty"` // the collection was dropped by this run
+	Complete  bool      `json:"complete,omitempty"`  // while it runs: the run before got through, so only files changed since are missing or out of date
 	Warning   string    `json:"warning,omitempty"`   // the run went on with less than asked: git refused the repository, a file was locked
 	Refused   string    `json:"refused,omitempty"`   // the ErrTooManyFiles text of the last full run; files runs keep it, a full run that gets through clears it
 	Busy      []string  `json:"-"`                   // files another process held locked (counted in Failed); the engine retries them
@@ -186,7 +187,6 @@ func Run(ctx context.Context, o Options) (Status, error) {
 	if r.status.Warning != "" {
 		o.Log.Warn("index: "+r.status.Warning, "root", root)
 	}
-	r.writeStatus()
 
 	// The comparisons that decide a re-create need no embedder: they run
 	// before anything asks it for a vector size.
@@ -225,6 +225,13 @@ func Run(ctx context.Context, o Options) (Status, error) {
 				dim, known = n, true
 			}
 		}
+	}
+	// The first status of the run, also over that of a finished one: from here
+	// on the index may lose what it had.
+	r.status.Complete = known && r.prev.Phase == "done"
+	r.writeStatus()
+	if r.Progress != nil {
+		r.Progress(r.status)
 	}
 	probe := func() error {
 		var err error
@@ -456,6 +463,7 @@ func (r *run) fail(err error) (Status, error) {
 
 func (r *run) finish(ctx context.Context, err error) (Status, error) {
 	r.status.EndedAt = time.Now()
+	r.status.Complete = false
 	r.status.Phase = "done"
 	if err != nil && ctx.Err() != nil {
 		err = ctx.Err() // a store call cut short reports its own error, not ctx.Err()

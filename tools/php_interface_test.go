@@ -26,6 +26,9 @@ func viaOf(files []FileUsages) map[string]string {
 	out := map[string]string{}
 	for _, f := range files {
 		for _, u := range f.Usages {
+			if u.On != "" || u.Kind == relOverrides { // TestUsagesOfOverriddenMethod
+				continue
+			}
 			out[u.Caller] = u.Via
 		}
 	}

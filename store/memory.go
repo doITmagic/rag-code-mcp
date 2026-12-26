@@ -189,6 +189,21 @@ func (m *Memory) Search(ctx context.Context, collection string, vector []float32
 }
 
 func (m *Memory) Scroll(ctx context.Context, collection string, f Filter, limit int) ([]Hit, error) {
+	hits, err := m.matching(ctx, collection, f)
+	if err != nil {
+		return nil, err
+	}
+	if limit < 0 || limit > MaxScroll {
+		limit = MaxScroll
+	}
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+// matching returns the symbols that match f, ordered by id.
+func (m *Memory) matching(ctx context.Context, collection string, f Filter) ([]Hit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -205,12 +220,6 @@ func (m *Memory) Scroll(ctx context.Context, collection string, f Filter, limit 
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].Symbol.ID < hits[j].Symbol.ID })
-	if limit < 0 || limit > MaxScroll {
-		limit = MaxScroll
-	}
-	if len(hits) > limit {
-		hits = hits[:limit]
-	}
 	return hits, nil
 }
 

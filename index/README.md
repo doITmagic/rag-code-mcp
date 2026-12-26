@@ -102,6 +102,7 @@ missing, empty or incomplete, or has to be rebuilt.
 | `Error` | The error of a run that ended `failed` or `interrupted`. |
 | `Refused` | The `ErrTooManyFiles` message of the last full run. Files runs keep it; a full run that gets through clears it. |
 | `Recreated` | This run dropped the collection. |
+| `Complete` | Only while the run is in progress: the run before it ended as `done` and the index is kept, so only files changed since then can be missing or out of date. |
 | `Warning` | The run went on, but git refused the repository or some files were locked. |
 | `Busy` | The failed files that another process held locked. Not saved to disk; the engine retries them. |
 
@@ -146,7 +147,7 @@ every workspace, because a state with an older `Format` is indexed from scratch.
 Without a bump, an improved parser reaches only the files that change and those
 that failed, which every run tries again. A file that an older parser read in
 part counts as indexed and keeps its missing symbols until it changes or the
-index is recreated (`rag_index_workspace` with `mode: "recreate"`).
+index is recreated (`rag_index_workspace` with `mode: "recreate"` and `force: true`).
 
 A state with a higher `Format` is refused with `ErrNewerFormat`. This happens
 when an old server keeps running after an update. If it rebuilt the index in its
@@ -438,7 +439,8 @@ embedder and the engine.
 
 ### 8. Progress and the end of the run
 
-`Progress` is called at most every 500 ms, from the goroutine of the run.
+`Progress` is called at most every 500 ms, from the goroutine of the run, and once
+before the run changes anything in the index.
 `state.json` and `index_status.json` are saved at most every 2 seconds. All
 three also happen when parsing starts, when `staleReferrers` has marked files, and
 when the run ends.

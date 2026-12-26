@@ -114,6 +114,7 @@ func TestMain(m *testing.M) {
 	parser.Register(fakeAnalyzer{})
 	parser.Register(otherLangAnalyzer{})
 	parser.Register(fileModAnalyzer{})
+	fullRows = true
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)
@@ -786,12 +787,12 @@ func TestGrepBesideIndex(t *testing.T) {
 func TestGrepTruncated(t *testing.T) {
 	v := newEnv(t, false, nil)
 	require.NoError(t, os.WriteFile(filepath.Join(v.root, "pkg/many.fk"), []byte("func Many\n"+strings.Repeat("  uses manyField\n", grepHits+5)), 0o644))
-	hits, cut := v.t.grep(context.Background(), v.root, v.root, "manyField")
+	hits, cut := v.t.grep(context.Background(), v.root, v.root, "manyField", grepHits)
 	assert.Len(t, hits, grepHits)
 	assert.True(t, cut)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	hits, cut = v.t.grep(ctx, v.root, v.root, "manyField")
+	hits, cut = v.t.grep(ctx, v.root, v.root, "manyField", grepHits)
 	assert.Empty(t, hits)
 	assert.True(t, cut, "a cancelled search is not a complete one")
 	g := &grepRun{word: "manyField", cancel: func() {}, done: make(chan struct{}), truncated: true}
@@ -831,7 +832,10 @@ func TestToolSchemas(t *testing.T) {
 	}
 	assert.Len(t, names, 7)
 	assert.Contains(t, names["rag_find_usages"], `App\\Models`, "backslashes in the tag survive")
-	assert.Contains(t, names["rag_search"], `"required":["query"]`, "workspace_root is optional in the schema so the roots fallback can run")
+	for name, schema := range names { // a model leaves out what is optional; a call without it is still taken (resolveRoot)
+		assert.Equal(t, name != "rag_server_info", strings.Contains(schema, `"required":["workspace_root"`), "%s: %s", name, schema)
+	}
+	assert.Contains(t, names["rag_search"], `"required":["workspace_root","query"]`)
 }
 
 func TestHelpers(t *testing.T) {
@@ -1250,8 +1254,9 @@ func TestSearchFilteredMissDuringRunNamesTheFilters(t *testing.T) {
 	assert.Contains(t, r.Message, "not indexed yet", r.Message)
 }
 
-// While a run is in progress on an existing index, the index tools answer
-// indexing (results may be incomplete), a search with no hits is not sent to
+// While a run reads the changed files of an index that was complete, the index
+// tools answer ok and say what is missing: told that "results may be
+// incomplete", an agent reads all the code again. A search with no hits is not sent to
 // the not-indexed fallback, and rag_read_file_context stays ok.
 func TestStatusIndexingDuringRun(t *testing.T) {
 	sw := switchEmbedder{Fake: &embed.Fake{}, block: &atomic.Bool{}, release: make(chan struct{})}
@@ -1270,7 +1275,7 @@ func TestStatusIndexingDuringRun(t *testing.T) {
 		}
 	}
 	t.Cleanup(release)
-	require.Eventually(t, func() bool { return w.Status().Running }, 10*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { p := w.Status().Phase; return p == "parsing" || p == "embedding" }, 10*time.Second, 20*time.Millisecond)
 
 	// A name not found yet may sit in a file the run has not reached: not a field.
 	r, _ := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "N1"})
@@ -1285,8 +1290,10 @@ func TestStatusIndexingDuringRun(t *testing.T) {
 	} {
 		args["workspace_root"] = v.root
 		r, _ := v.call(t, name, args)
-		assert.Equal(t, "indexing", r.Status, name+": "+r.Message)
-		assert.Contains(t, r.Message, "may be incomplete", name)
+		assert.Equal(t, "ok", r.Status, name+": "+r.Message)
+		assert.Equal(t, "updating", r.Index.State, name)
+		assert.Contains(t, r.Message, "the index is complete except for 1 changed files being read again", name)
+		assert.NotContains(t, r.Message, "may be incomplete", name)
 		assert.NotContains(t, r.Message, "on-the-fly", name)
 	}
 	r, _ = v.call(t, "rag_read_file_context", map[string]any{"workspace_root": v.root, "file_path": "pkg/a.fk"})
@@ -1675,4 +1682,59 @@ func TestIndexWarningReachesAnswers(t *testing.T) {
 	got := knownRoots(nil)
 	require.NotEmpty(t, got)
 	assert.Equal(t, warn, got[0].Warning)
+}
+
+// A model asked for a recreate on its own and lost a complete index: one that
+// is complete is only updated, unless force says that the user wants it dropped.
+func TestRecreateKeepsACompleteIndex(t *testing.T) {
+	v := newEnvWith(t, &embed.Fake{}, true, func(c *config.Config) { c.AutoIndex = false })
+	w, err := v.e.Workspace(v.root)
+	require.NoError(t, err)
+	run := func(args map[string]any) (Response, string, bool) {
+		args["workspace_root"] = v.root
+		r, _ := v.call(t, "rag_index_workspace", args)
+		require.Equal(t, "indexing", r.Status, r.Message)
+		require.Eventually(t, func() bool {
+			s := w.Status()
+			return !s.Running && !s.Queued
+		}, 10*time.Second, 10*time.Millisecond)
+		return r, r.Data.(map[string]any)["mode"].(string), w.Status().Recreated
+	}
+	r, mode, recreated := run(map[string]any{"mode": "recreate"})
+	assert.Equal(t, "incremental", mode)
+	assert.False(t, recreated)
+	assert.Contains(t, r.Message, "the index is complete, so it is kept and only the files that changed are read again")
+	assert.Contains(t, r.Message, "force=true")
+
+	_, mode, recreated = run(map[string]any{"mode": "recreate", "force": true})
+	assert.Equal(t, "recreate", mode)
+	assert.True(t, recreated)
+
+	// An index whose last run did not get through has nothing to protect.
+	assert.True(t, complete(engine.Status{Status: index.Status{Phase: "done"}}))
+	assert.True(t, complete(engine.Status{Status: index.Status{Phase: "embedding", Complete: true}, Running: true}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "embedding"}, Running: true}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "failed"}}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "interrupted", Complete: true}}))
+	assert.False(t, complete(engine.Status{}))
+}
+
+// A recreate drops the index, so what is there while it runs is a part of it,
+// also when the index before it was complete.
+func TestStatusDuringRecreateIsIndexing(t *testing.T) {
+	sw := switchEmbedder{Fake: &embed.Fake{}, block: &atomic.Bool{}, release: make(chan struct{})}
+	v := newEnvWith(t, sw, true, func(c *config.Config) { c.AutoIndex = false })
+	w, err := v.e.Workspace(v.root)
+	require.NoError(t, err)
+	assert.False(t, w.Status().Complete, "only a run in progress has it")
+	sw.block.Store(true)
+	w.Index(true)
+	t.Cleanup(func() {
+		close(sw.release)
+		require.Eventually(t, func() bool { s := w.Status(); return !s.Running && !s.Queued }, 10*time.Second, 20*time.Millisecond)
+	})
+	require.Eventually(t, func() bool { p := w.Status().Phase; return p == "parsing" || p == "embedding" }, 10*time.Second, 20*time.Millisecond)
+	r, _ := v.call(t, "rag_list_package_exports", map[string]any{"workspace_root": v.root, "package": "m/pkg"})
+	assert.Equal(t, "indexing", r.Status, r.Message)
+	assert.Contains(t, r.Message, "may be incomplete")
 }

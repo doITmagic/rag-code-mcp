@@ -24,7 +24,7 @@ const (
 
 // ExportsInput is the input of rag_list_package_exports.
 type ExportsInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	Package       string   `json:"package" jsonschema:"Full module path (github.com/x/y/pkg, App\\Models, app.models) or a short package name."`
 	Kinds         []string `json:"kinds,omitempty" jsonschema:"Only these symbol kinds."`
 }

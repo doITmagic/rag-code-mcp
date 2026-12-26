@@ -26,11 +26,11 @@ const (
 
 // ReadInput is the input of rag_read_file_context.
 type ReadInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	FilePath      string `json:"file_path" jsonschema:"File to read, absolute or relative to the root."`
-	Symbol        string `json:"symbol,omitempty" jsonschema:"Return only this symbol (name or qualified name) with its relations."`
-	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line to return (1-based)."`
-	EndLine       int    `json:"end_line,omitempty" jsonschema:"Last line to return; default start_line+119."`
+	Symbol        string `json:"symbol,omitempty" jsonschema:"Only this symbol, with its relations."`
+	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line, from 1."`
+	EndLine       int    `json:"end_line,omitempty" jsonschema:"Last line, default start_line+119."`
 }
 
 // Outline is one symbol of the file outline.

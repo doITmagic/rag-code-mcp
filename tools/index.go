@@ -19,9 +19,10 @@ import (
 
 // IndexInput is the input of rag_index_workspace.
 type IndexInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Mode          string `json:"mode,omitempty" jsonschema:"incremental (default: changed files only) or recreate (drop the collection and re-embed everything)."`
-	Confirm       bool   `json:"confirm,omitempty" jsonschema:"Set true only when a tool answered that workspace_root is doubtful and the user then confirmed, in this conversation, that they want exactly this directory. Never set it on your own."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
+	Mode          string `json:"mode,omitempty" jsonschema:"incremental (default) or recreate."`
+	Force         bool   `json:"force,omitempty" jsonschema:"With recreate: drop a complete index too. Only when the user asked for a rebuild from scratch."`
+	Confirm       bool   `json:"confirm,omitempty" jsonschema:"True only when a tool called workspace_root doubtful and the user then confirmed this directory in this conversation, never on your own."`
 }
 
 func (t *tools) indexWorkspace(ctx context.Context, req *mcp.CallToolRequest, in IndexInput) (*mcp.CallToolResult, any, error) {
@@ -45,6 +46,11 @@ func (t *tools) indexWorkspace(ctx context.Context, req *mcp.CallToolRequest, in
 	if err != nil {
 		return fail(err.Error())
 	}
+	var notes []string
+	if in.Mode == "recreate" && !in.Force && complete(w.Status()) {
+		in.Mode = "incremental"
+		notes = append(notes, "the index is complete, so it is kept and only the files that changed are read again; if the user asked for a rebuild from scratch, call again with mode=recreate and force=true")
+	}
 	data := map[string]any{"root": w.Root, "collection": w.Collection, "mode": in.Mode}
 	if st, err := index.LoadState(w.Root); in.Mode == "incremental" && err == nil && len(st.Files) > 0 {
 		if tokens := index.EmbedTokens(t.cfg.EmbedMaxTokens); st.Format != index.Format {
@@ -53,7 +59,6 @@ func (t *tools) indexWorkspace(ctx context.Context, req *mcp.CallToolRequest, in
 			data["full_reindex"] = fmt.Sprintf("embed_max_tokens %d -> %d: every file is re-indexed", st.EmbedTokens, tokens)
 		}
 	}
-	var notes []string
 	if t.cfg.AutoCreateIDERules {
 		if err := engine.WriteIDERules(w.Root); err != nil {
 			notes = append(notes, "IDE rules not written: "+err.Error())
@@ -164,3 +169,6 @@ func knownRoots(e *engine.Engine) []KnownRoot {
 	}
 	return out
 }
+
+// complete: the index holds the whole project, up to the files that changed since.
+func complete(s engine.Status) bool { return updating(s) || !s.Running && s.Phase == "done" }

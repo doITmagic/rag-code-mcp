@@ -115,8 +115,7 @@ func TestGoPromotedMethodImplementsInterface(t *testing.T) {
 }
 
 // S embeds Base and declares its own Find: a call through the interface
-// reaches S.Find, never Base.Find. A call matched by name alone (an operand
-// of unknown type) stays by_name, without via.
+// reaches S.Find, never Base.Find. A call on S itself is confirmed, without via.
 func TestGoOverrideHasNoInterfaceUsage(t *testing.T) {
 	v := newEnv(t, false, nil)
 	v.addFiles(t, map[string]string{
@@ -131,7 +130,8 @@ func TestGoOverrideHasNoInterfaceUsage(t *testing.T) {
 	require.Len(t, files, 1)
 	require.Len(t, files[0].Usages, 1)
 	assert.Equal(t, "example.com/app/app.bare", files[0].Usages[0].Caller)
-	assert.True(t, files[0].Usages[0].ByName)
+	assert.True(t, files[0].Usages[0].TypeChecked)
+	assert.False(t, files[0].Usages[0].ByName)
 	assert.Empty(t, files[0].Usages[0].Via)
 }
 

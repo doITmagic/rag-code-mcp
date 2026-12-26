@@ -53,6 +53,7 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`search.go`](search.go) | `rag_search`, ranking, and the fallback for a workspace with no index |
 | [`grep.go`](grep.go) | the text search that runs beside an index lookup |
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
+| [`compact.go`](compact.go) | the one-line rows of both |
 | [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
 | [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
 | [`receivers_go.go`](receivers_go.go) | reads the source of a Go caller for them with `go/parser`, the other languages use tree-sitter |
@@ -364,15 +365,36 @@ of each.
 | Field | Content |
 |---|---|
 | `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
-| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, on?, type_checked?}]}]`, test files last |
+| `files` | `[{file_path, usages}]`, test files last; `usages` holds one line per usage, see [below](#one-line-per-usage) |
 | `total` | number of usages; one caller can have several |
 | `by_name` | how many of them were matched by name only |
 | `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
-| `unresolved` | the first 20 of those, `[{caller, file_path, line, text, likely?}]` |
+| `unresolved` | the first 20 of those, one line each with the file in front |
 | `truncated` | `true` when there are, or may be, more callers than listed |
 
-`kind` is `call`, `extends`, `implements`, `uses_type`, `imports` or `overrides`. `caller_name`
-is the caller's own name when `caller` does not tell it (a default export).
+#### One line per usage
+
+A usage is `line caller: source line`, with its marks in square brackets at the end:
+
+```json
+{"file_path": "app/Console/Commands/Cron.php",
+ "usages": ["171 Cron.autoBudgetCronJob: $autoBudget->fire(); [on AutoBudgetCronjob]"]}
+```
+
+Paths are relative to the workspace root. The caller is written with its class, without
+its module, because the file already tells that. The marks are:
+
+| Mark | Meaning |
+|---|---|
+| `extends`, `implements`, `uses_type`, `imports`, `overrides` | the kind of the usage; no mark means a call |
+| `by name` | linked by the name only, a guess to check |
+| `via X` | a call through the interface or base class X |
+| `on X` | a call on X, a class that overrides the method |
+| `likely` | in `unresolved` only: the receiver is named like the class |
+
+Until v2.1.1 every usage was an object with up to ten fields. The lines take about
+half the space: over the questions one model asked about nine projects, the
+mean answer went from 5,576 to 3,149 characters (2026-12-26).
 
 #### Which symbol is meant
 
@@ -422,16 +444,16 @@ its qualified name. A qualified name counts only from the target's own language
 or from `html` and `docs` files, because a Python `utils.parse` and a JavaScript
 `utils.parse` are different things.
 
-`by_name: true` marks a guess. The index found one symbol with that name but had
+`by name` marks a guess. The index found one symbol with that name but had
 no import, qualified name or known type to confirm it. `x.Close()` on an unknown
 `x` is the typical case. Another is `User::save()` when `User` has no such method
 and one other class does. Check these before relying on them.
 
 Calls of a method that were linked this way are checked first as in [Receiver
-types](#receiver-types). A call on the method's own type is marked `type_checked`,
+types](#receiver-types). A call on the method's own type counts as confirmed,
 and one on another type is left out, with their number in the message: `ids.push(x)`
 on a list is not the `push` of the project's only class that has one. It stays
-`by_name` when the type is unknown, or comes from a library and may be an interface
+`by name` when the type is unknown, or comes from a library and may be an interface
 that the class implements. In Go a pointer to a library type is no interface, so
 that call is left out.
 
@@ -448,7 +470,7 @@ Some symbols get special treatment:
 - The name of a Vue component belongs to the `template` symbol, but
   importers point to the file's `default` symbol, so the tool answers for that
   one. Tags in `.vue` files with no import, as with Nuxt auto-imports, are
-  added and marked `by_name`.
+  added and marked `by name`.
 - An `onclick="f()"` whose name several JavaScript browser globals share is
   counted in `ambiguous_by_name` of each and listed in `unresolved`.
 
@@ -476,13 +498,13 @@ The type can come from:
 Each call then has one of three outcomes:
 
 - The type is the owner of the symbol, or one that inherits the method: the call is
-  a usage with `type_checked: true`, and the message counts it as confirmed. A call
+  a usage without a mark, and the message counts it as confirmed. A call
   through an interface also has `via` and is counted there instead, because the
   object may be another implementation.
 - The type is another one: the call is left out and not counted.
 - The type is not known: the call is counted in `ambiguous_by_name` and may be in
   `unresolved`. Check these. Calls on a variable or field named like the class come
-  first with `likely: true`: `order.save()` for `Order.save`, unless another class
+  first with the mark `likely`: `order.save()` for `Order.save`, unless another class
   called `Order` has a `save` too. Then come files that name the owner, then files
   that name its package, tests last. Of 842 calls with such a name and a known type
   in 8 projects, 93% were on that class (2026-12-26).
@@ -532,9 +554,9 @@ Limits:
 
 A call on a variable typed with an interface points to the interface's method,
 not to an implementation. For PHP and Go methods the tool adds those calls.
-`via` holds the interface's qualified name. The object at run time may be a
+The mark `via X` names the interface. The object at run time may be a
 different implementation. A query for the interface's own method lists the same
-calls without `via`. A call that the index linked by name alone (`by_name`) is
+calls without `via`. A call that the index linked by name alone (`by name`) is
 listed only for the implementation, because such a call never links to a Go
 interface's method.
 
@@ -631,7 +653,7 @@ The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
 and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
-`via`, `by_name`, `type_checked` and the Vue rules. A depth above 4 is cut, and the
+`via`, `by name`, the receiver types and the Vue rules. A depth above 4 is cut, and the
 message says so when there are symbols it did not follow. When calls of the root's name stay
 open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
@@ -656,8 +678,9 @@ belongs to. The first group belongs to the asked symbol. A symbol called from co
 and from tests can have two groups. The list is flat because a client may cut a
 long answer, and in a nested tree one busy branch would hide the others.
 
-Each caller or callee has `qualified_name`, `name?`, `kind`, `file_path`,
-`start_line`, `by_name?`, `via?` and `type_checked?`. Paths are relative to the
+Each caller or callee is one line, `path:line Class.name`, with the marks `by name`
+and `via X` of [`rag_find_usages`](#one-line-per-usage), and its kind when it is no
+function or method. The line is where the symbol starts. Paths are relative to the
 workspace root, and every tool accepts them. `incoming_truncated` or
 `outgoing_truncated` is `true` when a limit was reached, and the message says which
 one.

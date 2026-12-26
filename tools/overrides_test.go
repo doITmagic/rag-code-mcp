@@ -34,10 +34,10 @@ class Runner {
 	})
 	for symbol, want := range map[string]map[string]string{
 		`App\Cron::fire`: {"App.Mail.fire": "overrides", "App.FastMail.fire": "overrides", "App.Runner.e": "call",
-			"App.Runner.a": "call on App.Mail", "App.Runner.b": "call on App.FastMail", "App.Runner.c": "call on App.Mail"},
+			"App.Runner.a": "call on Mail", "App.Runner.b": "call on FastMail", "App.Runner.c": "call on Mail"},
 		`App\Cron::own`:      {},
-		"shop.base.Base.run": {"shop.base.Child.run": "overrides", "shop.base.go": "call on shop.base.Child"},
-		"x/m.Model.Table":    {"x/m.Log.Table": "overrides", "x/m.onIface": "call", "x/m.onLog": "call on x/m.Log"},
+		"shop.base.Base.run": {"shop.base.Child.run": "overrides", "shop.base.go": "call on Child"},
+		"x/m.Model.Table":    {"x/m.Log.Table": "overrides", "x/m.onIface": "call", "x/m.onLog": "call on Log"},
 	} {
 		got := map[string]string{}
 		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})

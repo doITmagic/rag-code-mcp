@@ -1121,7 +1121,7 @@ func use() {
 					}
 					if u.Via != "" {
 						via++
-					} else if u.TypeChecked {
+					} else if !u.ByName {
 						confirmed++
 					}
 					switch {
@@ -1139,7 +1139,7 @@ func use() {
 				assert.Contains(t, u.Text, "(")
 			}
 			assert.Equal(t, len(out.Unresolved), out.Ambiguous)
-			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed: ", confirmed)), r.Message)
+			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed by ", confirmed)), r.Message)
 			assert.Equal(t, via > 0, strings.Contains(r.Message, fmt.Sprintf("; %d are calls of the method it implements or overrides", via)), r.Message)
 			for _, k := range slices.Sorted(maps.Keys(want)) {
 				p, _, _ := strings.Cut(k, ":")
@@ -1293,14 +1293,14 @@ func TestAnswerSaysWhatIsConfirmed(t *testing.T) {
 		"shop/views.py":    "from shop.models import Item, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(x):\n    x.save()\n",
 	})
 	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
-	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed: the receiver's type in the source is shop.models.Order or inherits the method from it, marked type_checked")
+	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed by an import, a qualified name or the receiver's type")
 	assert.Contains(t, r.Message, `; not in this list: 1 other calls named "save" whose receiver type is unknown or only a base class, see data.unresolved`)
 	assert.Contains(t, r.Message, "direct callers only: rag_call_hierarchy follows the chain above them")
 	assert.NotContains(t, fmt.Sprint(r.Data), "inferred")
 
 	h := v.hierarchy(t, "shop.models.Order.save")
 	assert.Contains(t, h.Message, "incoming: 1 direct callers")
-	assert.Contains(t, h.Message, "type_checked marks a caller confirmed by the receiver's type in the source")
+	assert.NotContains(t, h.Message, "by name", "every caller is confirmed")
 	assert.Contains(t, h.Message, `not in this tree: 1 other calls named "save" whose receiver type is unknown or only a base class`)
 	assert.NotContains(t, fmt.Sprint(h.Data), "inferred")
 }

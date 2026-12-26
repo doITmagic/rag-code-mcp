@@ -125,7 +125,7 @@ func both(h *holder) {
 			}
 			assert.Equal(t, want, got)
 			assert.Equal(t, count["guess"], out.ByName)
-			assert.Contains(t, r.Message, fmt.Sprintf("; %d confirmed: ", count["yes"]))
+			assert.Contains(t, r.Message, fmt.Sprintf("; %d confirmed by ", count["yes"]+count["stored"]))
 			left := 0
 			for _, k := range want {
 				if k == "no" {

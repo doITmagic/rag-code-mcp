@@ -543,7 +543,7 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 	})
 	var out []OpenCall
 	for _, p := range open[:min(len(open), maxOpen)] {
-		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely})
+		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely, plainRef(&p.caller)})
 	}
 	return out
 }

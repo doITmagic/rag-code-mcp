@@ -114,6 +114,7 @@ func TestMain(m *testing.M) {
 	parser.Register(fakeAnalyzer{})
 	parser.Register(otherLangAnalyzer{})
 	parser.Register(fileModAnalyzer{})
+	fullRows = true
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

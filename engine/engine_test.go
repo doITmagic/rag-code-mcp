@@ -20,6 +20,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/embed"
 	"github.com/doITmagic/rag-code-mcp/v2/index"
 	"github.com/doITmagic/rag-code-mcp/v2/internal/config"
+	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/doITmagic/rag-code-mcp/v2/store"
 	"github.com/stretchr/testify/assert"
@@ -566,6 +567,37 @@ func TestWriteIDERules(t *testing.T) {
 
 // A pointer in a git-tracked instruction file would dirty the working tree
 // and can block a checkout or pull: only untracked files get it.
+// The rules name the terminal command only where it can be run.
+func TestWriteIDERulesCommand(t *testing.T) {
+	bin, root := filepath.Join(t.TempDir(), "my bin"), t.TempDir()
+	require.NoError(t, os.Mkdir(bin, 0o755))
+	old := executable
+	t.Cleanup(func() { executable = old })
+	server := filepath.Join(bin, "rag-code-mcp")
+	executable = func() (string, error) { return server, nil }
+	t.Setenv("PATH", "")
+	read := func() string {
+		require.NoError(t, WriteIDERules(root))
+		b, err := os.ReadFile(filepath.Join(root, ".ragcode", "RAGCODE.md"))
+		require.NoError(t, err)
+		return string(b)
+	}
+	assert.NotContains(t, read(), "ragcode show")
+	command := update.CommandPath(server)
+	require.NoError(t, os.WriteFile(command, nil, 0o755))
+	// Not on the PATH, as after an install on Windows: the whole path is named.
+	full := `"` + filepath.ToSlash(command) + `"`
+	assert.Contains(t, read(), full+" show NAME")
+	t.Setenv("PATH", bin)
+	assert.Contains(t, read(), "- ragcode show NAME")
+	assert.NotContains(t, read(), full)
+	// Another program of that name on the PATH is not ours.
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, filepath.Base(command)), []byte("x"), 0o755))
+	t.Setenv("PATH", other)
+	assert.Contains(t, read(), full+" show NAME")
+}
+
 func TestWriteIDERulesSkipsTrackedFiles(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "AGENTS.md"), "# Agents")

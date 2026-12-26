@@ -81,6 +81,9 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("install: copy binary: %w", err)
 	}
 	ok(o.Out, "Installed "+binary)
+	if err := update.LinkCommand(binary); err != nil {
+		warn(o.Out, "the command ragcode could not be made: "+err.Error())
+	}
 
 	cfgPath := config.DefaultPath()
 	_, existed := os.Stat(cfgPath)

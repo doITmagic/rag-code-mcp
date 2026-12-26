@@ -87,9 +87,9 @@ func TestRunKeepsForeignFilesInRagcodeHome(t *testing.T) {
 	setup(t)
 	custom := filepath.Join(t.TempDir(), "my work [1]")
 	t.Setenv("RAGCODE_HOME", custom)
-	ours := []string{"config.yaml", "roots.json", "roots.json.lock", "bin/rag-code-mcp", "logs/ragcode.log", "logs/ragcode.log.1", "cache/update.json",
+	ours := []string{"config.yaml", "roots.json", "roots.json.lock", "bin/rag-code-mcp", "bin/ragcode", "bin/ragcode.exe.old", "logs/ragcode.log", "logs/ragcode.log.1", "cache/update.json",
 		"index/ragcode-0123456789abcdef/index.db", "llama/b12359-cpu/llama-server", "models/embeddinggemma-2-Q8_0.gguf", "run/llama-1.json"}
-	mine := []string{"thesis.txt", "bin/my-tool", "models/other.gguf", "run/experiment-1/results.csv", "index/ragcode-notes/a.md",
+	mine := []string{"thesis.txt", "bin/my-tool", "bin/ragcode-notes", "models/other.gguf", "run/experiment-1/results.csv", "index/ragcode-notes/a.md",
 		"cache/ollama-models/blob", "cache/update.d/a", "llama/b5000-mybuild/llama-cli", "bin/rag-code-mcp-src/main.go"}
 	for _, f := range append(slices.Clone(ours), mine...) {
 		p := filepath.Join(custom, filepath.FromSlash(f))

@@ -68,6 +68,9 @@ things on disk:
 - It reads the first and last MiB of a custom `embed_model`, to name the model
   after its content.
 
+The server's MCP instructions are `engine.CommandRules()`: how to use the command
+`ragcode`, or nothing where it is not installed.
+
 It also calls `slog.SetDefault` with the given logger, because the tools log
 through the default one. Two apps in one process therefore share the logger of
 the last one built.

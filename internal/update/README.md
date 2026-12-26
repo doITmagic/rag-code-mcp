@@ -57,6 +57,13 @@ becomes true once another file is at that path, after an update or a reinstall.
 `.exe` but can rename it, so there the old file first moves to `dst.old`. The
 next replacement deletes it.
 
+`LinkCommand(bin)` makes the command `ragcode` (`CommandPath(bin)`) next to the
+server binary: a symlink, or a hard link on Windows, where a symlink needs special
+rights. The hard link keeps leading to the old program after an update, so the
+installed server calls it at every start. That also gives the command to those who
+got this version through the automatic update, which never runs the installer. The
+new link takes the place of whatever has that name.
+
 ## How Install works
 
 1. **Find the release.** `source` is a directory or a URL. A directory must hold
@@ -127,6 +134,8 @@ All paths are under `~/.ragcode`, or `$RAGCODE_HOME` when set.
 | `cache/update.lock` | held while one process installs an update |
 | `bin/rag-code-mcp[.exe]` | the installed server, replaced by a newer release |
 | `bin/rag-code-mcp.exe.old` | the previous server, on Windows only |
+| `bin/ragcode[.exe]` | the command, a link to the server |
+| `bin/ragcode.exe.old` | the previous command, on Windows only |
 
 ## Testing
 

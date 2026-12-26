@@ -11,7 +11,7 @@ starting a process.
 
 | Directory | What the binary does |
 |:---|:---|
-| [`rag-code-mcp`](./rag-code-mcp/README.md) | The MCP server, over stdio or over HTTP with `-http`. It can also update RagCode (`-update`) and remove it (`-uninstall`). |
+| [`rag-code-mcp`](./rag-code-mcp/README.md) | The MCP server, over stdio or over HTTP with `-http`. It can also update RagCode (`-update`) and remove it (`-uninstall`). As `ragcode` it answers commands in the terminal. |
 | [`rag-code-install`](./rag-code-install/README.md) | The installer. It copies the server into `~/.ragcode/bin`, writes the config, downloads the embedding runtime and model, and registers the server in the AI clients. With `-uninstall` it removes RagCode. |
 
 ## How they relate

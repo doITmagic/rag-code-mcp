@@ -110,6 +110,9 @@ func TestRun(t *testing.T) {
 	st, err := os.Stat(binary)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o755), st.Mode().Perm())
+	cmd, err := os.Stat(filepath.Join(home, ".ragcode", "bin", "ragcode"))
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(st, cmd), "the command ragcode is the server")
 	cfgPath := filepath.Join(home, ".ragcode", "config.yaml")
 	assert.FileExists(t, cfgPath)
 

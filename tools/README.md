@@ -32,7 +32,8 @@ graph LR
 ```
 
 [internal/app](../internal/app/README.md) calls `tools.Register` once at
-start-up. Everything that touches a workspace goes through
+start-up, and [cmd/rag-code-mcp](../cmd/rag-code-mcp/README.md) calls `Command` for a
+[terminal command](#terminal-commands). Everything that touches a workspace goes through
 [engine](../engine/README.md), with these exceptions:
 
 - [parser](../parser/README.md) parses a file on the spot in
@@ -61,6 +62,7 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`exports.go`](exports.go) | `rag_list_package_exports` |
 | [`readfile.go`](readfile.go) | `rag_read_file_context` |
 | [`index.go`](index.go) | `rag_index_workspace` and `rag_server_info` |
+| [`command.go`](command.go) | `Command`: the [terminal commands](#terminal-commands) |
 
 Ten seconds after the last answer, `tools.go` gives back the memory the calls
 left behind: parsers, grammars and the text of searched files. A server can stay
@@ -932,8 +934,36 @@ when no check has finished yet or the last one failed. The rules are in
 {"name": "rag_server_info", "arguments": {}}
 ```
 
+## Terminal commands
+
+`Command` answers `ragcode show`, `uses`, `callers` and `find`
+([usage](../cmd/rag-code-mcp/README.md#terminal-commands)) in plain text. It takes
+several names, because an agent in a terminal asks several things at once. `uses`,
+`callers` and `find` call the handlers of `rag_find_usages`, `rag_call_hierarchy` and
+`rag_search`, and `plain` turns their JSON into lines.
+
+`show` works on each argument in this order:
+
+- A file of the project gives its outline, or the lines asked for. Secret files are
+  refused.
+- A name gives up to 3 symbols with their code and up to 12 users each. Symbols in
+  test files come last, and the rest of that name are only listed.
+- A method the class inherits from another class of the project gives that method. One
+  that can only come from a library has no code to show, so the answer is that of
+  `uses`, which says so.
+- Any other name gives the answer of `uses`, with the lines where the text appears.
+
+The code is read from the file as it is now. The file is parsed again, because lines
+may have moved since the index run. A function is cut at 250 lines, and a class over
+120 lines is shown as its first lines and a list of its members.
+
+An answer ends at about 28,000 characters, since a terminal tool keeps about 30,000.
+The names that did not fit are listed at the end.
+
 ## Known limitations
 
+- The members of a TypeScript interface are not symbols: `ragcode show Trail.endPath`
+  finds only the lines with that text.
 - `rag_list_package_exports` does not accept the workspace root as a directory.
   Files directly in the root are reached through their module path or one by one.
 - In a module with 1000 symbols or more, a Go interface row can lack some of its

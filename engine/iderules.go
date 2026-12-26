@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/doITmagic/rag-code-mcp/v2/index"
+	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 )
 
 const ideRules = `# RagCode MCP
@@ -36,6 +37,50 @@ without git, the directory with the project file (go.mod, package.json, ...).
 Never a subdirectory of it or a parent of several projects.
 `
 
+// commandRules tells an agent with a terminal about the ragcode command: it
+// works in bundles of grep and sed, and a tool answers one question at a time.
+const commandRules = `In a terminal, start with the command ragcode, also joined with other commands. It
+takes several names at once, so ask for all you need in one call; no workspace_root,
+it answers about the project of the current directory:
+
+- ragcode show NAME...: the code of functions, methods and types, and who uses
+  each; also FILE for its outline and FILE:10-40 for lines.
+- ragcode uses NAME...: every reference, resolved through types and imports.
+- ragcode callers NAME...: the callers, also through other functions, 4 levels up.
+- ragcode find "TEXT"...: search by meaning, words or exact code.
+
+A name is send, User.send, a qualified name or path/file.go:send. Use grep for
+text that is no symbol: messages, struct fields, configuration.
+`
+
+var executable = os.Executable // tests replace it
+
+// CommandRules is commandRules when the command is installed next to this
+// server, "" otherwise. Where the PATH does not lead to it (the installer
+// leaves the PATH of Windows alone, and a desktop program may not read
+// ~/.bashrc) the rules name its whole path.
+func CommandRules() string {
+	exe, err := executable()
+	if err != nil {
+		return ""
+	}
+	command := update.CommandPath(exe)
+	ours, err := os.Stat(command)
+	if err != nil {
+		return ""
+	}
+	if found, err := exec.LookPath("ragcode"); err == nil {
+		if fi, err := os.Stat(found); err == nil && os.SameFile(fi, ours) {
+			return commandRules
+		}
+	}
+	command = filepath.ToSlash(command) // a backslash is an escape in Git Bash
+	if strings.Contains(command, " ") {
+		command = `"` + command + `"`
+	}
+	return strings.NewReplacer("command ragcode", "command "+command, "- ragcode ", "- "+command+" ").Replace(commandRules)
+}
+
 // IDEPointer is the line WriteIDERules adds to the PointerFiles.
 const IDEPointer = "RagCode MCP: read .ragcode/RAGCODE.md and always pass workspace_root to the rag_* tools."
 
@@ -51,6 +96,10 @@ func WriteIDERules(root string) error {
 		return err
 	}
 	var errs []error
+	rules := ideRules
+	if c := CommandRules(); c != "" {
+		rules += "\n" + c
+	}
 	dir := filepath.Join(root, ".ragcode")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		errs = append(errs, err)
@@ -58,7 +107,7 @@ func WriteIDERules(root string) error {
 		// Even a link that stays inside the workspace: to "." it would put the
 		// "*" below over the project's own .gitignore.
 		errs = append(errs, fmt.Errorf("%s is a symlink, not writing there", dir))
-	} else if err := index.WriteAtomic(filepath.Join(dir, "RAGCODE.md"), []byte(ideRules)); err != nil {
+	} else if err := index.WriteAtomic(filepath.Join(dir, "RAGCODE.md"), []byte(rules)); err != nil {
 		errs = append(errs, err)
 	} else if err := index.WriteAtomic(filepath.Join(dir, ".gitignore"), []byte("*\n")); err != nil {
 		// Keeps .ragcode out of git without touching the repository's own ignores.

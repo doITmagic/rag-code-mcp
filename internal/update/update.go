@@ -386,6 +386,44 @@ func Replace(src, dst string) error {
 	return nil
 }
 
+// CommandPath is the command ragcode next to the server binary bin.
+func CommandPath(bin string) string {
+	name := "ragcode"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(filepath.Dir(bin), name)
+}
+
+// LinkCommand makes CommandPath(bin) the same program as bin: a symlink, or a
+// hard link on Windows, where a symlink needs special rights. The hard link
+// keeps the old program after an update, so every server start calls this.
+func LinkCommand(bin string) error {
+	link := CommandPath(bin)
+	want, err := os.Stat(bin)
+	if err != nil {
+		return err
+	}
+	if have, err := os.Stat(link); err == nil && os.SameFile(have, want) {
+		return nil
+	}
+	tmp := fmt.Sprintf("%s.%d.new", link, os.Getpid()) // several servers may start at once
+	_ = os.Remove(tmp)
+	if runtime.GOOS == "windows" {
+		err = os.Link(bin, tmp)
+	} else {
+		err = os.Symlink(filepath.Base(bin), tmp)
+	}
+	if err != nil {
+		return err
+	}
+	if err := Replace(tmp, link); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // newest returns the release url answers: the one of a latest-release
 // endpoint, or the newest of a list of releases (tags that are not versions
 // are skipped; an empty list is a release without a tag).

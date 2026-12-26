@@ -58,7 +58,8 @@ Restart your editor or AI client afterwards, so it starts the new server.
 
 The installer does the following:
 
-1. It copies the server to `~/.ragcode/bin` and writes `~/.ragcode/config.yaml`.
+1. It copies the server to `~/.ragcode/bin`, with the [`ragcode` command](#in-the-terminal)
+   next to it, and writes `~/.ragcode/config.yaml`.
 2. It downloads the llama.cpp server and the embedding model (about 310 MB)
    into `~/.ragcode` and checks them against fixed SHA-256 sums.
 3. It adds a `ragcode` entry to the MCP configuration of every client it finds.
@@ -158,6 +159,31 @@ one, ask it to use the `rag_` tools, or put that in your project rules.
 
 Inputs, answers and limits are in [tools](tools/README.md).
 
+### In the terminal
+
+Assistants that work in a terminal read code with several `grep`, `sed` and `cat`
+commands at once, while a tool answers one question per call. For them there is
+the command `ragcode`, which takes several names in one call and answers in plain
+text:
+
+```bash
+ragcode show Order.save PaymentService   # the code of each, and who uses it
+ragcode show app/models.py               # the outline of a file; app/models.py:10-40 for lines
+ragcode uses Order.save                  # every reference
+ragcode callers Order.save               # the callers, up to four levels
+ragcode find "retry a failed payment"    # by meaning, by words or by exact code
+```
+
+Run it inside a project that RagCode has indexed. The assistant learns about it
+from the server when it connects, and from `.ragcode/RAGCODE.md`, so you do not
+have to tell it. You can use it yourself too. It reads the index the server keeps
+and never starts indexing.
+
+The installer makes the command, and a server that updated itself makes it at its
+next start. If `~/.ragcode/bin` is not on your `PATH`, as on Windows until you add
+it, the assistant is given the whole path. Details are in
+[cmd/rag-code-mcp](cmd/rag-code-mcp/README.md#terminal-commands).
+
 ### When it helps
 
 It pays off most in large projects, for questions about relations: who calls a
@@ -203,8 +229,27 @@ less. About as many answers were right: 67 of 71 with RagCode, 66 of 71 without.
 runs differ a lot from each other: the real saving in tokens may be anywhere from 8%
 to 40%. The larger models were not asked again, nor were the short questions.
 
-So do not install it for the token bill alone. It is worth having on a large code base,
-for questions about who calls what. We did not measure models that run locally.
+Version 2.2 adds the [`ragcode` command](#in-the-terminal). The hard questions were
+asked once more (2026-12-26), with the assistant told about the command and without
+RagCode:
+
+| | Tokens read | Time | Cost at API prices | Right without | Right with |
+|---|---|---|---|---|---|
+| Haiku 5.5, 35 questions, twice | 43% less (32% to 52%) | 20% less | 34% less | 93% | 93% |
+| Sonnet 5.6, 35 questions | 22% less (11% to 31%) | 16% less | 20% less | 97% | 100% |
+| Opus 5.6, 36 questions | 23% less (15% to 31%) | 16% less | 22% less | 97% | 97% |
+
+These are typical questions, with the range the real saving may lie in. Compared with
+the MCP tools alone, the command read about 20% fewer tokens. These are hard questions
+about relations in medium and large projects; in ordinary work, with fewer of them, expect
+less.
+
+A small model on your own computer gains more from the MCP tools than from the command.
+We asked Qwen 3.6 35B 12 of the hard questions, once each: 5 right without RagCode, 7 with
+the tools and half the tokens, 5 with the command.
+
+It is worth having on a large code base, for questions about who calls what. On a small
+project it saves nothing.
 
 ## Supported languages
 
@@ -294,7 +339,7 @@ environment variables are described in
 | Path | Content |
 |---|---|
 | `~/.ragcode/config.yaml` | the settings |
-| `~/.ragcode/bin/` | the server |
+| `~/.ragcode/bin/` | the server and the `ragcode` command |
 | `~/.ragcode/index/` | one directory per project, with its SQLite index |
 | `~/.ragcode/roots.json` | the projects RagCode knows |
 | `~/.ragcode/llama/`, `~/.ragcode/models/` | the llama.cpp server and the embedding model |

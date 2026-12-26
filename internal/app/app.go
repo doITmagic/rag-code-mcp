@@ -74,7 +74,7 @@ func New(o Options) (*App, error) {
 		slog.SetDefault(o.Log) // the one process-wide logger; tools log through it
 	}
 	eng := engine.New(o.Config, o.Store, o.Embedder, o.Log)
-	srv := mcp.NewServer(&mcp.Implementation{Name: "ragcode", Version: o.Version}, &mcp.ServerOptions{Logger: slog.New(sdkLog{o.Log.Handler()})})
+	srv := mcp.NewServer(&mcp.Implementation{Name: "ragcode", Version: o.Version}, &mcp.ServerOptions{Instructions: engine.CommandRules(), Logger: slog.New(sdkLog{o.Log.Handler()})})
 	srv.AddReceivingMiddleware(logClient(o.Log))
 	tools.Register(srv, eng, o.Config, o.Version, time.Now())
 	return &App{Server: srv, Engine: eng, store: o.Store, embed: o.Embedder, log: o.Log, warm: o.Config.EmbedWarmStart}, nil

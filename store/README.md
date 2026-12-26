@@ -6,6 +6,7 @@
 about them:
 
 - **Search**: which symbols are closest to this vector?
+- **SearchText**: which symbols hold these words?
 - **Scroll**: which symbols match these exact fields?
 
 A stored point is one [`parser.Symbol`](../parser/README.md) with its
@@ -22,7 +23,7 @@ uses. `Memory` is for tests.
 ```mermaid
 graph LR
     APP[internal/app] -->|NewSQLite| ST[store.Store]
-    ENG[engine] -->|Search, Scroll, CollectionExists, VectorSize| ST
+    ENG[engine] -->|Search, SearchText, Scroll, CollectionExists, VectorSize| ST
     IDX[index] -->|EnsureCollection, CollectionExists, VectorSize, DeleteCollection,<br/>Upsert, DeleteByFile, ByFile, Scroll, Shrink| ST
     TOOLS[tools] -->|Filter, through the engine| ENG
     ST -->|SQLite| VDB[(vecdb)]
@@ -36,6 +37,7 @@ reads on behalf of the [tools](../tools/README.md).
 
 | File | Contents |
 |---|---|
+| [`text.go`](text.go) | `SearchText`, and `Words`, which splits text and names into words |
 | [`store.go`](store.go) | The `Store` interface, `Filter`, `Item`, `Hit`, `MaxScroll`, `ErrNotFound` |
 | [`sqlite.go`](sqlite.go) | `SQLite`, `CollectionName`, and the mapping of symbols and filters to [vecdb](../vecdb/README.md) |
 | [`memory.go`](memory.go) | `Memory` |
@@ -57,6 +59,7 @@ drift apart.
 | `Upsert` | Inserts or replaces by `Symbol.ID`. Every vector must have the size of the collection. |
 | `DeleteByFile`, `ByFile` | Refuse an empty path, so that a missing value never means "every file". |
 | `Search` | Best match first, equal scores ordered by id. With `limit <= 0` it returns nothing, not even an error for a missing collection. |
+| `SearchText` | Best match first by BM25: rare words count more, and words of the name and path more than those of the signature, documentation and content. `Words` splits both sides, so `getUser` is found by `get`, `user` and `getUser`. An index written by a release without it has no words until the next run calls `EnsureCollection`, which takes them from the stored symbols without a new embedding. The in-memory store only counts words. |
 | `Scroll` | Ordered by id, `Score` is 0. A negative limit means `MaxScroll`. |
 
 Collection names mean nothing to the store. The engine derives them from the

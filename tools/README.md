@@ -53,6 +53,8 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`search.go`](search.go) | `rag_search`, ranking, and the fallback for a workspace with no index |
 | [`grep.go`](grep.go) | the text search that runs beside an index lookup |
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
+| [`compact.go`](compact.go) | the one-line rows of the search, the usages and the callers |
+| [`textcheck.go`](textcheck.go) | the [text check](#text-check) of `rag_find_usages` |
 | [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
 | [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
 | [`receivers_go.go`](receivers_go.go) | reads the source of a Go caller for them with `go/parser`, the other languages use tree-sitter |
@@ -88,14 +90,18 @@ character.
 |---|---|---|
 | `ok` | every tool except `rag_index_workspace` | The answer is in `data`. A lookup that finds nothing is also `ok`, and `message` says what to try next. |
 | `not_indexed` | search, usages, hierarchy, exports | The workspace has no index yet. `rag_search` still returns fallback results. |
-| `indexing` | the same tools, and `rag_index_workspace` | A run is queued or in progress. |
+| `indexing` | the same tools, and `rag_index_workspace` | A run is queued or in progress and the index was not complete before it. |
 | `low_memory` | `rag_search` | The embedding server is not running and there is too little free memory to start it. The message gives the free and the needed amount. |
 | `dependency_down` | search, usages, hierarchy, exports | The embedder or the index store cannot be used. |
 | `ambiguous` | usages, hierarchy | Several symbols match. `data.candidates` lists them. |
 
-During an index run, an answer from the index that would be `ok` becomes
+While an index is built, an answer from it that would be `ok` becomes
 `indexing`. It keeps its `data`, and the message adds that the results may be
-incomplete. `rag_read_file_context` stays `ok`, since it does not read the
+incomplete. When the run only reads changed files again, as at every start of the
+server and after an edit, the answer stays `ok` and `index.state` is `updating`: the message
+says that the index is complete, except for the number of files still to be read.
+Such a run is mostly over in less than a second. A lookup therefore waits up to one second for
+it, at most once in 30 seconds, and then has nothing to say about it. `rag_read_file_context` stays `ok`, since it does not read the
 index.
 
 Only `rag_search` can report `low_memory` or a problem with the embedder. For
@@ -117,6 +123,7 @@ Every JSON answer about a workspace carries `index`:
 |---|---|
 | `indexing` | a run is in progress, in this server or in another process |
 | `queued` | a run is waiting |
+| `updating` | a run is waiting or in progress, and the run before it had finished: only files changed since then can be missing or out of date |
 | `not_indexed` | no run has ever recorded a phase |
 | anything else | the last recorded phase, such as `done`, `failed` or `interrupted` |
 
@@ -152,7 +159,7 @@ The lines are used only when the index has no answer:
 - in `rag_find_usages`, when no symbol has the name or the symbol has no usages;
 - in `rag_call_hierarchy`, when no symbol has the name.
 
-`data` then gains `grep`, a list of `{file_path, line, text, match: "grep"}`,
+`data` then gains `grep`, a list of lines `path:line text`,
 and `grep_truncated`. The message says how many lines were found and that they
 are not from the index. If the search read everything and found nothing, the
 message lists the languages it covered, so the agent knows to grep other files.
@@ -182,9 +189,12 @@ time limit, so a slow disk only makes it slower. Expect that on
 flowchart TD
     A[workspace_root argument] -->|non-empty| V[engine.Workspace validates]
     A -->|empty, client declared roots| R[ask the client: roots/list]
-    A -->|empty, no roots capability| E1
+    A -->|empty, no roots capability| S
     R -->|exactly one file:// root| V
-    R -->|error, zero or several roots| E1[tool error: workspace_root is missing]
+    R -->|error, zero or several roots| S
+    S{projects this session asked about}
+    S -->|one| V
+    S -->|none or several| E1[tool error: workspace_root is missing]
     R -->|not file://| E2[tool error: client root is not a file:// URI]
     R -->|file://host/..., not Windows| E4[tool error: client root is on another host]
     V -->|ok| W[Workspace: real path, collection]
@@ -195,6 +205,15 @@ An empty `workspace_root` falls back to the client's own roots, but only when
 the client lists exactly one. The client is not asked unless it declared the
 `roots` capability: one that did not declare it may never reply, and the call
 would hang.
+
+Without a client root the call is about the project of the session's earlier
+calls, when there is only one. The message of the answer then starts with the root
+that was used and asks the model to check it. With several projects the error
+lists them. `rag_index_workspace` never takes a root this way, and neither does the
+HTTP mode, where every request is a session of its own.
+
+The tool list says that `workspace_root` is required, because models leave out what
+is optional. The server still takes a call without it (`rootMiddleware`).
 
 A `file://` URI with a host other than `localhost` is a UNC path on Windows
 (`file://wsl.localhost/Ubuntu/x` is `\\wsl.localhost\Ubuntu\x`). On other
@@ -272,11 +291,30 @@ nearest symbols are fetched. Those with a score of at least 0.55 are added as
 `match: "semantic"`. When the name is unknown to the index but the text search
 found lines, at most 3 hits are returned, because the lines are the real answer.
 
+A description, any query that does not look like an identifier, is searched in
+two ways: by meaning, as above, and by its words in the name, path, signature,
+documentation and content of the symbols (BM25, see
+[store](../store/README.md)). Each search gives at least 50 hits. `fuse` joins
+the two lists by the place a hit has in each: the first of both lists gets score
+1, a hit of one list at most 0.5. A hit only the words found has `match:
+"text"`. On 304 queries that coding agents had written, with known answers, a
+right symbol was among the first 10 for 63% of them, and for 54% by meaning
+alone (2026-12-26).
+
+A query written as code, with brackets, quotes, `->`, `::`, `=`, `;` or `.*`, first
+gets the symbols whose content holds that text, with `match: "code"` and the
+shortest first. Spaces do not count, so a chain of calls over several lines is
+found. With `.*` the parts must stand on one line in their order. A class that
+holds the text only through one of its methods is left out, and the message says
+how many symbols hold it. Only whole words are looked up: `.*Shutdown.*sig` does
+not find `signal`. A right symbol came first for 48% of the 62 such queries, and
+for 35% without this step.
+
 Ranking uses `file_path` when it is given. A hit in the same directory gets its
 score multiplied by 1.15, and one in the same top-level directory by 1.05. A hit
 in a test file is multiplied by 0.9, unless `file_path` is a test too. Scores
 can therefore exceed 1. With or without `file_path`, hits by name always come
-before semantic ones, whatever their score.
+before the others, whatever their score, and so do `code` hits.
 
 Last, the answer is trimmed. With more than 4 results the content is left out,
 unless `full` is set. Two caps apply in every case, also with `full`: 200 lines
@@ -296,10 +334,18 @@ hits have `match: "fallback"`, and the status is `not_indexed` or `indexing`.
 The same happens when the index was built with another embedding model, and while
 a run fills an index that is still empty.
 
-`data` is `{results: [...]}`. A result has `name` only when `qualified_name` does
-not tell it: `Store` for `app/base.default`, `Store.delete` for
-`app/base.default.delete`. It has `signature` only when `content` does not
-contain it.
+`data` is `{results: [...]}` with one line per result, the best first:
+
+```
+engine/watch.go:40-71 method Engine.watch: func (e *Engine) watch(w *Workspace) error [exact]
+```
+
+That is the file with the first and the last line, the kind, the name with its class and the
+signature. When the answer carries the content, it stands under the line, and the
+signature is left out if the content holds it. In brackets is the `match` when it is
+`exact`, `name`, `code` or `fallback`; a result found by meaning or by words has none.
+Until v2.1.1 a result was an object. On the searches of one model over nine projects the median
+answer went from 6,087 to 2,774 characters (2026-12-26).
 
 ```json
 {"name": "rag_search", "arguments": {
@@ -332,16 +378,38 @@ of each.
 
 | Field | Content |
 |---|---|
-| `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
-| `files` | `[{file_path, usages: [{caller, caller_name?, kind, line, text, caller_start_line, by_name?, via?, type_checked?}]}]`, test files last |
-| `total` | number of usages; one caller can have several |
-| `by_name` | how many of them were matched by name only |
-| `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
-| `unresolved` | the first 20 of those, `[{caller, file_path, line, text}]` |
-| `truncated` | `true` when there are, or may be, more callers than listed |
+| `symbol` | the symbol the query resolved to: name, qualified name, kind, path from the workspace root, lines |
+| `files` | `[{file_path, usages}]`, test files last; `usages` holds one line per usage, see [below](#one-line-per-usage) |
+| `unresolved` | `[{file_path, calls}]`: calls of that name that could not be tied to one symbol, so they are not in `files`. Up to 100, one line each; those in tests only within the first 20 |
+| `text_only` | source lines that may use the symbol and are not known to the index, see [Text check](#text-check) |
 
-`kind` is `call`, `extends`, `implements`, `uses_type` or `imports`. `caller_name`
-is the caller's own name when `caller` does not tell it (a default export).
+The counts are in the message: how many usages there are, how many are confirmed or
+matched by name only, how many calls are open, and whether something was cut.
+
+#### One line per usage
+
+A usage is `line caller: source line`, with its marks in square brackets at the end:
+
+```json
+{"file_path": "app/Console/Commands/Cron.php",
+ "usages": ["171 Cron.autoBudgetCronJob: $autoBudget->fire(); [on AutoBudgetCronjob]"]}
+```
+
+Paths are relative to the workspace root. The caller is written with its class, without
+its module, because the file already tells that. The marks are:
+
+| Mark | Meaning |
+|---|---|
+| `extends`, `implements`, `uses_type`, `imports`, `overrides` | the kind of the usage; no mark means a call |
+| `by name` | linked by the name only, a guess to check |
+| `via X` | a call through the interface or base class X |
+| `on X` | a call on X, a class that overrides the method |
+| `a X` | the receiver is an X: a subclass that inherits the method, or a base class whose object may be of the asked class |
+| `likely` | in `unresolved` only: the receiver is named like the class |
+
+Until v2.1.1 every usage was an object with up to ten fields. The lines take about
+half the space: over the questions one model asked about nine projects, the
+mean answer went from 5,576 to 3,149 characters (2026-12-26).
 
 #### Which symbol is meant
 
@@ -368,6 +436,15 @@ If several remain, the status is `ambiguous`. Each entry of `data.candidates` ha
 an `id` as `symbol`. That is the only way to choose between symbols that share a
 qualified name and a file, such as the routes of one path.
 
+A name `Class.method` that no symbol has may be a method the class inherits, in
+Python, JavaScript and PHP. If a class of the project above it declares the method,
+the answer is about that one, and the message says so. If the method can only come
+from a library, as `Order.save` of a Django model does, the calls are found by the
+type of the receiver (see [Receiver types](#receiver-types)), and the message says
+that the class does not declare it. In saleor, 7 of the 10 known callers of
+`TransactionItem.save` are found this way and 2 more are marked likely; before,
+the answer was that no such symbol exists (2026-12-26).
+
 Twins are symbols that share a qualified name and a file: overload
 signatures with their implementation, a getter and its setter, a merged
 declaration. `mergeTwins` keeps the widest one, which is normally the
@@ -382,10 +459,18 @@ its qualified name. A qualified name counts only from the target's own language
 or from `html` and `docs` files, because a Python `utils.parse` and a JavaScript
 `utils.parse` are different things.
 
-`by_name: true` marks a guess. The index found one symbol with that name but had
+`by name` marks a guess. The index found one symbol with that name but had
 no import, qualified name or known type to confirm it. `x.Close()` on an unknown
 `x` is the typical case. Another is `User::save()` when `User` has no such method
 and one other class does. Check these before relying on them.
+
+Calls of a method that were linked this way are checked first as in [Receiver
+types](#receiver-types). A call on the method's own type counts as confirmed,
+and one on another type is left out, with their number in the message: `ids.push(x)`
+on a list is not the `push` of the project's only class that has one. It stays
+`by name` when the type is unknown, or comes from a library and may be an interface
+that the class implements. In Go a pointer to a library type is no interface, so
+that call is left out.
 
 Some symbols get special treatment:
 
@@ -400,9 +485,9 @@ Some symbols get special treatment:
 - The name of a Vue component belongs to the `template` symbol, but
   importers point to the file's `default` symbol, so the tool answers for that
   one. Tags in `.vue` files with no import, as with Nuxt auto-imports, are
-  added and marked `by_name`.
+  added and marked `by name`.
 - An `onclick="f()"` whose name several JavaScript browser globals share is
-  counted in `ambiguous_by_name` of each and listed in `unresolved`.
+  counted as open for each and listed in `unresolved`.
 
 #### Receiver types
 
@@ -428,13 +513,16 @@ The type can come from:
 Each call then has one of three outcomes:
 
 - The type is the owner of the symbol, or one that inherits the method: the call is
-  a usage with `type_checked: true`, and the message counts it as confirmed. A call
+  a usage without a mark, and the message counts it as confirmed. A call
   through an interface also has `via` and is counted there instead, because the
   object may be another implementation.
 - The type is another one: the call is left out and not counted.
-- The type is not known: the call is counted in `ambiguous_by_name` and may be in
-  `unresolved`. Check these. Files that name the owner come first, then files
-  that name its package, tests last.
+- The type is not known, or is only a base class: the call is listed in
+  `unresolved`. Check these. Calls on a variable or field named like the class come
+  first with the mark `likely`: `order.save()` for `Order.save`, unless another class
+  called `Order` has a `save` too. Then come files that name the owner, then files
+  that name its package, tests last. Of 842 calls with such a name and a known type
+  in 8 projects, 93% were on that class (2026-12-26).
 
 Types are compared by module and name, so two classes called `Order` stay apart. The
 type stays unknown in these cases:
@@ -463,8 +551,10 @@ Limits:
   library, and a type from it is another type unless it has the owner's name.
 - A generic class is read without its type arguments, except for the lists and
   maps of the language and its frameworks.
-- At most 3000 open relations of a name are looked at, and 24 declarations are
-  followed for one call.
+- At most 3000 open relations of a name are looked at, chosen from the first 12000
+  with those in tests last, and 24 declarations are followed for one call. A name as
+  common as `save` in saleor, with about 6300 calls, takes 1.4 to 2.4 seconds on two
+  cores.
 - The callers are parsed again for every question. 31 questions about 13 projects
   took 0.1 seconds in the middle and 1.5 at most, on two cores of an i9-14900K
   (2026-12-25). The slowest one reads a file of 362 KB. `rag_call_hierarchy` does it
@@ -479,9 +569,9 @@ Limits:
 
 A call on a variable typed with an interface points to the interface's method,
 not to an implementation. For PHP and Go methods the tool adds those calls.
-`via` holds the interface's qualified name. The object at run time may be a
+The mark `via X` names the interface. The object at run time may be a
 different implementation. A query for the interface's own method lists the same
-calls without `via`. A call that the index linked by name alone (`by_name`) is
+calls without `via`. A call that the index linked by name alone (`by name`) is
 listed only for the implementation, because such a call never links to a Go
 interface's method.
 
@@ -530,16 +620,68 @@ Left out, because they never reach the asked method:
   `self::save()` in PHP, `Base.make()` in JavaScript
 - private methods and constructors
 
-A call linked by name alone is left out too. In PHP a call on a parameter or
-property typed with the base class counts. In TypeScript and Python such a call
-is in `unresolved`. A class between the two that overrides the calling method is
+A call linked by name alone is left out too. A call on a parameter, variable or
+property typed with a class above the asked one counts, with `via`: `f.find()` for
+`f: Finder` may run `PgFinder.find`. So does a hook, a method that neither the base class
+nor any class above it declares, as in `this.beforeSend?.()`: the call can only run a
+subclass's method. When a class above comes from a library, which may declare the
+method, the call stays in `unresolved`. A class between the two that overrides the calling method is
 not noticed, so its base's call is still listed. GDScript is not covered.
+
+#### Methods that override the asked one
+
+A method of a base class or an interface changes together with the methods that
+override or implement it. For Go interfaces, JavaScript, TypeScript, PHP and Python
+the answer therefore also lists:
+
+- those methods, as usages of kind `overrides`, at most 50
+- the calls on their classes, with the class in `on`. Such a call runs the override
+  and not the asked method, so the message counts it apart.
+
+In Go only the methods of types that satisfy the interface count. For an interface
+with a single method they must be in its own package, because many types satisfy it
+by chance. `rag_call_hierarchy` does not follow overrides downwards.
+
+#### Text check
+
+An agent that gets a list of usages often searches the name again, to see whether the
+list is complete. For a function or a method the tool does this itself. It
+searches the name as a whole word in the source files of the symbol's language and says
+in the message where the lines went:
+
+```
+text check: "fire" is on 9 lines of the php files: 5 in this list, 3 declarations,
+imports, comments or other text, 1 not known to the index, in data.text_only
+```
+
+The other groups are the calls in `data.unresolved` and the usages of other symbols of
+that name, with up to 6 of those symbols: `3 of other symbols of that name
+(DrawShapeTrail.endPath, LaserTrails.endPath)`. When no line is left over, the message ends with `a grep finds nothing more`.
+
+`text_only` holds the first 10 lines that are left, code before tests and calls before
+other lines. Typical ones are calls in a callback at the top level of a module, a mock such as
+`@patch("shop.tasks.run")` and a method passed as a value. They may belong to another
+symbol of that name.
+
+Each line names the function, member or constant it is in, also one that is no symbol of
+the index: `src/collab.ts:984 Collab.queue: this.portal.cast(` for a call inside
+`queue = throttle(() => {...})`. A line at the top level of a file has no name, nor has one
+in a file over 256 KiB.
+
+A line counts as other text when the name stands only in a comment, a docstring, prose
+in a string or an assignment, or, for a method, has no object in front. This is decided
+from the text and not by a parser, so it can be wrong for unusual code. A name built at run
+time is found by neither search.
+
+There is no check when the list is empty (the message then gives the [text
+search](#the-grep-lines) instead), when it was cut by `limit`, or when the name is on more than
+2000 lines.
 
 #### Limits
 
 `limit` counts distinct referencing symbols. It is filled with implementing types
-first, then direct callers, Vue tags, callers through an interface and
-type-checked callers. Callers in
+first, then direct callers, Vue tags, callers through an interface, overriding
+methods with the calls on their classes, and type-checked callers. Callers in
 deleted files do not count. Within a group the store returns symbols by id, a
 hash, so a cut answer is an arbitrary sample and not the most relevant callers.
 
@@ -564,12 +706,15 @@ The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
 and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
-`via`, `by_name`, `type_checked` and the Vue rules. When calls of the root's name stay
+`via`, `by name`, the receiver types and the Vue rules. A depth above 4 is cut, and the
+message says so when there are symbols it did not follow. At a smaller depth it gives the
+number of symbols on the last level, whose callers were not looked up. When calls of the root's name stay
 open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
 interface are not included. Each node lists at most 50 callers.
 
-Outgoing follows only `call` relations that the index resolved. A call to a
+Outgoing follows only `call` relations that the index resolved, without the
+name-only ones whose receiver has another type. A call to a
 qualified name that several symbols share, such as build-tagged variants, lists
 all of them.
 
@@ -580,18 +725,27 @@ every level is followed before anything in a test file (`isTestFile` in
 out. A symbol that was already expanded is listed again but not followed, which is
 how cycles end.
 
-`data` is `{symbol, direction, depth, incoming?, outgoing?}`. `incoming` is a list
+`data` is `{symbol, direction, depth, incoming?, outgoing?, open_ends?}`. `incoming` is a list
 of groups, `{callers_of, file_path, callers}`, and `outgoing` is one of
 `{callees_of, file_path, callees}`; `file_path` is the file of the symbol the group
 belongs to. The first group belongs to the asked symbol. A symbol called from code
 and from tests can have two groups. The list is flat because a client may cut a
 long answer, and in a nested tree one busy branch would hide the others.
 
-Each caller or callee has `qualified_name`, `name?`, `kind`, `file_path`,
-`start_line`, `by_name?`, `via?` and `type_checked?`. Paths are relative to the
+Each caller or callee is one line, `path:line Class.name`, with the marks `by name`
+and `via X` of [`rag_find_usages`](#one-line-per-usage), and its kind when it is no
+function or method. The line is where the symbol starts. Paths are relative to the
 workspace root, and every tool accepts them. `incoming_truncated` or
 `outgoing_truncated` is `true` when a limit was reached, and the message says which
 one.
+
+`open_ends` names the symbols where a chain of callers stops although it may go on: no
+caller is confirmed, but there are calls of that name on an object of a class above or
+on a variable named like the class. Up to 20 symbols, each with its first 3 such calls:
+
+```json
+["packages/history/src/history.ts:140 History.undo: 1 likely calls; packages/excalidraw/actions/actionHistory.tsx:79 createUndoAction: history.undo( [likely]"]
+```
 
 ```json
 {"name": "rag_call_hierarchy", "arguments": {
@@ -713,11 +867,18 @@ Queues an index run and returns `indexing` at once.
 
 | Input | Type | Description |
 |---|---|---|
-| `mode` | string | `incremental` (default) indexes only what changed, `recreate` drops the index and embeds everything again |
+| `mode` | string | `incremental` (default) indexes only what changed, `recreate` drops the index and embeds everything again; a complete index is kept without `force` |
+| `force` | bool | with `recreate`: drop a complete index too; only when the user asked for a rebuild from scratch |
 | `confirm` | bool | accept a root the engine is unsure about; only after the user chose exactly this directory |
 
 In the [engine's queue](../engine/README.md#job-queue) an `incremental` request is
 a full run.
+
+`recreate` on a complete index runs as `incremental`, and the message says so: a model
+called it unasked and lost an index that takes hours to build on a large project
+(2026-12-26). An index is complete when its last run got through, also while an update
+of it is running. With `force` it is dropped anyway. An index whose first run is still
+going, failed or was interrupted is dropped without `force`.
 
 The tool does not wait for the embedder, which on first use has to download its
 runtime and model. If the embedder cannot start, the queued run fails, and the

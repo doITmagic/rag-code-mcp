@@ -193,7 +193,7 @@ func (a *App) Run(w Wrapped) {
 			"shop/__init__.py": "",
 			"shop/models.py": `class Base:
     def refresh(self):
-        self.save()  # open
+        self.save()  # via
 
 
 class Order(Base):
@@ -1116,9 +1116,12 @@ func use() {
 			confirmed, via := 0, 0
 			for _, f := range out.Files {
 				for _, u := range f.Usages {
+					if u.On != "" || u.Kind == relOverrides { // TestUsagesOfOverriddenMethod
+						continue
+					}
 					if u.Via != "" {
 						via++
-					} else if u.TypeChecked {
+					} else if !u.ByName {
 						confirmed++
 					}
 					switch {
@@ -1136,7 +1139,7 @@ func use() {
 				assert.Contains(t, u.Text, "(")
 			}
 			assert.Equal(t, len(out.Unresolved), out.Ambiguous)
-			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed: ", confirmed)), r.Message)
+			assert.Equal(t, confirmed > 0, strings.Contains(r.Message, fmt.Sprintf("; %d confirmed by ", confirmed)), r.Message)
 			assert.Equal(t, via > 0, strings.Contains(r.Message, fmt.Sprintf("; %d are calls of the method it implements or overrides", via)), r.Message)
 			for _, k := range slices.Sorted(maps.Keys(want)) {
 				p, _, _ := strings.Cut(k, ":")
@@ -1169,10 +1172,10 @@ func TestUnresolvedListIsShortAndRanked(t *testing.T) {
 	}
 	data(t, r, &out)
 	assert.Equal(t, 31, out.Ambiguous)
-	require.Len(t, out.Unresolved, maxOpen)
+	require.Len(t, out.Unresolved, 31, "all of them, or an agent looks the rest up")
 	assert.Equal(t, "zz.near.near", out.Unresolved[0].Caller)
 	assert.Contains(t, r.Message, "not in this list: 31 other calls")
-	assert.Contains(t, r.Message, "see data.unresolved (the first 20)")
+	assert.Contains(t, r.Message, "see data.unresolved")
 
 	b, err := json.Marshal(v.hierarchy(t, "shop.models.Order.save"))
 	require.NoError(t, err)
@@ -1290,14 +1293,14 @@ func TestAnswerSaysWhatIsConfirmed(t *testing.T) {
 		"shop/views.py":    "from shop.models import Item, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(x):\n    x.save()\n",
 	})
 	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
-	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed: the receiver's type in the source is shop.models.Order or inherits the method from it, marked type_checked")
+	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed by the type of the receiver: Order or a class that inherits this method")
 	assert.Contains(t, r.Message, `; not in this list: 1 other calls named "save" whose receiver type is unknown or only a base class, see data.unresolved`)
 	assert.Contains(t, r.Message, "direct callers only: rag_call_hierarchy follows the chain above them")
 	assert.NotContains(t, fmt.Sprint(r.Data), "inferred")
 
 	h := v.hierarchy(t, "shop.models.Order.save")
 	assert.Contains(t, h.Message, "incoming: 1 direct callers")
-	assert.Contains(t, h.Message, "type_checked marks a caller confirmed by the receiver's type in the source")
+	assert.NotContains(t, h.Message, "by name", "every caller is confirmed")
 	assert.Contains(t, h.Message, `not in this tree: 1 other calls named "save" whose receiver type is unknown or only a base class`)
 	assert.NotContains(t, fmt.Sprint(h.Data), "inferred")
 }
@@ -1353,4 +1356,72 @@ func TestHierarchyPutsCodeBeforeTests(t *testing.T) {
 	assert.Empty(t, down.Outgoing.Callers)
 	assert.Equal(t, "m/a.zed", down.Outgoing.Callees[0].QualifiedName)
 	assert.Contains(t, r.Message, "outgoing: 1 direct callees")
+}
+
+// A base class calls a method that only its subclasses have (a hook): the call
+// runs theirs, so the chain goes on through it instead of ending without a word.
+func TestHooksOfABaseClass(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"src/base.ts":      "export abstract class Mail {\n  protected before?(n: number): void;\n\n  send() {\n    this.before?.(1);\n  }\n}\n",
+		"src/news.ts":      "import { Mail } from './base';\nimport { lock } from './lock';\n\nexport class News extends Mail {\n  protected before(n: number) {\n    lock();\n  }\n}\n",
+		"src/lock.ts":      "export function lock() {}\n",
+		"shop/__init__.py": "",
+		"shop/base.py": "class Step:\n    def run(self):\n        self.handle()\n\n\nclass Pack(Step):\n    def handle(self):\n        pass\n\n\n" +
+			"class Ship(Step):\n    def handle(self):\n        pass\n",
+		"shop/lib.py": "from ext import View\n\n\nclass Page(View):\n    def show(self):\n        self.render()\n\n\nclass Home(Page):\n    def render(self):\n        pass\n\n\nclass Other:\n    def render(self):\n        pass\n",
+	})
+	usages := func(symbol string) (string, []Usage, []OpenCall) {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct {
+			Files      []FileUsages
+			Unresolved []OpenCall
+		}
+		data(t, r, &out)
+		var all []Usage
+		for _, f := range out.Files {
+			all = append(all, f.Usages...)
+		}
+		return r.Message, all, out.Unresolved
+	}
+	for symbol, via := range map[string]string{"News.before": "src/base.Mail", "Pack.handle": "shop.base.Step", "Ship.handle": "shop.base.Step"} {
+		msg, got, open := usages(symbol)
+		if assert.Len(t, got, 1, "%s: %s", symbol, msg) {
+			assert.Equal(t, via, got[0].Via, symbol)
+		}
+		assert.Empty(t, open, symbol)
+	}
+	_, got, open := usages("Home.render")
+	assert.Empty(t, got, "the library's View may have a render of its own")
+	assert.Len(t, open, 1)
+
+	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "lock", "depth": 3})
+	assert.Contains(t, fmt.Sprint(r.Data), "src/base.Mail.send")
+}
+
+// A call on an object declared with a class above the asked method's may run
+// it, in TypeScript and Python as in PHP: marked via that class.
+func TestCallsOnTheTypeAbove(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"src/find.ts": "export abstract class Finder {\n  abstract find(q: string): string[];\n}\n\nexport class PgFinder extends Finder {\n  find(q: string) { return [q]; }\n}\n\n" +
+			"export class Other {\n  find(q: string) { return []; }\n}\n",
+		"src/use.ts":       "import { Finder } from './find';\n\nexport function use(f: Finder) {\n  return f.find('x');\n}\n",
+		"shop/__init__.py": "",
+		"shop/find.py": "class Finder:\n    def look(self):\n        pass\n\n\nclass PgFinder(Finder):\n    def look(self):\n        pass\n\n\n" +
+			"class Mixin:\n    def look(self):\n        pass\n\n\nclass Both(PgFinder, Mixin):\n    pass\n",
+		"shop/use.py": "from shop.find import Finder, Mixin\n\n\ndef use(f: Finder):\n    return f.look()\n\n\ndef mix(m: Mixin):\n    return m.look()\n",
+	})
+	for symbol, want := range map[string][]string{"PgFinder.find": {"use via src/find.Finder"}, "PgFinder.look": {"use via shop.find.Finder"}} {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct{ Files []FileUsages }
+		data(t, r, &out)
+		var got []string
+		for _, f := range out.Files {
+			for _, u := range f.Usages {
+				got = append(got, shortName(u.Caller)+" via "+u.Via)
+			}
+		}
+		assert.Equal(t, want, got, "%s: %s", symbol, r.Message)
+	}
 }

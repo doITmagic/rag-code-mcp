@@ -82,6 +82,11 @@ type Store interface {
 
 	// Search returns the limit nearest symbols by cosine similarity.
 	Search(ctx context.Context, collection string, vector []float32, f Filter, limit int) ([]Hit, error)
+	// SearchText returns the limit symbols that hold words of query (Words) in
+	// their name, path, signature, doc or content, best first: BM25, the name
+	// and path weigh more. With all, only symbols that hold every word. An
+	// index of an older release has no text until its next run.
+	SearchText(ctx context.Context, collection, query string, all bool, f Filter, limit int) ([]Hit, error)
 	// Scroll returns up to limit symbols matching f, without a vector. limit
 	// is capped by the implementation (MaxScroll). The hits are ordered by
 	// symbol id: Filter.AfterID set to the last one's gives the next page.

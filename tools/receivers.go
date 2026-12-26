@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/doITmagic/rag-code-mcp/v2/engine"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
@@ -27,7 +28,9 @@ import (
 
 const (
 	maxPending   = 3000    // unresolved relations looked at per symbol
-	maxOpen      = 20      // of those left open, how many an answer lists
+	maxNamed     = 12000   // of those read to choose them from, code before tests
+	maxOpenCode  = 100     // of those left open, how many an answer lists: an agent looks up what is left out
+	maxOpen      = 20      // calls in tests are listed only within the first so many
 	maxTypeSteps = 24      // declarations followed for one receiver
 	maxHeld      = 1 << 20 // source bytes whose trees are kept: a tree takes about 100 times its source
 )
@@ -38,6 +41,109 @@ type pending struct {
 	rel    parser.Relation
 	nth    int    // position among the caller's calls of this name on this line
 	via    string // a call through this interface, as Usage.Via
+	on     string // a call on this class, as Usage.On
+	linked bool   // the index tied it to the asked symbol by its name alone
+	at     int    // linked: index of rel in caller.Relations
+	typ    string // the class of the receiver, "" when it is not known or the asked one
+	above  bool   // typ is a class or interface above the asked one
+	likely bool   // the receiver is named like the asked symbol's class: order.save()
+}
+
+// nths gives for each relation of s its place among the calls of name on its line.
+func nths(s *parser.Symbol, name string) []int {
+	bare := ""
+	if s.Language == "go" { // never on a receiver, and the parser leaves out those of a builtin or a local
+		bare = parser.Qualify(s.Module, "", name)
+	}
+	line, out := map[int]int{}, make([]int, len(s.Relations))
+	for i, rel := range s.Relations {
+		if rel.TargetName != name {
+			continue
+		}
+		out[i] = line[rel.Line]
+		if rel.Kind == parser.RelCall && !rel.Value && (bare == "" || rel.TargetQualifiedName != bare) {
+			line[rel.Line]++
+		}
+	}
+	return out
+}
+
+// nameLinks lists the calls the index tied to the method sym because no other
+// symbol has its name: classify says which of them are on its type.
+func nameLinks(sym *parser.Symbol, callers []parser.Symbol) (out []pending) {
+	if sym.Owner == "" {
+		return nil
+	}
+	for _, c := range callers {
+		var nth []int
+		for i, rel := range c.Relations {
+			if rel.TargetID != sym.ID || rel.TargetName != sym.Name || rel.Kind != parser.RelCall || c.Language != sym.Language || exactRel(rel, sym.QualifiedName) {
+				continue
+			}
+			if nth == nil {
+				nth = nths(&c, sym.Name)
+			}
+			out = append(out, pending{caller: c, rel: rel, nth: nth[i], linked: true, at: i})
+		}
+	}
+	return out
+}
+
+// linkKey is one relation of a symbol.
+type linkKey struct {
+	caller string
+	at     int
+}
+
+// verdicts is what classify found for the calls of nameLinks: those on another
+// type, and the others by their relation.
+type verdicts struct {
+	yes   map[linkKey]string // the via of a confirmed call, "" for a direct one
+	wrong map[linkKey]bool
+	typ   map[linkKey]string // pending.typ of the others
+}
+
+// check runs classify on the calls the index tied by name and on ps, and
+// gives the callers of sym without those that only call another type's method.
+func (r *receivers) check(sym *parser.Symbol, callers []parser.Symbol, ps []pending) (kept []parser.Symbol, v verdicts, yes, open []pending) {
+	links := nameLinks(sym, callers)
+	y, o := r.classify(sym, append(slices.Clone(ps), links...))
+	v = verdicts{yes: map[linkKey]string{}, wrong: map[linkKey]bool{}, typ: map[linkKey]string{}}
+	for _, p := range links {
+		v.wrong[linkKey{p.caller.ID, p.at}] = true
+	}
+	for _, p := range y {
+		if k := (linkKey{p.caller.ID, p.at}); p.linked {
+			delete(v.wrong, k)
+			v.yes[k], v.typ[k] = p.via, p.typ
+		} else {
+			yes = append(yes, p)
+		}
+	}
+	for _, p := range o {
+		if p.linked {
+			k := linkKey{p.caller.ID, p.at}
+			delete(v.wrong, k)
+			v.typ[k] = p.typ
+		} else {
+			open = append(open, p)
+		}
+	}
+	bound := targets(sym)
+	for _, c := range callers {
+		wrong, other := false, false
+		for i, rel := range c.Relations {
+			if v.wrong[linkKey{c.ID, i}] {
+				wrong = true
+			} else if bound(rel) {
+				other = true
+			}
+		}
+		if other || !wrong {
+			kept = append(kept, c)
+		}
+	}
+	return kept, v, yes, open
 }
 
 type kind byte
@@ -59,6 +165,7 @@ type typ struct {
 	qn   string          // classKey for a type of the workspace, else its qualified name
 	cls  []parser.Symbol // its symbols, none for a type from outside the index
 	lib  bool            // a Go library's: its types are static, so its fields and results are foreign too
+	ptr  bool            // Go: written as a pointer, so it is no interface
 	of   []typ
 }
 
@@ -262,10 +369,12 @@ type receivers struct {
 	heads   map[string][]string // the import lines of a file
 	busy    map[string]bool     // symbols whose type is being worked out: recursion ends as unknown
 	steps   int
+	over    map[string]string // class of a method overriding the asked one -> its shown name; filled by findUsages
+	others  []string          // the methods of the name on the classes a call was left out for, for the text check
 }
 
 func newReceivers(ctx context.Context, w *engine.Workspace) *receivers {
-	return &receivers{ctx: ctx, w: w, units: map[string]*unit{}, fields: map[string]bound{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, busy: map[string]bool{}}
+	return &receivers{ctx: ctx, w: w, units: map[string]*unit{}, fields: map[string]bound{}, scrolls: map[string][]parser.Symbol{}, names: map[string]string{}, heads: map[string][]string{}, busy: map[string]bool{}, over: map[string]string{}}
 }
 
 func (r *receivers) scroll(key string, f store.Filter) []parser.Symbol {
@@ -301,20 +410,15 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 				return nil, false, err
 			}
 			for _, h := range live(w, hits) {
-				nth, bare := map[int]int{}, ""
-				if lang == "go" { // never on a receiver, and the parser leaves out those of a builtin or a local
-					bare = parser.Qualify(h.Symbol.Module, "", sym.Name)
-				}
-				for _, rel := range h.Symbol.Relations {
+				nth := nths(&h.Symbol, sym.Name)
+				for i, rel := range h.Symbol.Relations {
 					if rel.TargetName != sym.Name {
 						continue
 					}
-					n := nth[rel.Line]
-					if rel.Kind == parser.RelCall && !rel.Value && (bare == "" || rel.TargetQualifiedName != bare) {
-						nth[rel.Line]++
-					}
 					qn := rel.TargetQualifiedName
-					if rel.Resolution != parser.ResolutionAmbiguous || qn == sym.QualifiedName || lang == "html" && qn != "window."+sym.Name {
+					// A name no symbol has is left without a resolution; only a method of a library has it.
+					free := rel.Resolution == parser.ResolutionAmbiguous || rel.Resolution == "" && sym.Metadata[inheritedMark] != ""
+					if !free || qn == sym.QualifiedName || lang == "html" && qn != "window."+sym.Name {
 						continue
 					}
 					if _, ok := known[qn]; !ok && qn != "" && lang != "html" {
@@ -325,20 +429,25 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 						known[qn] = len(live(w, some)) > 0
 					}
 					if !known[qn] {
-						out = append(out, pending{caller: h.Symbol, rel: rel, nth: n})
+						out = append(out, pending{caller: h.Symbol, rel: rel, nth: nth[i]})
 					}
 				}
 			}
 			if len(hits) < store.MaxScroll {
 				break
 			}
-			if len(out) >= maxPending {
-				return out, true, nil
+			if len(out) >= maxNamed {
+				cut = true
+				break
 			}
 			f.AfterID = hits[len(hits)-1].Symbol.ID
 		}
 	}
-	return out, false, nil
+	if len(out) > maxPending {
+		slices.SortStableFunc(out, func(a, b pending) int { return testsLast(a.caller.FilePath, b.caller.FilePath) })
+		out, cut = out[:maxPending], true
+	}
+	return out, cut, nil
 }
 
 // question is one asked symbol: which types a call of it can be made on.
@@ -347,10 +456,12 @@ type question struct {
 	sym    *parser.Symbol
 	owner  string          // classKey of its class, "" for a function
 	up     map[string]bool // what the owner and the classes inheriting the member extend and implement
+	above  map[string]bool // of these, what the owner does
 	ifaces map[string]bool // classKeys of the interfaces it is called through (viaInterfaces)
 	seen   map[string]string
 	sets   *goSets
 	heirs  []string // Go: the owner and the types embedding it
+	plain  string   // plainName of the owner, "" when another class of that name has the method too
 }
 
 // classify splits the unresolved relations of sym: calls whose receiver has the
@@ -360,7 +471,7 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	if len(ps) == 0 {
 		return nil, nil
 	}
-	q := &question{receivers: r, sym: sym, up: map[string]bool{}, ifaces: map[string]bool{}, seen: map[string]string{}}
+	q := &question{receivers: r, sym: sym, up: map[string]bool{}, above: map[string]bool{}, ifaces: map[string]bool{}, seen: map[string]string{}}
 	switch sym.Language {
 	case "go", "python", "javascript", "php":
 	default:
@@ -369,6 +480,13 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	if sym.Owner != "" {
 		q.owner = ownerKey(sym)
 		q.supertypes()
+		q.plain = plainName(shortName(sym.Owner))
+		for _, m := range r.scroll("named "+sym.Language+" "+sym.Name, store.Filter{Language: sym.Language, Name: sym.Name}) {
+			if m.Owner != "" && ownerKey(&m) != q.owner && plainName(shortName(m.Owner)) == q.plain {
+				q.plain = ""
+				break
+			}
+		}
 	}
 	slices.SortStableFunc(ps, func(a, b pending) int { // the methods of a class together: they ask for the same fields
 		return cmp.Or(cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.caller.StartLine, b.caller.StartLine), cmp.Compare(a.caller.ID, b.caller.ID))
@@ -393,8 +511,12 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	return yes, open
 }
 
-// nearest lists up to maxOpen of the calls left open, those in files that name
-// the owner's type first, then its package, tests last.
+// plainName is a name without case and underscores: Order, order and _order are one.
+func plainName(s string) string { return strings.ToLower(strings.ReplaceAll(s, "_", "")) }
+
+// nearest lists up to maxOpenCode of the calls left open, those in tests only
+// within the first maxOpen: the likely ones, those in files that name the
+// owner's type, then its package, each with tests last.
 func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 	owner, pkg := shortName(sym.Owner), shortName(sym.Module)
 	rank := map[string]int{}
@@ -420,11 +542,23 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 		}
 	}
 	slices.SortStableFunc(open, func(a, b pending) int {
+		if a.likely != b.likely {
+			if a.likely {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(rank[a.caller.FilePath], rank[b.caller.FilePath]), cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.rel.Line, b.rel.Line))
 	})
 	var out []OpenCall
-	for _, p := range open[:min(len(open), maxOpen)] {
-		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line)})
+	for _, p := range open {
+		if len(out) >= maxOpenCode {
+			break
+		}
+		if len(out) >= maxOpen && isTestFile(p.caller.FilePath) {
+			continue
+		}
+		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely, plainRef(&p.caller), p.typ})
 	}
 	return out
 }
@@ -440,12 +574,18 @@ func (q *question) supertypes() {
 	for _, m := range viaInterfaces(q.ctx, q.w, q.sym) {
 		q.ifaces[ownerKey(&m)] = true
 	}
-	for len(todo) > 0 && len(q.up) < maxScrollUp {
+	q.climb(q.class(q.owner), q.above)
+	q.climb(todo, q.up)
+}
+
+// climb adds to up what the classes todo extend and implement, directly and through others.
+func (q *question) climb(todo []parser.Symbol, up map[string]bool) {
+	for len(todo) > 0 && len(up) < maxScrollUp {
 		c := todo[0]
 		todo = todo[1:]
 		for _, b := range q.bases(&c) {
-			if b.qn != "" && b.qn != q.owner && !q.up[b.qn] {
-				q.up[b.qn] = true
+			if b.qn != "" && b.qn != q.owner && !up[b.qn] {
+				up[b.qn] = true
 				todo = append(todo, b.cls...)
 			}
 		}
@@ -471,7 +611,7 @@ func (q *question) answer(p *pending) (v string) {
 	}
 	if i := strings.LastIndex(p.rel.TargetQualifiedName, "."); i > 0 { // the parser knew the type, the index not its member
 		if cls := q.find(p.caller.Language, p.rel.TargetQualifiedName[:i]); len(cls) > 0 && isType(&cls[0]) {
-			return q.verdict(typ{kind: tObj, qn: classKey(&cls[0]), cls: cls}, p)
+			return q.careful(typ{kind: tObj, qn: classKey(&cls[0]), cls: cls}, p)
 		}
 		return "open"
 	}
@@ -499,14 +639,36 @@ func (q *question) answer(p *pending) (v string) {
 		}
 		return "no" // a method is not called without a receiver
 	}
+	name := strings.TrimRight(u.text(recv), "()")
+	name = name[strings.LastIndexFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })+1:]
+	p.likely = q.plain != "" && plainName(name) == q.plain
 	q.steps = 0
-	v = q.verdict(q.eval(u, recv), p)
+	t := q.eval(u, recv)
+	if t.qn != "" && t.qn != q.owner && (t.kind == tObj || t.kind == tClass) {
+		p.typ, p.above = classRef(t.qn), q.up[t.qn]
+	}
+	v = q.careful(t, p)
 	if v == "yes" {
+		on := p.on
 		for _, t := range q.guards(u, recv) {
-			if q.steps = 0; q.verdict(t, p) != "yes" {
+			if q.steps = 0; q.verdict(t, p) != "yes" || p.on != on {
 				return "open" // checked to be some other type before the call
 			}
 		}
+	}
+	return v
+}
+
+// careful is verdict, but a call the index tied to the asked method, the only
+// one of that name in the project, stays open on a library's type or on one
+// with a library's above it: that may be an interface the asked type implements.
+func (q *question) careful(t typ, p *pending) string {
+	v := q.verdict(t, p)
+	if v != "no" || !p.linked || t.ptr || t.kind != tObj && t.kind != tClass && t.kind != tSuper {
+		return v
+	}
+	if m, outside := q.memberUp(t, q.sym.Name); m == nil && len(outside) > 0 {
+		return "open"
 	}
 	return v
 }
@@ -685,9 +847,16 @@ func (q *question) verdict(t typ, p *pending) string {
 	if !ok {
 		v = q.compare(t)
 		q.seen[key] = v
+		if v == "no" && t.qn != "" {
+			q.others = append(q.others, shortName(classRef(t.qn))+"."+q.sym.Name)
+		}
 	}
 	if via, ok := strings.CutPrefix(v, "via "); ok {
 		p.via = via
+		return "yes"
+	}
+	if on, ok := strings.CutPrefix(v, "on "); ok {
+		p.on = on
 		return "yes"
 	}
 	return v
@@ -700,8 +869,18 @@ func (q *question) compare(t typ) string {
 		switch {
 		case t.qn == q.owner:
 			return "yes"
+		case lang != "go" && len(t.cls) > 0 && t.cls[0].Kind == parser.KindClass && slices.Contains(q.heirs, t.cls[0].QualifiedName):
+			return "yes" // has the member unchanged, also when it has subclasses itself and so is in up
 		case q.ifaces[t.qn] && lang != "go", q.up[t.qn] && len(t.cls) > 0 && t.cls[0].Kind == parser.KindInterface && lang != "go":
 			return "via " + t.cls[0].QualifiedName
+		case q.up[t.qn] && lang != "go" && len(t.cls) > 0:
+			switch m, outside := q.memberUp(t, q.sym.Name); {
+			case m == nil && len(outside) == 0: // a hook: no class from t up declares it, the call runs a subclass's
+				return "via " + t.cls[0].QualifiedName
+			case m != nil && q.above[t.qn]:
+				return "via " + ownerQN(m)
+			}
+			return "open"
 		case q.up[t.qn], len(t.cls) == 0 && loose[t.qn]:
 			return "open" // a base class or io.Closer: the object may be the asked one
 		}
@@ -736,6 +915,8 @@ func (q *question) compare(t typ) string {
 	switch {
 	case m != nil && ownerKey(m) == q.owner:
 		return "yes"
+	case m != nil && q.over[ownerKey(m)] != "":
+		return "on " + q.over[ownerKey(m)]
 	case m != nil && lang == "go" && m.Metadata["interface"] == "true": // a struct embedding an interface
 		return q.compare(typ{kind: tObj, qn: ownerKey(m), cls: q.class(ownerKey(m))})
 	case t.cls[0].Kind == parser.KindInterface && lang == "javascript", slices.ContainsFunc(outside, protocol), m != nil && lang == "python" && q.structural(ownerKey(m)):
@@ -1169,6 +1350,11 @@ func (r *receivers) written(u *unit, s string, self typ) typ {
 	s = strings.TrimSpace(strings.TrimPrefix(s, "readonly "))
 	if lang == "python" {
 		s = strings.Trim(s, `"'`)
+	}
+	if lang == "go" && s != "" && s[0] == '*' {
+		t := r.written(u, strings.TrimLeft(s, "*"), self)
+		t.ptr = true
+		return t
 	}
 	s = strings.TrimLeft(s, "*&?")
 	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && !strings.Contains(s, "=>") {

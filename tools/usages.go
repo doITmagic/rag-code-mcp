@@ -76,6 +76,9 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 		return nil, "", res
 	}
 	if hits = live(w, hits); len(hits) == 0 {
+		if sym, note, res := inheritedMethod(ctx, w, query, in); sym != nil || res != nil {
+			return sym, note, res
+		}
 		data := map[string]any{}
 		msg := g.add(fmt.Sprintf("no indexed symbol named %q; try rag_search", query), data)
 		if len(data) == 0 {
@@ -181,6 +184,67 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 	s := hits[0].Symbol
 	return &s, note, nil
 }
+
+// inheritedMethod answers a query "Class.method" for a method the class does
+// not declare. One that a class of the project above it declares is that
+// symbol. One that can only come from a library's class (Order.save of a
+// Django model) is no symbol: it is made up here, for the class, and its calls
+// are found by the type of their receiver. nil when there is no such class, no
+// library above it, or no call of that name.
+// shortcut: Python, JavaScript and PHP, the languages with declared bases.
+func inheritedMethod(ctx context.Context, w *engine.Workspace, query string, in store.Filter) (*parser.Symbol, string, *mcp.CallToolResult) {
+	q := parser.Normalize(query)
+	dot := strings.LastIndex(q, ".")
+	if dot < 1 || dot == len(q)-1 || strings.Contains(q, "/") {
+		return nil, "", nil
+	}
+	name := query[strings.LastIndex(query, q[dot+1:]):]
+	in.Kinds = []parser.Kind{parser.KindClass}
+	classes, err := byName(ctx, w, in, q[:dot], candidateLimit)
+	if err != nil {
+		return nil, "", nil // the caller's own lookup reports a failing store
+	}
+	r := newReceivers(ctx, w)
+	var found []parser.Symbol
+	note := ""
+	for _, h := range mergeTwins(live(w, classes), func(h *store.Hit) *parser.Symbol { return &h.Symbol }) {
+		c := h.Symbol
+		if !slices.Contains([]string{"python", "javascript", "php"}, c.Language) {
+			continue
+		}
+		m, outside := r.memberUp(typ{kind: tObj, qn: classKey(&c), cls: []parser.Symbol{c}}, name)
+		if m != nil {
+			found = append(found, *m)
+			note = fmt.Sprintf("%s inherits %s from %s: these are the calls of that one, also on other classes that inherit it", c.Name, name, ownerQN(m))
+			continue
+		}
+		if len(outside) == 0 || len(r.scroll("calls "+c.Language+" "+name, store.Filter{Language: c.Language, TargetNames: []string{name}})) == 0 {
+			continue
+		}
+		slices.Sort(outside)
+		outside = slices.Compact(outside)
+		found = append(found, parser.Symbol{ID: "inherited " + c.ID + " " + name, Name: name, QualifiedName: c.QualifiedName + "." + name, Kind: parser.KindMethod, Module: c.Module,
+			Owner: strings.TrimPrefix(c.Owner+"."+c.Name, "."), Language: c.Language, FilePath: c.FilePath, StartLine: c.StartLine, EndLine: c.StartLine, Metadata: map[string]string{inheritedMark: "true"}})
+		note = fmt.Sprintf("%s declares no %s of its own: it gets it from %s, outside the project, or does not have it; the calls are found by the receiver's type", c.Name, name, strings.Join(outside, ", "))
+	}
+	found = mergeTwins(found, func(s *parser.Symbol) *parser.Symbol { return s })
+	switch len(found) {
+	case 0:
+		return nil, "", nil
+	case 1:
+		return &found[0], note, nil
+	}
+	cands := make([]Candidate, len(found))
+	for i, s := range found {
+		cands[i] = toCandidate(s)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].QualifiedName < cands[j].QualifiedName })
+	res, _, _ := reply("ambiguous", fmt.Sprintf("%d classes named so inherit %s: pass one of the qualified names, or the class's file_path", len(cands), name), map[string]any{"candidates": cands}, w)
+	return nil, "", res
+}
+
+// inheritedMark is the metadata key of a symbol made by inheritedMethod.
+const inheritedMark = "inherited"
 
 // twinKey groups twins: overload signatures, a get/set pair or a merged
 // declaration share a qualified name and a file. Doc chunks (two sections
@@ -304,9 +368,9 @@ func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query stri
 
 // UsagesInput is the input of rag_find_usages.
 type UsagesInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Symbol        string `json:"symbol" jsonschema:"Name or qualified name of the symbol, e.g. User.find or App\\Models\\User::find, or a candidate id from an ambiguous answer."`
-	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, to pick it when several share the name."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
+	Symbol        string `json:"symbol" jsonschema:"Name, qualified name (User.find, App\\Models\\User::find) or a candidate id from an ambiguous answer."`
+	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, when several share the name."`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum referencing symbols, default 100."`
 }
 
@@ -314,14 +378,17 @@ type UsagesInput struct {
 type Usage struct {
 	Caller     string `json:"caller"`                // qualified name of the referencing symbol
 	CallerName string `json:"caller_name,omitempty"` // its shownName
-	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports
+	Kind       string `json:"kind"`                  // relation kind: call, extends, implements, uses_type, imports; overrides: the caller is a method that overrides or implements the symbol
 	Line       int    `json:"line"`
 	Text       string `json:"text,omitempty"`
 	CallerDef  int    `json:"caller_start_line"`
 	ByName     bool   `json:"by_name,omitempty"` // matched by name only: the receiver's type is unknown, check it
 	Via        string `json:"via,omitempty"`     // a call of this interface's method (qualified name), which the symbol implements
+	On         string `json:"on,omitempty"`      // a call made on this class, whose own method overrides the symbol
 	// the receiver's type was found in the source for this answer (receivers.go); "inferred" was read as a guess by small models
-	TypeChecked bool `json:"type_checked,omitempty"`
+	TypeChecked bool   `json:"type_checked,omitempty"`
+	ref         string // plainRef of the caller
+	typ         string // pending.typ
 }
 
 // OpenCall is a call of the symbol's name whose receiver stays unknown.
@@ -330,6 +397,9 @@ type OpenCall struct {
 	FilePath string `json:"file_path"`
 	Line     int    `json:"line"`
 	Text     string `json:"text,omitempty"`
+	Likely   bool   `json:"likely,omitempty"` // the receiver is named like the symbol's class
+	ref      string // plainRef of the caller
+	typ      string // pending.typ
 }
 
 // FileUsages groups the usages of one file.
@@ -349,7 +419,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if res != nil {
 		return res, nil, nil
 	}
-	g := t.startGrep(ctx, w.Root, "", in.Symbol)
+	g := t.startGrep(ctx, w.Root, "", in.Symbol, checkHits)
 	defer g.stop()
 	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
@@ -360,10 +430,26 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if err != nil {
 		return lookupErr(ctx, w, err)
 	}
+	ps, many, err := unresolved(ctx, w, sym)
+	if err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	r := newReceivers(ctx, w)
+	over, manyOver := overriders(ctx, w, r, sym)
+	for _, m := range over {
+		r.over[ownerKey(&m)] = m.Owner
+	}
+	all := len(callers)
+	callers, links, inferred, open := r.check(sym, callers, ps)
+	if err := ctx.Err(); err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	wrong := all - len(callers) // callers left out: they count for the limit
 	byFile := map[string]*FileUsages{}
 	lines := map[string][]string{}
-	total, guessed := 0, 0
+	total, guessed, viaCount, found, onCount := 0, 0, 0, 0, 0
 	usage := func(c parser.Symbol, u Usage) {
+		u.ref = plainRef(&c)
 		g := byFile[c.FilePath]
 		if g == nil {
 			g = &FileUsages{FilePath: c.FilePath}
@@ -373,18 +459,30 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		u.Text = lineText(lines[c.FilePath], u.Line)
 		g.Usages = append(g.Usages, u)
 		total++
+		switch {
+		case u.On != "":
+			onCount++
+		case u.Via != "":
+			viaCount++
+		case !u.ByName && u.Kind != relOverrides && u.Kind != string(parser.RelImplements):
+			found++
+		}
+		if u.ByName {
+			guessed++
+		}
 	}
-	add := func(callers []parser.Symbol, sym *parser.Symbol, via string, match func(*parser.Symbol, parser.Relation) bool) {
+	add := func(callers []parser.Symbol, sym *parser.Symbol, via, on string, match func(*parser.Symbol, parser.Relation) bool) {
 		for _, c := range callers {
-			for _, r := range c.Relations {
-				if !match(&c, r) {
+			for i, r := range c.Relations {
+				k := linkKey{c.ID, i}
+				if !match(&c, r) || links.wrong[k] {
 					continue
 				}
-				guess := !exactRel(r, sym.QualifiedName)
-				usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
-				if guess {
-					guessed++
+				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via, On: on, typ: links.typ[k]}
+				if v, ok := links.yes[k]; ok {
+					u.ByName, u.TypeChecked, u.Via = false, true, v
 				}
+				usage(c, u)
 			}
 		}
 	}
@@ -397,15 +495,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	callers, dropped = keepWithin(callers, seen, in.Limit)
 	cut = cut || dropped
-	add(callers, sym, "", (&viaMethod{Symbol: *sym}).match(w.Root))
+	add(callers, sym, "", "", (&viaMethod{Symbol: *sym}).match(w.Root))
 	tags, isTag, err := vueTags(ctx, w, sym, in.Limit)
 	if err != nil {
 		return lookupErr(ctx, w, err)
 	}
 	tags, dropped = keepWithin(tags, seen, in.Limit)
 	cut = cut || dropped
-	add(tags, sym, "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
-	viaCount := total
+	add(tags, sym, "", "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
 	for _, m := range viaMethods(ctx, w, sym) {
 		// at most len(seen) of them were counted already: in.Limit rows hold every new one that fits
 		vc, vcut, err := m.callers(ctx, w, in.Limit)
@@ -414,32 +511,30 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 		vc, dropped := keepWithin(vc, seen, in.Limit)
 		cut = cut || vcut || dropped
-		add(vc, &m.Symbol, ownerQN(&m.Symbol), m.match(w.Root))
+		add(vc, &m.Symbol, ownerQN(&m.Symbol), "", m.match(w.Root))
 	}
-	viaCount = total - viaCount
-	ps, many, err := unresolved(ctx, w, sym)
-	if err != nil {
-		return lookupErr(ctx, w, err)
+	over, dropped = keepWithin(over, seen, in.Limit)
+	cut = cut || dropped
+	for _, m := range over {
+		usage(m, Usage{Caller: m.QualifiedName, CallerName: shownName(m), Kind: relOverrides, Line: m.StartLine, CallerDef: m.StartLine})
 	}
-	r := newReceivers(ctx, w)
-	inferred, open := r.classify(sym, ps)
-	if err := ctx.Err(); err != nil {
-		return lookupErr(ctx, w, err)
+	for _, m := range over {
+		oc, ocut, err := referrers(ctx, w, &m, in.Limit)
+		if err != nil {
+			return lookupErr(ctx, w, err)
+		}
+		oc, dropped := keepWithin(oc, seen, in.Limit)
+		cut = cut || ocut || dropped
+		add(oc, &m, "", m.Owner, (&viaMethod{Symbol: m}).match(w.Root))
 	}
-	found := 0
 	for _, p := range inferred {
 		if _, dropped := keepWithin([]parser.Symbol{p.caller}, seen, in.Limit); dropped {
 			cut = true
 			continue
 		}
-		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, TypeChecked: true})
-		if p.via != "" {
-			viaCount++
-		} else {
-			found++
-		}
+		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, On: p.on, TypeChecked: true, typ: p.typ})
 	}
-	n := len(seen)
+	n := min(len(seen)+wrong, max(len(seen), in.Limit))
 	files := make([]FileUsages, 0, len(byFile))
 	for _, g := range byFile {
 		sort.Slice(g.Usages, func(i, j int) bool { return g.Usages[i].Line < g.Usages[j].Line })
@@ -448,10 +543,18 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	slices.SortFunc(files, func(a, b FileUsages) int {
 		return cmp.Or(testsLast(a.FilePath, b.FilePath), cmp.Compare(a.FilePath, b.FilePath))
 	})
-	ambiguous := len(open)
-	data := map[string]any{"symbol": toCandidate(*sym), "files": files, "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
+	ambiguous, openShown := len(open), 0
+	data := map[string]any{"symbol": toCandidate(*sym), "files": usageRows(w.Root, files), "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
 	if ambiguous > 0 {
-		data["unresolved"] = r.nearest(sym, open)
+		near := r.nearest(sym, open)
+		openShown = len(near)
+		data["unresolved"] = openRows(w.Root, near)
+	}
+	if !fullRows { // the message has them
+		for _, k := range []string{"total", "ambiguous_by_name", "by_name", "truncated"} {
+			delete(data, k)
+		}
+		data["symbol"] = shortCandidate(w.Root, sym)
 	}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
 	if note != "" {
@@ -471,26 +574,65 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 			msg += "; the methods of " + strings.Join(outside, ", ") + ", which it embeds, were not checked"
 		}
 	}
+	if len(over) > 0 {
+		msg += fmt.Sprintf("; %d are the methods that override or implement it, kind overrides", len(over))
+		if manyOver {
+			msg += " (more exist, the first are listed)"
+		}
+	}
+	if onCount > 0 {
+		msg += fmt.Sprintf("; %d are calls on the classes of those methods, marked on: they run the override, not this method", onCount)
+	}
 	if viaCount > 0 {
-		msg += fmt.Sprintf("; %d are calls of the method it implements or overrides, marked via the interface or base class (the object may be of another class)", viaCount)
+		msg += fmt.Sprintf("; %d are calls of the method it implements or overrides, marked via (the object may be of another class)", viaCount)
 	}
 	if guessed > 0 {
-		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by_name", guessed)
+		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by name", guessed)
 	}
 	if found > 0 {
-		msg += fmt.Sprintf("; %d confirmed: %s, marked type_checked", found, confirmedBy(sym))
+		if sym.Owner != "" && slices.Contains([]string{"method", "function"}, string(sym.Kind)) {
+			msg += fmt.Sprintf("; %d confirmed by the type of the receiver: %s or a class that inherits this method", found, classRef(ownerQN(sym)))
+		} else {
+			msg += fmt.Sprintf("; %d confirmed by an import or a qualified name", found)
+		}
+	}
+	if n := len(links.wrong); n > 0 {
+		msg += fmt.Sprintf("; %d more calls of that name are left out: in the source the receiver has another type", n)
 	}
 	if ambiguous > 0 {
 		msg += fmt.Sprintf("; not in this list: %s, see data.unresolved", openCalls(sym, ambiguous))
-		if ambiguous > maxOpen {
-			msg += fmt.Sprintf(" (the first %d)", maxOpen)
+		if ambiguous > openShown {
+			msg += fmt.Sprintf(" (the first %d, code before tests)", openShown)
+		}
+		n := 0
+		for _, p := range open {
+			if p.likely {
+				n++
+			}
+		}
+		if n > 0 {
+			msg += fmt.Sprintf("; %d of them are on a variable named like the class (marked likely, listed first)", n)
 		}
 	}
 	if many {
-		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest was not looked at: grep the name", maxPending)
+		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest, tests first, was not looked at: grep the name", maxPending)
 	}
 	if total > 0 && (sym.Kind == parser.KindFunction || sym.Kind == parser.KindMethod) {
 		msg += "; direct callers only: rag_call_hierarchy follows the chain above them"
+		if !cut && !many {
+			var listed, unknown []spot
+			for _, f := range files {
+				for _, u := range f.Usages {
+					if u.Kind != relOverrides {
+						listed = append(listed, spot{f.FilePath, u.Line})
+					}
+				}
+			}
+			for _, p := range open {
+				unknown = append(unknown, spot{p.caller.FilePath, p.rel.Line})
+			}
+			msg += textCheck(ctx, w, g, sym, listed, unknown, r, data)
+		}
 	}
 	if total == 0 { // nothing in the index: show where the text has the name
 		msg = g.add(msg, data)
@@ -501,14 +643,6 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		msg += "; reads of constants and variables are not tracked, only calls, type uses and inheritance (an import is not a usage): try rag_search"
 	}
 	return reply("ok", msg, data, w)
-}
-
-// confirmedBy says what ties a type_checked call to sym.
-func confirmedBy(sym *parser.Symbol) string {
-	if sym.Owner == "" {
-		return "the source ties the call to it"
-	}
-	return "the receiver's type in the source is " + ownerQN(sym) + " or inherits the method from it"
 }
 
 // openCalls names the n references that no symbol could be found for.
@@ -858,6 +992,70 @@ func goVia(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []
 		}
 	}
 	return out
+}
+
+// relOverrides is the Usage.Kind of the methods found by overriders; the index
+// has no such relation.
+const relOverrides = "overrides"
+
+// overriders lists the methods that override or implement the method sym:
+// those of the classes below its own, and for a Go interface those of the
+// types that satisfy it. more: over candidateLimit exist.
+func overriders(ctx context.Context, w *engine.Workspace, r *receivers, sym *parser.Symbol) (out []parser.Symbol, more bool) {
+	if sym.Kind != parser.KindMethod || sym.Owner == "" || !overridable(sym) {
+		return nil, false
+	}
+	seen := map[string]bool{sym.ID: true}
+	add := func(m *parser.Symbol) {
+		if m != nil && !seen[m.ID] && m.Metadata["interface"] != "true" {
+			seen[m.ID] = true
+			out = append(out, *m)
+		}
+	}
+	switch sym.Language {
+	case "go":
+		if sym.Metadata["interface"] != "true" {
+			return nil, false
+		}
+		for _, i := range r.class(ownerKey(sym)) {
+			impls, _ := goImplementers(ctx, w, &i, store.MaxScroll)
+			lone := len(newGoSets(ctx, w).need(i.QualifiedName)) < 2
+			for _, c := range impls {
+				if !lone || c.Module == sym.Module { // many types satisfy a one-method interface by chance
+					add(r.member(typ{kind: tObj, qn: classKey(&c), cls: []parser.Symbol{c}}, sym.Name))
+				}
+			}
+		}
+	case "javascript", "php", "python":
+		down, done := []string{ownerQN(sym)}, map[string]bool{ownerQN(sym): true}
+		for len(down) > 0 && len(out) <= candidateLimit {
+			q := down[0]
+			down = down[1:]
+			subs, err := w.Scroll(ctx, store.Filter{Language: sym.Language, Kinds: []parser.Kind{parser.KindClass, parser.KindInterface}, TargetQualifiedNames: []string{q}}, store.MaxScroll)
+			if err != nil {
+				return out, true
+			}
+			for _, h := range live(w, subs) {
+				c := h.Symbol
+				if done[c.QualifiedName] || !slices.ContainsFunc(c.Relations, func(l parser.Relation) bool {
+					return (l.Kind == parser.RelExtends || l.Kind == parser.RelImplements) && l.TargetQualifiedName == q
+				}) {
+					continue
+				}
+				done[c.QualifiedName] = true
+				down = append(down, c.QualifiedName)
+				for _, m := range r.scroll("q:"+c.QualifiedName+"."+sym.Name, store.Filter{QualifiedName: c.QualifiedName + "." + sym.Name}) {
+					if m.Kind == parser.KindMethod {
+						add(&m)
+					}
+				}
+			}
+		}
+	}
+	if len(out) > candidateLimit {
+		return out[:candidateLimit], true
+	}
+	return out, false
 }
 
 // goImplementers lists at most limit+1 workspace types that satisfy the Go
@@ -1210,11 +1408,11 @@ func lineText(lines []string, n int) string {
 
 // HierarchyInput is the input of rag_call_hierarchy.
 type HierarchyInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Symbol        string `json:"symbol" jsonschema:"Name or qualified name of the function or method, or a candidate id from an ambiguous answer."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
+	Symbol        string `json:"symbol" jsonschema:"As in rag_find_usages."`
 	Direction     string `json:"direction,omitempty" jsonschema:"incoming (callers), outgoing (callees) or both; default incoming."`
 	Depth         int    `json:"depth,omitempty" jsonschema:"Levels to expand, default 2, max 4."`
-	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, to pick it when several share the name."`
+	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, when several share the name."`
 }
 
 // Node is one caller or callee in the hierarchy.
@@ -1223,6 +1421,7 @@ type Node struct {
 	ByName      bool   `json:"by_name,omitempty"`      // linked by name only: the receiver's type is unknown, check it
 	Via         string `json:"via,omitempty"`          // calls this interface's method (qualified name), which the parent implements
 	TypeChecked bool   `json:"type_checked,omitempty"` // linked by the receiver's type as the source shows it, as in rag_find_usages
+	ref         string // plainRef
 }
 
 // Group is one symbol and what calls it or what it calls. A list of groups,
@@ -1234,6 +1433,7 @@ type Group struct {
 	FilePath  string `json:"file_path"`
 	Callers   []Node `json:"callers,omitempty"`
 	Callees   []Node `json:"callees,omitempty"`
+	ref       string // plainRef of the symbol
 }
 
 type walker struct {
@@ -1242,9 +1442,34 @@ type walker struct {
 	nodes   int
 	cut     bool // a node's callers were cut at candidateLimit
 	open    int  // calls of the asked symbol's name left open
-	checked bool // a node is marked type_checked
+	last    int  // symbols of the last level, not followed
+	guessed bool // a node is linked by its name only
 	recv    *receivers
+	ends    []string // symbols without a known caller, whose name has open calls
 	err     error
+}
+
+const (
+	maxEnds  = 20 // chains that may go on which an answer names
+	endCalls = 3  // likely calls shown for each
+)
+
+// end notes a symbol nobody is known to call while calls of its name are left
+// open whose receiver is of a class above its own or named like its class.
+func (wk *walker) end(sym *parser.Symbol, open []pending) {
+	n, shown := 0, []string{}
+	for _, p := range open {
+		if isTestFile(p.caller.FilePath) || !p.likely && !p.above {
+			continue
+		}
+		if n++; n <= endCalls {
+			shown = append(shown, row(fmt.Sprintf("%s:%d %s: %s", relPath(wk.w.Root, p.caller.FilePath), p.rel.Line, plainRef(&p.caller), lineText(readLines(wk.w.Root, p.caller.FilePath), p.rel.Line)),
+				when(p.likely, "likely"), prefixed("a ", p.typ)))
+		}
+	}
+	if n > 0 {
+		wk.ends = append(wk.ends, strings.Join(append([]string{fmt.Sprintf("%s:%d %s: %d likely calls", relPath(wk.w.Root, sym.FilePath), sym.StartLine, plainRef(sym), n)}, shown...), "; "))
+	}
 }
 
 func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in HierarchyInput) (*mcp.CallToolResult, any, error) {
@@ -1261,12 +1486,13 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 	if in.Depth <= 0 {
 		in.Depth = 2
 	}
+	asked := in.Depth
 	in.Depth = min(in.Depth, maxDepth)
 	w, res := t.openLookup(ctx, req, in.WorkspaceRoot)
 	if res != nil {
 		return res, nil, nil
 	}
-	g := t.startGrep(ctx, w.Root, "", in.Symbol)
+	g := t.startGrep(ctx, w.Root, "", in.Symbol, grepHits)
 	defer g.stop()
 	sym, note, res := resolveSymbol(ctx, w, in.Symbol, in.FilePath, g)
 	if res != nil {
@@ -1286,7 +1512,7 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.err != nil {
 			return lookupErr(ctx, w, wk.err)
 		}
-		data[dir] = groups
+		data[dir] = groupRows(groups)
 		direct := 0
 		if len(groups) > 0 {
 			direct = len(groups[0].Callers) + len(groups[0].Callees)
@@ -1296,8 +1522,18 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		} else {
 			msg = append(msg, fmt.Sprintf("outgoing: %d direct callees", direct))
 		}
-		if wk.checked {
-			msg = append(msg, "type_checked marks a caller confirmed by the receiver's type in the source")
+		if wk.guessed {
+			msg = append(msg, "by name marks a link made by the name only, check it; the others are confirmed")
+		}
+		switch {
+		case wk.last > 0 && asked > maxDepth:
+			msg = append(msg, fmt.Sprintf("depth %d was cut to %d, the most: %d symbols of the last level were not followed, ask again with one of them as symbol", asked, maxDepth, wk.last))
+		case wk.last > 0 && dir == "incoming":
+			msg = append(msg, fmt.Sprintf("the callers of the %d symbols of the last level are not looked up", wk.last))
+		}
+		if n := len(wk.ends); n > 0 {
+			data["open_ends"] = wk.ends[:min(n, maxEnds)]
+			msg = append(msg, fmt.Sprintf("%d chains may go on: the last symbol has no confirmed caller but likely ones, see data.open_ends", n))
 		}
 		if wk.nodes >= maxNodes {
 			msg = append(msg, fmt.Sprintf("%s capped at %d nodes", dir, maxNodes))
@@ -1310,6 +1546,9 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.open > 0 {
 			msg = append(msg, fmt.Sprintf("not in this tree: %s, rag_find_usages lists them", openCalls(sym, wk.open)))
 		}
+	}
+	if !fullRows {
+		data["symbol"] = shortCandidate(w.Root, sym)
 	}
 	return reply("ok", strings.Join(msg, "; "), data, w)
 }
@@ -1349,7 +1588,7 @@ func (wk *walker) walk(ctx context.Context, sym parser.Symbol, incoming bool, de
 	groups := []Group{}
 	queue, testQueue := []item{{sym, depth}}, []item{}
 	list := func(b batch) { // adds a group, up to the cap, and queues its symbols
-		g := Group{FilePath: relPath(wk.w.Root, b.of.sym.FilePath)}
+		g := Group{FilePath: relPath(wk.w.Root, b.of.sym.FilePath), ref: plainRef(&b.of.sym)}
 		n := min(len(b.nodes), maxNodes-wk.nodes)
 		if n <= 0 {
 			return
@@ -1362,7 +1601,7 @@ func (wk *walker) walk(ctx context.Context, sym parser.Symbol, incoming bool, de
 		groups = append(groups, g)
 		wk.nodes += n
 		for i, s := range b.syms[:n] {
-			wk.checked = wk.checked || b.nodes[i].TypeChecked
+			wk.guessed = wk.guessed || b.nodes[i].ByName
 			if !wk.visited[s.ID] { // else expanded elsewhere: listed, not re-walked
 				wk.visited[s.ID] = true
 				if isTestFile(s.FilePath) {
@@ -1389,6 +1628,7 @@ func (wk *walker) walk(ctx context.Context, sym parser.Symbol, incoming bool, de
 		it := queue[0]
 		queue = queue[1:]
 		if it.depth == 0 {
+			wk.last++
 			continue
 		}
 		root := it.sym.ID == sym.ID
@@ -1397,7 +1637,7 @@ func (wk *walker) walk(ctx context.Context, sym parser.Symbol, incoming bool, de
 		code := len(next)
 		for i, s := range next {
 			k := twinOf(&s)
-			n := Node{Candidate: toCandidate(s), ByName: !exact[k] && !inferred[k], Via: via[k], TypeChecked: !exact[k] && inferred[k]}
+			n := Node{Candidate: toCandidate(s), ByName: !exact[k] && !inferred[k], Via: via[k], TypeChecked: !exact[k] && inferred[k], ref: plainRef(&s)}
 			n.ID, n.FilePath = "", relPath(wk.w.Root, s.FilePath) // up to maxNodes of them: short ones
 			all.nodes = append(all.nodes, n)
 			if code == len(next) && isTestFile(s.FilePath) {
@@ -1427,6 +1667,13 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 	via := map[twinKey]string{}
 	if incoming {
 		sym := *vueDefault(ctx, wk.w, &sym) // as rag_find_usages answers for a component's name
+		ps, _, err := unresolved(ctx, wk.w, &sym)
+		if err != nil {
+			wk.err = err
+			return nil, nil, nil, nil
+		}
+		var links verdicts
+		var yes, open []pending
 		direct := map[twinKey]bool{}
 		seen := map[string]bool{} // one limit for distinct direct and via callers
 		for i, m := range append([]viaMethod{{Symbol: sym}}, viaMethods(ctx, wk.w, &sym)...) {
@@ -1435,16 +1682,31 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 				wk.err = err
 				return nil, nil, nil, nil
 			}
+			if i == 0 {
+				callers, links, yes, open = wk.recv.check(&sym, callers, ps)
+				if wk.err = ctx.Err(); wk.err != nil {
+					return nil, nil, nil, nil
+				}
+			}
 			callers, dropped := keepWithin(callers, seen, candidateLimit)
 			wk.cut = wk.cut || cut || dropped
 			next = append(next, callers...)
+			bound := targets(&m.Symbol)
 			for _, c := range callers {
-				if k := twinOf(&c); i == 0 {
-					direct[k] = true
-				} else if !direct[k] {
+				k := twinOf(&c)
+				if i > 0 && !direct[k] {
 					via[k] = ownerQN(&m.Symbol)
 				}
-				for _, r := range c.Relations {
+				for j, r := range c.Relations {
+					if i == 0 && bound(r) {
+						switch v, ok := links.yes[linkKey{c.ID, j}]; {
+						case links.wrong[linkKey{c.ID, j}]:
+						case ok && v != "":
+							inferred[k], via[k] = true, v
+						default:
+							inferred[k], direct[k] = inferred[k] || ok, true
+						}
+					}
 					if (r.TargetID == m.ID || r.TargetQualifiedName == m.QualifiedName) && exactRel(r, m.QualifiedName) {
 						exact[twinOf(&c)] = true
 					}
@@ -1459,17 +1721,13 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 		tags, dropped := keepWithin(tags, seen, candidateLimit)
 		wk.cut = wk.cut || dropped
 		next = append(next, tags...)
-		ps, _, err := unresolved(ctx, wk.w, &sym)
-		if err != nil {
-			wk.err = err
-			return nil, nil, nil, nil
-		}
-		yes, open := wk.recv.classify(&sym, ps)
-		if wk.err = ctx.Err(); wk.err != nil {
-			return nil, nil, nil, nil
+		for k := range direct {
+			delete(via, k)
 		}
 		if root {
 			wk.open = len(open)
+		} else if len(next)+len(yes) == 0 && !isTestFile(sym.FilePath) {
+			wk.end(&sym, open)
 		}
 		listed := map[string]bool{} // a function may hold hundreds of these calls
 		for _, s := range next {
@@ -1527,6 +1785,17 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 				return nil, nil, nil, nil
 			}
 			for _, h := range live(wk.w, hits) {
+				if r.Resolution == parser.ResolutionUnique {
+					kept, links, _, _ := wk.recv.check(&h.Symbol, []parser.Symbol{sym}, nil)
+					if len(links.wrong) > 0 && len(kept) == 0 {
+						continue // every call of that name here is on another type
+					}
+					for _, via := range links.yes {
+						if via == "" {
+							inferred[twinOf(&h.Symbol)] = true
+						}
+					}
+				}
 				// As the index resolves: code never calls across languages.
 				if r.TargetID != "" || h.Symbol.Language == sym.Language || sym.Language == "docs" || sym.Language == "html" {
 					next = append(next, h.Symbol)

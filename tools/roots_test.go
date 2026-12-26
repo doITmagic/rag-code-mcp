@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -104,4 +106,62 @@ func TestClientRootFileURIHost(t *testing.T) {
 	msg := res.Content[0].(*mcp.TextContent).Text
 	assert.Contains(t, msg, remote)
 	assert.Contains(t, msg, "workspace_root")
+}
+
+// A call without workspace_root is about the project of the session's earlier
+// calls, and the answer names it. With two projects it cannot be known which.
+func TestMissingRootIsTheSessionsOnlyRoot(t *testing.T) {
+	v := newEnv(t, true, nil)
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, "go.mod"), []byte("module other\n"), 0o644))
+	for _, protocol := range []string{"2025-11-25", ""} { // "": the newest, without a handshake
+		connect := func() func(name string, args map[string]any) (bool, string) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "t", Version: "0"}, nil)
+			v.t.register(server)
+			ct, st := mcp.NewInMemoryTransports()
+			_, err := server.Connect(context.Background(), st, nil)
+			require.NoError(t, err)
+			cs, err := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "0"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}}).
+				Connect(context.Background(), ct, &mcp.ClientSessionOptions{ProtocolVersion: protocol})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cs.Close() })
+			return func(name string, args map[string]any) (bool, string) {
+				res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+				require.NoError(t, err)
+				return res.IsError, res.Content[0].(*mcp.TextContent).Text
+			}
+		}
+		call := connect()
+		failed, msg := call("rag_search", map[string]any{"query": "Foo"})
+		assert.True(t, failed, "nothing is known yet")
+		assert.Contains(t, msg, "workspace_root is missing")
+
+		failed, msg = call("rag_search", map[string]any{"query": "Foo", "workspace_root": v.root})
+		require.False(t, failed, msg)
+		assert.NotContains(t, msg, "workspace_root was missing")
+		for name, args := range map[string]map[string]any{
+			"rag_search":               {"query": "Foo"},
+			"rag_find_usages":          {"symbol": "Foo"},
+			"rag_call_hierarchy":       {"symbol": "Foo"},
+			"rag_list_package_exports": {"package": "pkg"},
+			"rag_read_file_context":    {"file_path": "pkg/a.fk"},
+		} {
+			failed, msg = call(name, args)
+			assert.False(t, failed, "%s: %s", name, msg)
+			var r Response
+			require.NoError(t, json.Unmarshal([]byte(msg), &r))
+			assert.True(t, strings.HasPrefix(r.Message, "workspace_root was missing: used "+v.root+", the project of this session's earlier calls; check that it is the one you mean and pass it on every call"), "%s: %s", name, r.Message)
+		}
+		failed, _ = call("rag_index_workspace", map[string]any{"mode": "recreate"})
+		assert.True(t, failed, "what changes an index names its project")
+
+		failed, _ = connect()("rag_search", map[string]any{"query": "Foo"})
+		assert.True(t, failed, "another session is another project")
+
+		_, _ = call("rag_find_usages", map[string]any{"symbol": "Foo", "workspace_root": other})
+		failed, msg = call("rag_search", map[string]any{"query": "Foo"})
+		assert.True(t, failed)
+		assert.Contains(t, msg, v.root)
+		assert.Contains(t, msg, filepath.Base(other))
+	}
 }

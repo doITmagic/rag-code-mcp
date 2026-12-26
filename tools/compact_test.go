@@ -104,3 +104,27 @@ func TestSearchResultsAreOneLineEach(t *testing.T) {
 	data(t, r, &out)
 	assert.Equal(t, []string{"shop/cart.py:6 self.total_field = sum"}, out.Grep)
 }
+
+// A chain that ends because the calls of the last name could not be tied says
+// so and shows the likely ones; without it an agent took the end for the top.
+func TestHierarchySaysWhereAChainMayGoOn(t *testing.T) {
+	v := newEnv(t, false, nil)
+	defer func(old bool) { fullRows = old }(fullRows)
+	fullRows = false
+	v.addFiles(t, map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "def lock():\n    pass\n\n\nclass Order:\n    def close(self):\n        lock()\n\n\nclass Item:\n    def close(self):\n        pass\n",
+		"shop/views.py":    "def one(order):\n    order.close()\n\n\ndef two(x):\n    x.close()\n",
+		"shop/top.py":      "from shop.models import lock\n\n\ndef top():\n    lock()\n",
+	})
+	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "lock", "depth": 3})
+	d := r.Data.(map[string]any)
+	assert.Equal(t, []any{"shop/models.py:6 Order.close: 1 likely calls; shop/views.py:2 one: order.close() [likely]"}, d["open_ends"])
+	assert.Contains(t, r.Message, "1 chains may go on: the last symbol has no confirmed caller but likely ones, see data.open_ends")
+	assert.NotContains(t, d["symbol"], "id")
+	assert.Equal(t, "shop/models.py", d["symbol"].(map[string]any)["file_path"])
+
+	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "lock", "depth": 1})
+	assert.NotContains(t, r.Data, "open_ends")
+	assert.Contains(t, r.Message, "the callers of the 2 symbols of the last level are not looked up")
+}

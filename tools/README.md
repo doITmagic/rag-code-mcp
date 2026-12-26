@@ -707,7 +707,8 @@ and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
 `via`, `by name`, the receiver types and the Vue rules. A depth above 4 is cut, and the
-message says so when there are symbols it did not follow. When calls of the root's name stay
+message says so when there are symbols it did not follow. At a smaller depth it gives the
+number of symbols on the last level, whose callers were not looked up. When calls of the root's name stay
 open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
 interface are not included. Each node lists at most 50 callers.
@@ -724,7 +725,7 @@ every level is followed before anything in a test file (`isTestFile` in
 out. A symbol that was already expanded is listed again but not followed, which is
 how cycles end.
 
-`data` is `{symbol, direction, depth, incoming?, outgoing?}`. `incoming` is a list
+`data` is `{symbol, direction, depth, incoming?, outgoing?, open_ends?}`. `incoming` is a list
 of groups, `{callers_of, file_path, callers}`, and `outgoing` is one of
 `{callees_of, file_path, callees}`; `file_path` is the file of the symbol the group
 belongs to. The first group belongs to the asked symbol. A symbol called from code
@@ -737,6 +738,14 @@ function or method. The line is where the symbol starts. Paths are relative to t
 workspace root, and every tool accepts them. `incoming_truncated` or
 `outgoing_truncated` is `true` when a limit was reached, and the message says which
 one.
+
+`open_ends` names the symbols where a chain of callers stops although it may go on: no
+caller is confirmed, but there are calls of that name on an object of a class above or
+on a variable named like the class. Up to 20 symbols, each with its first 3 such calls:
+
+```json
+["packages/history/src/history.ts:140 History.undo: 1 likely calls; packages/excalidraw/actions/actionHistory.tsx:79 createUndoAction: history.undo( [likely]"]
+```
 
 ```json
 {"name": "rag_call_hierarchy", "arguments": {

@@ -554,9 +554,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		for _, k := range []string{"total", "ambiguous_by_name", "by_name", "truncated"} {
 			delete(data, k)
 		}
-		c := toCandidate(*sym)
-		c.ID, c.FilePath = "", relPath(w.Root, c.FilePath)
-		data["symbol"] = c
+		data["symbol"] = shortCandidate(w.Root, sym)
 	}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
 	if note != "" {
@@ -1447,7 +1445,31 @@ type walker struct {
 	last    int  // symbols of the last level, not followed
 	guessed bool // a node is linked by its name only
 	recv    *receivers
+	ends    []string // symbols without a known caller, whose name has open calls
 	err     error
+}
+
+const (
+	maxEnds  = 20 // chains that may go on which an answer names
+	endCalls = 3  // likely calls shown for each
+)
+
+// end notes a symbol nobody is known to call while calls of its name are left
+// open whose receiver is of a class above its own or named like its class.
+func (wk *walker) end(sym *parser.Symbol, open []pending) {
+	n, shown := 0, []string{}
+	for _, p := range open {
+		if isTestFile(p.caller.FilePath) || !p.likely && !p.above {
+			continue
+		}
+		if n++; n <= endCalls {
+			shown = append(shown, row(fmt.Sprintf("%s:%d %s: %s", relPath(wk.w.Root, p.caller.FilePath), p.rel.Line, plainRef(&p.caller), lineText(readLines(wk.w.Root, p.caller.FilePath), p.rel.Line)),
+				when(p.likely, "likely"), prefixed("a ", p.typ)))
+		}
+	}
+	if n > 0 {
+		wk.ends = append(wk.ends, strings.Join(append([]string{fmt.Sprintf("%s:%d %s: %d likely calls", relPath(wk.w.Root, sym.FilePath), sym.StartLine, plainRef(sym), n)}, shown...), "; "))
+	}
 }
 
 func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in HierarchyInput) (*mcp.CallToolResult, any, error) {
@@ -1503,8 +1525,15 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.guessed {
 			msg = append(msg, "by name marks a link made by the name only, check it; the others are confirmed")
 		}
-		if asked > maxDepth && wk.last > 0 {
+		switch {
+		case wk.last > 0 && asked > maxDepth:
 			msg = append(msg, fmt.Sprintf("depth %d was cut to %d, the most: %d symbols of the last level were not followed, ask again with one of them as symbol", asked, maxDepth, wk.last))
+		case wk.last > 0 && dir == "incoming":
+			msg = append(msg, fmt.Sprintf("the callers of the %d symbols of the last level are not looked up", wk.last))
+		}
+		if n := len(wk.ends); n > 0 {
+			data["open_ends"] = wk.ends[:min(n, maxEnds)]
+			msg = append(msg, fmt.Sprintf("%d chains may go on: the last symbol has no confirmed caller but likely ones, see data.open_ends", n))
 		}
 		if wk.nodes >= maxNodes {
 			msg = append(msg, fmt.Sprintf("%s capped at %d nodes", dir, maxNodes))
@@ -1517,6 +1546,9 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		if wk.open > 0 {
 			msg = append(msg, fmt.Sprintf("not in this tree: %s, rag_find_usages lists them", openCalls(sym, wk.open)))
 		}
+	}
+	if !fullRows {
+		data["symbol"] = shortCandidate(w.Root, sym)
 	}
 	return reply("ok", strings.Join(msg, "; "), data, w)
 }
@@ -1694,6 +1726,8 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 		}
 		if root {
 			wk.open = len(open)
+		} else if len(next)+len(yes) == 0 && !isTestFile(sym.FilePath) {
+			wk.end(&sym, open)
 		}
 		listed := map[string]bool{} // a function may hold hundreds of these calls
 		for _, s := range next {

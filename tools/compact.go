@@ -63,6 +63,14 @@ func usageRows(root string, files []FileUsages) any {
 	return out
 }
 
+// shortCandidate is the asked symbol as an answer names it: no id, a path from
+// the root like all others.
+func shortCandidate(root string, sym *parser.Symbol) Candidate {
+	c := toCandidate(*sym)
+	c.ID, c.FilePath = "", relPath(root, c.FilePath)
+	return c
+}
+
 type openLines struct {
 	FilePath string   `json:"file_path"`
 	Calls    []string `json:"calls"`

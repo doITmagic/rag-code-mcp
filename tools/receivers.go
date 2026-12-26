@@ -45,6 +45,7 @@ type pending struct {
 	linked bool   // the index tied it to the asked symbol by its name alone
 	at     int    // linked: index of rel in caller.Relations
 	typ    string // the class of the receiver, "" when it is not known or the asked one
+	above  bool   // typ is a class or interface above the asked one
 	likely bool   // the receiver is named like the asked symbol's class: order.save()
 }
 
@@ -637,7 +638,7 @@ func (q *question) answer(p *pending) (v string) {
 	q.steps = 0
 	t := q.eval(u, recv)
 	if t.qn != "" && t.qn != q.owner && (t.kind == tObj || t.kind == tClass) {
-		p.typ = classRef(t.qn)
+		p.typ, p.above = classRef(t.qn), q.up[t.qn]
 	}
 	v = q.careful(t, p)
 	if v == "yes" {

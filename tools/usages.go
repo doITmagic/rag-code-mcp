@@ -374,10 +374,10 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		g.Usages = append(g.Usages, u)
 		total++
 	}
-	add := func(callers []parser.Symbol, sym *parser.Symbol, via string, match func(parser.Relation) bool) {
+	add := func(callers []parser.Symbol, sym *parser.Symbol, via string, match func(*parser.Symbol, parser.Relation) bool) {
 		for _, c := range callers {
 			for _, r := range c.Relations {
-				if !match(r) {
+				if !match(&c, r) {
 					continue
 				}
 				guess := !exactRel(r, sym.QualifiedName)
@@ -397,14 +397,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	callers, dropped = keepWithin(callers, seen, in.Limit)
 	cut = cut || dropped
-	add(callers, sym, "", targets(sym))
+	add(callers, sym, "", (&viaMethod{Symbol: *sym}).match(w.Root))
 	tags, isTag, err := vueTags(ctx, w, sym, in.Limit)
 	if err != nil {
 		return lookupErr(ctx, w, err)
 	}
 	tags, dropped = keepWithin(tags, seen, in.Limit)
 	cut = cut || dropped
-	add(tags, sym, "", isTag)
+	add(tags, sym, "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
 	viaCount := total
 	for _, m := range viaMethods(ctx, w, sym) {
 		// at most len(seen) of them were counted already: in.Limit rows hold every new one that fits
@@ -414,7 +414,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 		vc, dropped := keepWithin(vc, seen, in.Limit)
 		cut = cut || vcut || dropped
-		add(vc, &m.Symbol, ownerQN(&m.Symbol), targets(&m.Symbol))
+		add(vc, &m.Symbol, ownerQN(&m.Symbol), m.match(w.Root))
 	}
 	viaCount = total - viaCount
 	ps, many, err := unresolved(ctx, w, sym)
@@ -463,7 +463,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	case cut && n >= store.MaxScroll-1: // more when a method is also called through an interface
 		msg += fmt.Sprintf("; only the first %d referencing symbols, the most one answer holds: grep the name for the rest", n)
 	case cut: // fewer than limit: rows of files deleted from disk filled the store's scroll
-		msg += fmt.Sprintf("; the store scroll (%d rows) filled up with callers in files deleted from disk, more may follow: grep the name for the rest", store.MaxScroll)
+		msg += fmt.Sprintf("; the store scroll (%d rows) filled up with callers in files deleted from disk or on other classes, more may follow: grep the name for the rest", store.MaxScroll)
 	}
 	if len(impls) > 0 {
 		msg += fmt.Sprintf("; %d are the types that implement it, kind implements (worked out from their methods, not declared)", len(impls))
@@ -516,7 +516,7 @@ func openCalls(sym *parser.Symbol, n int) string {
 	if sym.Owner == "" {
 		return fmt.Sprintf("%d other references named %q that could not be tied to one symbol", n, sym.Name)
 	}
-	return fmt.Sprintf("%d other calls named %q whose receiver type is unknown", n, sym.Name)
+	return fmt.Sprintf("%d other calls named %q whose receiver type is unknown or only a base class", n, sym.Name)
 }
 
 // targets matches the relations linked to sym by id or qualified name.
@@ -640,9 +640,7 @@ func viaMethods(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 // this.m() in a base class runs the override. The index binds a call inherited
 // by a sibling class to the same base method, but keeps the class it was
 // written on, so from leaves those out; a super call is bound to nothing.
-// shortcut: JavaScript, PHP and Python only, the languages it was measured on;
-// PHP's self::m() counts as static::m(), upgrade by keeping the scope on the
-// relation.
+// shortcut: JavaScript, PHP and Python only, the languages it was measured on.
 func viaBases(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (out []viaMethod) {
 	if sym.Kind != parser.KindMethod || sym.Owner == "" || !overridable(sym) || !slices.Contains([]string{"javascript", "php", "python"}, sym.Language) {
 		return nil
@@ -685,20 +683,62 @@ func modifiers(m *parser.Symbol) []string {
 	return words[:max(0, slices.Index(words, m.Name))]
 }
 
-// callers lists the symbols calling m, as referrers does. Base.m() names its
-// class, so a static method counts only when called from the classes of from.
+// callers lists at most limit symbols calling m. The sibling classes' calls are
+// left out first: a base class can have hundreds.
 func (m *viaMethod) callers(ctx context.Context, w *engine.Workspace, limit int) ([]parser.Symbol, bool, error) {
-	out, cut, err := referrers(ctx, w, &m.Symbol, limit)
 	if m.from == nil {
-		return out, cut, err
+		return referrers(ctx, w, &m.Symbol, limit)
 	}
-	static := slices.Contains(modifiers(&m.Symbol), "static") || strings.Contains(m.Metadata["decorators"], "classmethod") || strings.Contains(m.Metadata["decorators"], "staticmethod")
+	out, cut, err := referrers(ctx, w, &m.Symbol, store.MaxScroll)
+	match := m.match(w.Root)
+	out = slices.DeleteFunc(out, func(c parser.Symbol) bool {
+		return !slices.ContainsFunc(c.Relations, func(r parser.Relation) bool { return match(&c, r) })
+	})
+	if len(out) > limit {
+		out, cut = out[:limit], true
+	}
+	return out, cut, err
+}
+
+// match says whether relation r of c is a call of m that can run the asked
+// method. For JavaScript and Python the index binds only this.m() and Base.m(),
+// so the caller is a method of the class itself; PHP also binds $typed->m().
+func (m *viaMethod) match(root string) func(c *parser.Symbol, r parser.Relation) bool {
 	bound := targets(&m.Symbol)
-	return slices.DeleteFunc(out, func(c parser.Symbol) bool {
-		return static && !m.from[ownerQN(&c)] || !slices.ContainsFunc(c.Relations, func(r parser.Relation) bool {
-			return bound(r) && exactRel(r, m.QualifiedName) && m.from[strings.TrimSuffix(r.TargetQualifiedName, "."+m.Name)]
-		})
-	}), cut, err
+	if m.from == nil {
+		return func(_ *parser.Symbol, r parser.Relation) bool { return bound(r) }
+	}
+	files := map[string][]string{}
+	return func(c *parser.Symbol, r parser.Relation) bool {
+		on := strings.TrimSuffix(r.TargetQualifiedName, "."+m.Name)
+		if !bound(r) || !exactRel(r, m.QualifiedName) || !m.from[on] || c.Language != "php" && ownerQN(c) != on {
+			return false
+		}
+		lines, ok := files[c.FilePath]
+		if !ok {
+			lines = readLines(root, c.FilePath)
+			files[c.FilePath] = lines
+		}
+		return r.Line < 1 || r.Line > len(lines) || !namesClass(lines[r.Line-1], shortName(c.Owner), m.Name, c.Language)
+	}
+}
+
+var reCallOn = regexp.MustCompile(`([$\w]+)\s*(\??->|::|\??\.)\s*(\w+)`)
+
+// namesClass: every call of method on the line is written on a class, as
+// Base::m() or Base.m(), which picks that class's method for any object.
+func namesClass(line, owner, method, lang string) bool {
+	named := false
+	for _, c := range reCallOn.FindAllStringSubmatch(line, -1) {
+		if c[3] != method {
+			continue
+		}
+		if lang == "php" && (c[2] != "::" || c[1] == "static" || c[1][0] == '$') || lang != "php" && c[1] != owner {
+			return false
+		}
+		named = true
+	}
+	return named
 }
 
 // inheritors lists at most about limit classes that have sym unchanged: subclasses, Go types

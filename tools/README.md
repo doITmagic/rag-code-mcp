@@ -526,11 +526,14 @@ Left out, because they never reach the asked method:
 
 - `super.render()` and `parent::render()`
 - a call on another subclass, which inherits or overrides the method by itself
-- a static method called with the class name, `Base.make()`
+- a call that names the class, `Base.save(self)` in Python, `Base::save()` or
+  `self::save()` in PHP, `Base.make()` in JavaScript
 - private methods and constructors
 
-A call linked by name alone is left out too. PHP's `self::m()` is counted like
-`static::m()`, although it stays in the base class. GDScript is not covered.
+A call linked by name alone is left out too. In PHP a call on a parameter or
+property typed with the base class counts. In TypeScript and Python such a call
+is in `unresolved`. A class between the two that overrides the calling method is
+not noticed, so its base's call is still listed. GDScript is not covered.
 
 #### Limits
 

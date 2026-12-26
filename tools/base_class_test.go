@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -121,4 +123,101 @@ function touch_it(Entity $e) { return $e->related(); }
 	}
 	// the base's own method keeps its callers, without via
 	assert.Equal(t, map[string]string{"src/ExportTask.default.perform": ""}, viaOf(usagesOf(t, v, "src/ExportTask.default.exportAll")))
+}
+
+// Naming the class picks its method whatever the object is, as super does.
+func TestNamedBaseClassCallIsNoUsageOfOverride(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"shop/model.py": `class Model:
+    def save(self):
+        return 1
+
+    def store(self):
+        return self.save()
+
+    @classmethod
+    def make(cls):
+        return 1
+
+    @classmethod
+    def twice(cls):
+        return Model.make()
+
+
+class Kid(Model):
+    def save(self):
+        return Model.save(self)
+
+    @classmethod
+    def make(cls):
+        return 2
+
+
+class Sib(Model):
+    def save(self):
+        return Model.save(self)
+`,
+		"app/Models.php": `<?php
+namespace App;
+class Entity {
+  public function save() { return 1; }
+  public function store() { return $this->save(); }
+  public function fixed() { return self::save(); }
+  public static function make() { return 1; }
+  public static function late() { return static::make(); }
+  public static function early() { return self::make(); }
+}
+class Page extends Entity {
+  public function save() { return Entity::save(); }
+  public static function make() { return 2; }
+}
+class Book extends Entity { public function save() { return Entity::save(); } public function keep() { return $this->store(); } }
+class Note extends Entity { public function touch() { return $this->save(); } }
+function mixed(Entity $e, Note $n) {
+  $e->save();
+  $n->save();
+}
+`,
+	})
+	for symbol, want := range map[string]map[string]string{
+		"shop.model.Kid.save": {"shop.model.Model.store": "shop.model.Model"},
+		"shop.model.Kid.make": {},
+		`App\Page::save`:      {`App.Entity.store`: `App.Entity`, `App.mixed`: `App.Entity`},
+		`App\Page::make`:      {`App.Entity.late`: `App.Entity`},
+	} {
+		files := usagesOf(t, v, symbol)
+		assert.Equal(t, want, viaOf(files), symbol)
+		n := 0
+		for _, f := range files {
+			n += len(f.Usages)
+		}
+		assert.Equal(t, len(want), n, "%s: $n->save() of mixed is a sibling's", symbol)
+	}
+}
+
+// The sibling classes' calls are left out before the limit counts.
+func TestSiblingCallsDoNotFillTheLimit(t *testing.T) {
+	v := newEnv(t, false, nil)
+	var base, kids strings.Builder
+	base.WriteString("class Base:\n    def perform(self):\n        return 1\n")
+	for i := range 20 {
+		fmt.Fprintf(&base, "\n    def step%d(self):\n        return self.perform()\n", i)
+	}
+	kids.WriteString("from shop.base import Base\n\n\nclass Kid(Base):\n    def perform(self):\n        return 2\n")
+	for i := range 150 {
+		fmt.Fprintf(&kids, "\n\nclass Sib%d(Base):\n    def go(self):\n        return self.perform()\n", i)
+	}
+	v.addFiles(t, map[string]string{"shop/base.py": base.String(), "shop/a_kids.py": kids.String()})
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.a_kids.Kid.perform"})
+	assert.Contains(t, r.Message, "20 usages in 1 files")
+	assert.NotContains(t, r.Message, "deleted")
+	var out struct {
+		Incoming *Tree `json:"incoming"`
+	}
+	r, _ = v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "shop.a_kids.Kid.perform", "depth": 1})
+	data(t, r, &out)
+	assert.Len(t, out.Incoming.Callers, 20)
+	r, _ = v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.a_kids.Kid.perform", "limit": 7})
+	assert.Contains(t, r.Message, "only the first 7 referencing symbols: raise limit for the rest")
 }

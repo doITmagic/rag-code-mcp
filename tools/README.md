@@ -90,14 +90,16 @@ character.
 |---|---|---|
 | `ok` | every tool except `rag_index_workspace` | The answer is in `data`. A lookup that finds nothing is also `ok`, and `message` says what to try next. |
 | `not_indexed` | search, usages, hierarchy, exports | The workspace has no index yet. `rag_search` still returns fallback results. |
-| `indexing` | the same tools, and `rag_index_workspace` | A run is queued or in progress. |
+| `indexing` | the same tools, and `rag_index_workspace` | A run is queued or in progress and the index was not complete before it. |
 | `low_memory` | `rag_search` | The embedding server is not running and there is too little free memory to start it. The message gives the free and the needed amount. |
 | `dependency_down` | search, usages, hierarchy, exports | The embedder or the index store cannot be used. |
 | `ambiguous` | usages, hierarchy | Several symbols match. `data.candidates` lists them. |
 
-During an index run, an answer from the index that would be `ok` becomes
+While an index is built, an answer from it that would be `ok` becomes
 `indexing`. It keeps its `data`, and the message adds that the results may be
-incomplete. `rag_read_file_context` stays `ok`, since it does not read the
+incomplete. When the run only reads changed files again, as at every start of the
+server and after an edit, the answer stays `ok` and `index.state` is `updating`: the message
+says that the index is complete, except for the number of files still to be read. `rag_read_file_context` stays `ok`, since it does not read the
 index.
 
 Only `rag_search` can report `low_memory` or a problem with the embedder. For
@@ -119,6 +121,7 @@ Every JSON answer about a workspace carries `index`:
 |---|---|
 | `indexing` | a run is in progress, in this server or in another process |
 | `queued` | a run is waiting |
+| `updating` | a run is waiting or in progress, and the run before it had finished: only files changed since then can be missing or out of date |
 | `not_indexed` | no run has ever recorded a phase |
 | anything else | the last recorded phase, such as `done`, `failed` or `interrupted` |
 

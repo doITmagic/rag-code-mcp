@@ -44,7 +44,7 @@ type Response struct {
 
 // IndexInfo summarizes the workspace index state inside a response.
 type IndexInfo struct {
-	State   string `json:"state"`          // not_indexed|queued|indexing|done|failed
+	State   string `json:"state"`          // not_indexed|queued|indexing|updating|done|failed
 	Done    int    `json:"done,omitempty"` // files of the run; only while it is not done
 	Total   int    `json:"total,omitempty"`
 	Branch  string `json:"branch,omitempty"`
@@ -91,7 +91,8 @@ func (t *tools) register(server *mcp.Server) {
 // ---- responses ----
 
 // reply answers from the index: an ok answer while a run is in progress or
-// queued is indexing, since the results may be incomplete.
+// queued is indexing, since the results may be incomplete. Over an index that
+// was complete it stays ok and says what is missing.
 func reply(status, msg string, data any, w *engine.Workspace) (*mcp.CallToolResult, any, error) {
 	return answer(status, msg, data, w, true)
 }
@@ -119,7 +120,14 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	r := Response{Status: status, Message: msg, Data: data}
 	if w != nil {
 		r.Index = indexInfo(w)
-		if st := r.Index.State; partial && status == "ok" && (st == "indexing" || st == "queued") {
+		if st := r.Index.State; partial && status == "ok" && st == "updating" {
+			// Said to be incomplete, an agent reads all the code again.
+			note := "; the index is complete, files changed since its last run are being looked for"
+			if n := r.Index.Total - r.Index.Done; n > 0 {
+				note = fmt.Sprintf("; the index is complete except for %d changed files being read again", n)
+			}
+			r.Message = strings.TrimPrefix(r.Message+note, "; ")
+		} else if partial && status == "ok" && (st == "indexing" || st == "queued") {
 			r.Status = "indexing"
 			r.Message = strings.TrimPrefix(r.Message+"; index run in progress: results may be incomplete until it ends", "; ")
 		}
@@ -162,6 +170,11 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 		info.Error = s.Error // after a restart: the error index_status.json kept
 	}
 	switch {
+	case s.Running && s.Complete, s.Queued && !s.Running && s.Phase == "done":
+		info.State = "updating"
+		if !s.Running {
+			info.Done, info.Total = 0, 0 // of the run before
+		}
 	case s.Running:
 		info.State = "indexing"
 	case s.Queued:

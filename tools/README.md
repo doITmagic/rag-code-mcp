@@ -294,11 +294,20 @@ the two lists by the place a hit has in each: the first of both lists gets score
 right symbol was among the first 10 for 63% of them, and for 54% by meaning
 alone (2026-12-26).
 
+A query written as code, with brackets, quotes, `->`, `::`, `=`, `;` or `.*`, first
+gets the symbols whose content holds that text, with `match: "code"` and the
+shortest first. Spaces do not count, so a chain of calls over several lines is
+found. With `.*` the parts must stand on one line in their order. A class that
+holds the text only through one of its methods is left out, and the message says
+how many symbols hold it. Only whole words are looked up: `.*Shutdown.*sig` does
+not find `signal`. A right symbol came first for 48% of the 62 such queries, and
+for 35% without this step.
+
 Ranking uses `file_path` when it is given. A hit in the same directory gets its
 score multiplied by 1.15, and one in the same top-level directory by 1.05. A hit
 in a test file is multiplied by 0.9, unless `file_path` is a test too. Scores
 can therefore exceed 1. With or without `file_path`, hits by name always come
-before semantic ones, whatever their score.
+before the others, whatever their score, and so do `code` hits.
 
 Last, the answer is trimmed. With more than 4 results the content is left out,
 unless `full` is set. Two caps apply in every case, also with `full`: 200 lines

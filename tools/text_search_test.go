@@ -59,7 +59,7 @@ func TestFuse(t *testing.T) {
 	h := func(name string) store.Hit {
 		return store.Hit{Symbol: parser.Symbol{ID: name, Name: name, QualifiedName: name}}
 	}
-	got := fuse([]store.Hit{h("near"), h("both")}, []store.Hit{h("both"), h("worded")})
+	got := fuse(nil, []store.Hit{h("near"), h("both")}, []store.Hit{h("both"), h("worded")})
 	ranked, _ := rank(got, "/r", "", 10, false)
 	var names, match []string
 	for _, x := range ranked {
@@ -67,7 +67,7 @@ func TestFuse(t *testing.T) {
 	}
 	assert.Equal(t, []string{"both", "near", "worded"}, names, "found by both comes first")
 	assert.Equal(t, []string{"semantic", "semantic", "text"}, match)
-	one, _ := rank(fuse([]store.Hit{h("x")}, []store.Hit{h("x")}), "/r", "", 10, false)
+	one, _ := rank(fuse(nil, []store.Hit{h("x")}, []store.Hit{h("x")}), "/r", "", 10, false)
 	require.Len(t, one, 1)
 	assert.InDelta(t, 1, one[0].Score, 1e-6, "first in both is 1")
 }

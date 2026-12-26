@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -24,8 +25,9 @@ import (
 const (
 	minScore       = 0.55
 	exactLimit     = 20
-	nearLimit      = 3  // semantic neighbours of a name only the text search finds
-	fuseFrom       = 50 // hits taken from each search of a description, at least
+	nearLimit      = 3   // semantic neighbours of a name only the text search finds
+	fuseFrom       = 50  // hits taken from each search of a description, at least
+	codeFrom       = 200 // symbols with all words of a piece of code whose text is compared
 	maxSearchLimit = 100
 	compactAbove   = 4
 	contentCap     = 200    // lines per result
@@ -55,7 +57,7 @@ type SearchHit struct {
 	EndLine       int     `json:"end_line"`
 	Signature     string  `json:"signature,omitempty"` // not repeated when content holds it
 	Score         float32 `json:"score"`
-	Match         string  `json:"match"` // exact|name|semantic|text|fallback
+	Match         string  `json:"match"` // exact|name|code|semantic|text|fallback
 	Content       string  `json:"content,omitempty"`
 }
 
@@ -158,7 +160,19 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 		if err != nil {
 			return t.searchErr(ctx, w, in, f, err)
 		}
-		hits = fuse(sem, merge(worded))
+		var code []store.Hit
+		if pieces := codePieces(in.Query); len(pieces) > 0 {
+			if code, err = w.SearchText(ctx, strings.Join(pieces, " "), true, f, codeFrom); err != nil {
+				return t.searchErr(ctx, w, in, f, err)
+			}
+			if code = holding(merge(code), pieces); len(code) > 0 {
+				msg = fmt.Sprintf("%d symbols hold this text (match \"code\", listed first)", len(code))
+			}
+			if len(code) > in.Limit {
+				msg += fmt.Sprintf("; only %d are listed: raise limit (at most %d) or narrow with path_prefix or kinds", in.Limit, maxSearchLimit)
+			}
+		}
+		hits = fuse(code, sem, merge(worded))
 	}
 	for _, h := range sem {
 		if k := twinOf(&h.Symbol); !described && !seen[k] {
@@ -331,18 +345,82 @@ func nameScore(s parser.Symbol, query string, words []string) float32 {
 	return 0.6 * float32(n) / float32(len(words))
 }
 
-// fuse joins the nearest symbols by meaning and the best ones by words into one
-// list. The two scores do not compare, so a hit counts by its place in each
+// codePieces returns the text to look for when query is written as code or as a
+// pattern over code, without spaces: "watches() -> delete" gives one piece,
+// "func.*sysAlloc" two. nil for a description in words, and when no piece is
+// long enough to say something.
+func codePieces(query string) []string {
+	if !codeMark.MatchString(query) {
+		return nil
+	}
+	pieces := strings.Split(noSpace(escaped.ReplaceAllString(query, "$1")), ".*")
+	pieces = slices.DeleteFunc(pieces, func(p string) bool { return p == "" })
+	if !slices.ContainsFunc(pieces, func(p string) bool { return len(p) >= 4 }) {
+		return nil
+	}
+	return pieces
+}
+
+var (
+	codeMark = regexp.MustCompile(`[()<>{}\[\];="']|->|::|\.\*`)
+	escaped  = regexp.MustCompile(`\\(\W)`)
+)
+
+func noSpace(s string) string { return strings.Join(strings.Fields(s), "") }
+
+// holding keeps the symbols whose content has the piece, or all pieces on one
+// line in their order, as grep reads ".*": the shortest first, without those that only hold it through a symbol inside them (the class of a method).
+func holding(hs []store.Hit, pieces []string) []store.Hit {
+	quoted := make([]string, len(pieces))
+	for i, p := range pieces {
+		quoted[i] = regexp.QuoteMeta(p)
+	}
+	pattern := regexp.MustCompile(strings.Join(quoted, ".*"))
+	size := map[string]int{}
+	hs = slices.DeleteFunc(hs, func(h store.Hit) bool {
+		size[h.Symbol.ID] = len(h.Symbol.Content)
+		if len(pieces) == 1 { // a chain of calls may go over several lines
+			return !strings.Contains(noSpace(h.Symbol.Content), pieces[0])
+		}
+		for line := range strings.Lines(h.Symbol.Content) {
+			if pattern.MatchString(noSpace(line)) {
+				return false
+			}
+		}
+		return true
+	})
+	slices.SortStableFunc(hs, func(a, b store.Hit) int { return size[a.Symbol.ID] - size[b.Symbol.ID] })
+	var kept []store.Hit
+	for _, h := range hs {
+		s := &h.Symbol
+		if !slices.ContainsFunc(kept, func(k store.Hit) bool {
+			return k.Symbol.FilePath == s.FilePath && s.StartLine <= k.Symbol.StartLine && k.Symbol.EndLine <= s.EndLine
+		}) {
+			kept = append(kept, h)
+		}
+	}
+	return kept
+}
+
+// fuse joins the symbols that hold the text asked for, the nearest ones by
+// meaning and the best ones by words into one list, the first kind before the
+// rest. The scores of the other two do not compare, so a hit counts by its place in each
 // list (reciprocal rank fusion, with the usual constant 60): the score is 1 for
 // the first of both lists and at most 0.5 for a hit of one list.
-func fuse(near, worded []store.Hit) []SearchHit {
+func fuse(code, near, worded []store.Hit) []SearchHit {
 	var hits []SearchHit
 	at := map[twinKey]int{}
+	for place, h := range code {
+		at[twinOf(&h.Symbol)] = len(hits)
+		hits = append(hits, toHit(h.Symbol, 1-float32(place)/1000, "code"))
+	}
 	add := func(list []store.Hit, match string) {
 		for place, h := range list {
 			score := 30 / float32(60+place)
 			if i, ok := at[twinOf(&h.Symbol)]; ok {
-				hits[i].Score += score
+				if hits[i].Match != "code" {
+					hits[i].Score += score
+				}
 				continue
 			}
 			at[twinOf(&h.Symbol)] = len(hits)
@@ -385,7 +463,7 @@ func rank(hits []SearchHit, root, current string, limit int, full bool) (ranked 
 			}
 		}
 	}
-	named := func(h SearchHit) bool { return h.Match == "exact" || h.Match == "name" }
+	named := func(h SearchHit) bool { return h.Match == "exact" || h.Match == "name" || h.Match == "code" }
 	sort.SliceStable(hits, func(i, j int) bool {
 		if a, b := named(hits[i]), named(hits[j]); a != b {
 			return a // no path boost lifts a semantic neighbour over the name asked for

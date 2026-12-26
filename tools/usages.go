@@ -388,6 +388,7 @@ type Usage struct {
 	// the receiver's type was found in the source for this answer (receivers.go); "inferred" was read as a guess by small models
 	TypeChecked bool   `json:"type_checked,omitempty"`
 	ref         string // plainRef of the caller
+	typ         string // pending.typ
 }
 
 // OpenCall is a call of the symbol's name whose receiver stays unknown.
@@ -398,6 +399,7 @@ type OpenCall struct {
 	Text     string `json:"text,omitempty"`
 	Likely   bool   `json:"likely,omitempty"` // the receiver is named like the symbol's class
 	ref      string // plainRef of the caller
+	typ      string // pending.typ
 }
 
 // FileUsages groups the usages of one file.
@@ -476,7 +478,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 				if !match(&c, r) || links.wrong[k] {
 					continue
 				}
-				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via, On: on}
+				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via, On: on, typ: links.typ[k]}
 				if v, ok := links.yes[k]; ok {
 					u.ByName, u.TypeChecked, u.Via = false, true, v
 				}
@@ -530,7 +532,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 			cut = true
 			continue
 		}
-		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, On: p.on, TypeChecked: true})
+		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, On: p.on, TypeChecked: true, typ: p.typ})
 	}
 	n := min(len(seen)+wrong, max(len(seen), in.Limit))
 	files := make([]FileUsages, 0, len(byFile))
@@ -541,10 +543,20 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	slices.SortFunc(files, func(a, b FileUsages) int {
 		return cmp.Or(testsLast(a.FilePath, b.FilePath), cmp.Compare(a.FilePath, b.FilePath))
 	})
-	ambiguous := len(open)
+	ambiguous, openShown := len(open), 0
 	data := map[string]any{"symbol": toCandidate(*sym), "files": usageRows(w.Root, files), "total": total, "ambiguous_by_name": ambiguous, "by_name": guessed, "truncated": cut}
 	if ambiguous > 0 {
-		data["unresolved"] = openRows(w.Root, r.nearest(sym, open))
+		near := r.nearest(sym, open)
+		openShown = len(near)
+		data["unresolved"] = openRows(w.Root, near)
+	}
+	if !fullRows { // the message has them
+		for _, k := range []string{"total", "ambiguous_by_name", "by_name", "truncated"} {
+			delete(data, k)
+		}
+		c := toCandidate(*sym)
+		c.ID, c.FilePath = "", relPath(w.Root, c.FilePath)
+		data["symbol"] = c
 	}
 	msg := fmt.Sprintf("%d usages in %d files", total, len(files))
 	if note != "" {
@@ -580,15 +592,19 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		msg += fmt.Sprintf("; %d matched by name only (no import, qualified name or known type links them; it may be another symbol of that name), marked by name", guessed)
 	}
 	if found > 0 {
-		msg += fmt.Sprintf("; %d confirmed by an import, a qualified name or the receiver's type", found)
+		if sym.Owner != "" && slices.Contains([]string{"method", "function"}, string(sym.Kind)) {
+			msg += fmt.Sprintf("; %d confirmed by the type of the receiver: %s or a class that inherits this method", found, classRef(ownerQN(sym)))
+		} else {
+			msg += fmt.Sprintf("; %d confirmed by an import or a qualified name", found)
+		}
 	}
 	if n := len(links.wrong); n > 0 {
 		msg += fmt.Sprintf("; %d more calls of that name are left out: in the source the receiver has another type", n)
 	}
 	if ambiguous > 0 {
 		msg += fmt.Sprintf("; not in this list: %s, see data.unresolved", openCalls(sym, ambiguous))
-		if ambiguous > maxOpen {
-			msg += fmt.Sprintf(" (the first %d)", maxOpen)
+		if ambiguous > openShown {
+			msg += fmt.Sprintf(" (the first %d, code before tests)", openShown)
 		}
 		n := 0
 		for _, p := range open {

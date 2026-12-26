@@ -57,19 +57,29 @@ func usageRows(root string, files []FileUsages) any {
 		out[i].FilePath = relPath(root, f.FilePath)
 		for _, u := range f.Usages {
 			out[i].Usages = append(out[i].Usages, row(strings.TrimSuffix(fmt.Sprintf("%d %s: %s", u.Line, u.ref, u.Text), ": "),
-				when(u.Kind != string(parser.RelCall), u.Kind), prefixed("on ", u.On), prefixed("via ", classRef(u.Via)), when(u.ByName, "by name")))
+				when(u.Kind != string(parser.RelCall), u.Kind), prefixed("on ", u.On), prefixed("via ", classRef(u.Via)), when(u.Via == "" && u.On == "", prefixed("a ", u.typ)), when(u.ByName, "by name")))
 		}
 	}
 	return out
+}
+
+type openLines struct {
+	FilePath string   `json:"file_path"`
+	Calls    []string `json:"calls"`
 }
 
 func openRows(root string, open []OpenCall) any {
 	if fullRows {
 		return open
 	}
-	out := make([]string, len(open))
-	for i, o := range open {
-		out[i] = row(strings.TrimSuffix(fmt.Sprintf("%s:%d %s: %s", relPath(root, o.FilePath), o.Line, o.ref, o.Text), ": "), when(o.Likely, "likely"))
+	var out []*openLines
+	at := map[string]*openLines{}
+	for _, o := range open {
+		if at[o.FilePath] == nil {
+			at[o.FilePath] = &openLines{FilePath: relPath(root, o.FilePath)}
+			out = append(out, at[o.FilePath])
+		}
+		at[o.FilePath].Calls = append(at[o.FilePath].Calls, row(strings.TrimSuffix(fmt.Sprintf("%d %s: %s", o.Line, o.ref, o.Text), ": "), when(o.Likely, "likely"), prefixed("a ", o.typ)))
 	}
 	return out
 }

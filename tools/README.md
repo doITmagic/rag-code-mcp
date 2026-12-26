@@ -378,14 +378,13 @@ of each.
 
 | Field | Content |
 |---|---|
-| `symbol` | the symbol the query resolved to, with `name` as in `rag_search` |
+| `symbol` | the symbol the query resolved to: name, qualified name, kind, path from the workspace root, lines |
 | `files` | `[{file_path, usages}]`, test files last; `usages` holds one line per usage, see [below](#one-line-per-usage) |
-| `total` | number of usages; one caller can have several |
-| `by_name` | how many of them were matched by name only |
-| `ambiguous_by_name` | relations that name the symbol but could not be tied to one symbol, so they are not in `files` |
-| `unresolved` | the first 20 of those, one line each with the file in front |
+| `unresolved` | `[{file_path, calls}]`: calls of that name that could not be tied to one symbol, so they are not in `files`. Up to 100, one line each; those in tests only within the first 20 |
 | `text_only` | source lines that may use the symbol and are not known to the index, see [Text check](#text-check) |
-| `truncated` | `true` when there are, or may be, more callers than listed |
+
+The counts are in the message: how many usages there are, how many are confirmed or
+matched by name only, how many calls are open, and whether something was cut.
 
 #### One line per usage
 
@@ -405,6 +404,7 @@ its module, because the file already tells that. The marks are:
 | `by name` | linked by the name only, a guess to check |
 | `via X` | a call through the interface or base class X |
 | `on X` | a call on X, a class that overrides the method |
+| `a X` | the receiver is an X: a subclass that inherits the method, or a base class whose object may be of the asked class |
 | `likely` | in `unresolved` only: the receiver is named like the class |
 
 Until v2.1.1 every usage was an object with up to ten fields. The lines take about
@@ -487,7 +487,7 @@ Some symbols get special treatment:
   one. Tags in `.vue` files with no import, as with Nuxt auto-imports, are
   added and marked `by name`.
 - An `onclick="f()"` whose name several JavaScript browser globals share is
-  counted in `ambiguous_by_name` of each and listed in `unresolved`.
+  counted as open for each and listed in `unresolved`.
 
 #### Receiver types
 
@@ -517,7 +517,7 @@ Each call then has one of three outcomes:
   through an interface also has `via` and is counted there instead, because the
   object may be another implementation.
 - The type is another one: the call is left out and not counted.
-- The type is not known: the call is counted in `ambiguous_by_name` and may be in
+- The type is not known, or is only a base class: the call is listed in
   `unresolved`. Check these. Calls on a variable or field named like the class come
   first with the mark `likely`: `order.save()` for `Order.save`, unless another class
   called `Order` has a `save` too. Then come files that name the owner, then files

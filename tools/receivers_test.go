@@ -1172,10 +1172,10 @@ func TestUnresolvedListIsShortAndRanked(t *testing.T) {
 	}
 	data(t, r, &out)
 	assert.Equal(t, 31, out.Ambiguous)
-	require.Len(t, out.Unresolved, maxOpen)
+	require.Len(t, out.Unresolved, 31, "all of them, or an agent looks the rest up")
 	assert.Equal(t, "zz.near.near", out.Unresolved[0].Caller)
 	assert.Contains(t, r.Message, "not in this list: 31 other calls")
-	assert.Contains(t, r.Message, "see data.unresolved (the first 20)")
+	assert.Contains(t, r.Message, "see data.unresolved")
 
 	b, err := json.Marshal(v.hierarchy(t, "shop.models.Order.save"))
 	require.NoError(t, err)
@@ -1293,7 +1293,7 @@ func TestAnswerSaysWhatIsConfirmed(t *testing.T) {
 		"shop/views.py":    "from shop.models import Item, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(x):\n    x.save()\n",
 	})
 	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
-	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed by an import, a qualified name or the receiver's type")
+	assert.Contains(t, r.Message, "1 usages in 1 files; 1 confirmed by the type of the receiver: Order or a class that inherits this method")
 	assert.Contains(t, r.Message, `; not in this list: 1 other calls named "save" whose receiver type is unknown or only a base class, see data.unresolved`)
 	assert.Contains(t, r.Message, "direct callers only: rag_call_hierarchy follows the chain above them")
 	assert.NotContains(t, fmt.Sprint(r.Data), "inferred")

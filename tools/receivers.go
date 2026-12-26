@@ -29,7 +29,8 @@ import (
 const (
 	maxPending   = 3000    // unresolved relations looked at per symbol
 	maxNamed     = 12000   // of those read to choose them from, code before tests
-	maxOpen      = 20      // of those left open, how many an answer lists
+	maxOpenCode  = 100     // of those left open, how many an answer lists: an agent looks up what is left out
+	maxOpen      = 20      // calls in tests are listed only within the first so many
 	maxTypeSteps = 24      // declarations followed for one receiver
 	maxHeld      = 1 << 20 // source bytes whose trees are kept: a tree takes about 100 times its source
 )
@@ -43,6 +44,7 @@ type pending struct {
 	on     string // a call on this class, as Usage.On
 	linked bool   // the index tied it to the asked symbol by its name alone
 	at     int    // linked: index of rel in caller.Relations
+	typ    string // the class of the receiver, "" when it is not known or the asked one
 	likely bool   // the receiver is named like the asked symbol's class: order.save()
 }
 
@@ -97,6 +99,7 @@ type linkKey struct {
 type verdicts struct {
 	yes   map[linkKey]string // the via of a confirmed call, "" for a direct one
 	wrong map[linkKey]bool
+	typ   map[linkKey]string // pending.typ of the others
 }
 
 // check runs classify on the calls the index tied by name and on ps, and
@@ -104,21 +107,23 @@ type verdicts struct {
 func (r *receivers) check(sym *parser.Symbol, callers []parser.Symbol, ps []pending) (kept []parser.Symbol, v verdicts, yes, open []pending) {
 	links := nameLinks(sym, callers)
 	y, o := r.classify(sym, append(slices.Clone(ps), links...))
-	v = verdicts{yes: map[linkKey]string{}, wrong: map[linkKey]bool{}}
+	v = verdicts{yes: map[linkKey]string{}, wrong: map[linkKey]bool{}, typ: map[linkKey]string{}}
 	for _, p := range links {
 		v.wrong[linkKey{p.caller.ID, p.at}] = true
 	}
 	for _, p := range y {
 		if k := (linkKey{p.caller.ID, p.at}); p.linked {
 			delete(v.wrong, k)
-			v.yes[k] = p.via
+			v.yes[k], v.typ[k] = p.via, p.typ
 		} else {
 			yes = append(yes, p)
 		}
 	}
 	for _, p := range o {
 		if p.linked {
-			delete(v.wrong, linkKey{p.caller.ID, p.at})
+			k := linkKey{p.caller.ID, p.at}
+			delete(v.wrong, k)
+			v.typ[k] = p.typ
 		} else {
 			open = append(open, p)
 		}
@@ -507,8 +512,9 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 // plainName is a name without case and underscores: Order, order and _order are one.
 func plainName(s string) string { return strings.ToLower(strings.ReplaceAll(s, "_", "")) }
 
-// nearest lists up to maxOpen of the calls left open: the likely ones, those in
-// files that name the owner's type, then its package, each with tests last.
+// nearest lists up to maxOpenCode of the calls left open, those in tests only
+// within the first maxOpen: the likely ones, those in files that name the
+// owner's type, then its package, each with tests last.
 func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 	owner, pkg := shortName(sym.Owner), shortName(sym.Module)
 	rank := map[string]int{}
@@ -543,8 +549,14 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 		return cmp.Or(cmp.Compare(rank[a.caller.FilePath], rank[b.caller.FilePath]), cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.rel.Line, b.rel.Line))
 	})
 	var out []OpenCall
-	for _, p := range open[:min(len(open), maxOpen)] {
-		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely, plainRef(&p.caller)})
+	for _, p := range open {
+		if len(out) >= maxOpenCode {
+			break
+		}
+		if len(out) >= maxOpen && isTestFile(p.caller.FilePath) {
+			continue
+		}
+		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely, plainRef(&p.caller), p.typ})
 	}
 	return out
 }
@@ -624,6 +636,9 @@ func (q *question) answer(p *pending) (v string) {
 	p.likely = q.plain != "" && plainName(name) == q.plain
 	q.steps = 0
 	t := q.eval(u, recv)
+	if len(t.cls) > 0 && t.qn != q.owner {
+		p.typ = classRef(t.qn)
+	}
 	v = q.careful(t, p)
 	if v == "yes" {
 		on := p.on

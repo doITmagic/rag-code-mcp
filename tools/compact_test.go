@@ -28,7 +28,10 @@ func TestUsagesAreOneLineEach(t *testing.T) {
 			FilePath string `json:"file_path"`
 			Usages   []string
 		}
-		Unresolved []string
+		Unresolved []struct {
+			FilePath string `json:"file_path"`
+			Calls    []string
+		}
 	}
 	data(t, r, &out)
 	got := map[string][]string{}
@@ -39,7 +42,34 @@ func TestUsagesAreOneLineEach(t *testing.T) {
 		"src/MailTask.ts": {"3 MailTask.run: run() {} [overrides]"},
 		"src/use.ts":      {"5 Queue.add: add(t: Task) { t.run(); }", "6 Queue.mail: mail(m: MailTask) { m.run(); } [on MailTask]"},
 	}, got, r.Message)
-	assert.Equal(t, []string{"src/use.ts:8 Queue.task: task(task) { task.run(); } [likely]", "src/use.ts:7 Queue.any: any(x) { x.run(); }"}, out.Unresolved)
+	require.Len(t, out.Unresolved, 1)
+	assert.Equal(t, "src/use.ts", out.Unresolved[0].FilePath)
+	assert.Equal(t, []string{"8 Queue.task: task(task) { task.run(); } [likely]", "7 Queue.any: any(x) { x.run(); }"}, out.Unresolved[0].Calls)
+	assert.Contains(t, r.Message, "1 confirmed by the type of the receiver: Task or a class")
+	for _, unused := range []string{"by_name", "ambiguous_by_name", "total", "truncated"} {
+		assert.NotContains(t, r.Data, unused)
+	}
+	assert.NotContains(t, r.Data.(map[string]any)["symbol"], "id")
+}
+
+// The class of the receiver is in the row where the source shows it and it is
+// another than the asked one: an agent opened the file to see it.
+func TestRowsNameTheReceiversClass(t *testing.T) {
+	v := newEnv(t, false, nil)
+	defer func(old bool) { fullRows = old }(fullRows)
+	fullRows = false
+	v.addFiles(t, map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "class Base:\n    def total(self):\n        pass\n\n\nclass Order(Base):\n    def save(self):\n        pass\n\n\nclass Gift(Order):\n    pass\n",
+		"shop/views.py": "from shop.models import Base, Gift, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(g: Gift):\n    g.save()\n\n\n" +
+			"def three(b: Base):\n    b.save()\n",
+	})
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Order.save"})
+	b, err := json.Marshal(r.Data)
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"5 one: o.save()"`)
+	assert.Contains(t, string(b), `"9 two: g.save() [a Gift]"`)
+	assert.Contains(t, string(b), `"13 three: b.save() [a Base, by name]"`)
 }
 
 // Every request of an agent carries the tool definitions, eight or so per

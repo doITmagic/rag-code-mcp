@@ -228,7 +228,7 @@ func TestOpenCallsOnAVariableNamedLikeTheClass(t *testing.T) {
 		return r, out.Unresolved
 	}
 	r, open := ask("shop.models.OrderLine.save")
-	require.Len(t, open, maxOpen)
+	require.Len(t, open, 35)
 	var likely []string
 	for _, c := range open[:3] {
 		if c.Likely {
@@ -244,4 +244,24 @@ func TestOpenCallsOnAVariableNamedLikeTheClass(t *testing.T) {
 		assert.False(t, c.Likely, "two classes are called Tag: %s", c.Caller)
 	}
 	assert.NotContains(t, r.Message, "likely")
+}
+
+// Calls in tests fill at most the first 20 rows, also the likely ones, which
+// come before code.
+func TestOpenCallsInTestsLeaveRoomForCode(t *testing.T) {
+	v := newEnv(t, false, nil)
+	files := map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py":   "class Order:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n",
+		"shop/views.py":    "def one(x):\n    x.save()\n",
+	}
+	for i := range 25 {
+		files[fmt.Sprintf("tests/test_m%02d.py", i)] = "def test_it(order):\n    order.save()\n"
+	}
+	v.addFiles(t, files)
+	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "shop.models.Order.save"})
+	var out struct{ Unresolved []OpenCall }
+	data(t, r, &out)
+	require.Len(t, out.Unresolved, maxOpen+1)
+	assert.Equal(t, "shop.views.one", out.Unresolved[maxOpen].Caller)
 }

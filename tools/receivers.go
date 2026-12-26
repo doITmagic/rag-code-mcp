@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/doITmagic/rag-code-mcp/v2/engine"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
@@ -40,6 +41,7 @@ type pending struct {
 	via    string // a call through this interface, as Usage.Via
 	linked bool   // the index tied it to the asked symbol by its name alone
 	at     int    // linked: index of rel in caller.Relations
+	likely bool   // the receiver is named like the asked symbol's class: order.save()
 }
 
 // nths gives for each relation of s its place among the calls of name on its line.
@@ -441,6 +443,7 @@ type question struct {
 	seen   map[string]string
 	sets   *goSets
 	heirs  []string // Go: the owner and the types embedding it
+	plain  string   // plainName of the owner, "" when another class of that name has the method too
 }
 
 // classify splits the unresolved relations of sym: calls whose receiver has the
@@ -459,6 +462,13 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	if sym.Owner != "" {
 		q.owner = ownerKey(sym)
 		q.supertypes()
+		q.plain = plainName(shortName(sym.Owner))
+		for _, m := range r.scroll("named "+sym.Language+" "+sym.Name, store.Filter{Language: sym.Language, Name: sym.Name}) {
+			if m.Owner != "" && ownerKey(&m) != q.owner && plainName(shortName(m.Owner)) == q.plain {
+				q.plain = ""
+				break
+			}
+		}
 	}
 	slices.SortStableFunc(ps, func(a, b pending) int { // the methods of a class together: they ask for the same fields
 		return cmp.Or(cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.caller.StartLine, b.caller.StartLine), cmp.Compare(a.caller.ID, b.caller.ID))
@@ -483,8 +493,11 @@ func (r *receivers) classify(sym *parser.Symbol, ps []pending) (yes, open []pend
 	return yes, open
 }
 
-// nearest lists up to maxOpen of the calls left open, those in files that name
-// the owner's type first, then its package, tests last.
+// plainName is a name without case and underscores: Order, order and _order are one.
+func plainName(s string) string { return strings.ToLower(strings.ReplaceAll(s, "_", "")) }
+
+// nearest lists up to maxOpen of the calls left open: the likely ones, those in
+// files that name the owner's type, then its package, each with tests last.
 func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 	owner, pkg := shortName(sym.Owner), shortName(sym.Module)
 	rank := map[string]int{}
@@ -510,11 +523,17 @@ func (r *receivers) nearest(sym *parser.Symbol, open []pending) []OpenCall {
 		}
 	}
 	slices.SortStableFunc(open, func(a, b pending) int {
+		if a.likely != b.likely {
+			if a.likely {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(rank[a.caller.FilePath], rank[b.caller.FilePath]), cmp.Compare(a.caller.FilePath, b.caller.FilePath), cmp.Compare(a.rel.Line, b.rel.Line))
 	})
 	var out []OpenCall
 	for _, p := range open[:min(len(open), maxOpen)] {
-		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line)})
+		out = append(out, OpenCall{p.caller.QualifiedName, p.caller.FilePath, p.rel.Line, lineText(readLines(r.w.Root, p.caller.FilePath), p.rel.Line), p.likely})
 	}
 	return out
 }
@@ -589,6 +608,9 @@ func (q *question) answer(p *pending) (v string) {
 		}
 		return "no" // a method is not called without a receiver
 	}
+	name := strings.TrimRight(u.text(recv), "()")
+	name = name[strings.LastIndexFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) })+1:]
+	p.likely = q.plain != "" && plainName(name) == q.plain
 	q.steps = 0
 	t := q.eval(u, recv)
 	v = q.careful(t, p)

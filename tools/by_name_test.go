@@ -201,3 +201,47 @@ func TestHierarchySaysTheDepthWasCut(t *testing.T) {
 	assert.NotContains(t, ask("f0", 4), "was cut")
 	assert.NotContains(t, ask("f5", 10), "was cut", "f7 is the last caller, two levels up")
 }
+
+// An open call on a variable named like the class comes first and is marked
+// likely, unless another class of that name has the method too.
+func TestOpenCallsOnAVariableNamedLikeTheClass(t *testing.T) {
+	v := newEnv(t, false, nil)
+	far := "def far(x):\n    x.save()\n"
+	files := map[string]string{
+		"shop/__init__.py": "",
+		"shop/models.py": "class OrderLine:\n    def save(self):\n        pass\n\n\nclass Item:\n    def save(self):\n        pass\n" +
+			"\n\nclass Tag:\n    def save(self):\n        pass\n",
+		"other/__init__.py": "",
+		"other/models.py":   "class Tag:\n    def save(self):\n        pass\n",
+		"aa/near.py":        "from shop.models import OrderLine\n\n\ndef near(o):\n    o.save()\n",
+		"zz/a.py":           "def one(order_line):\n    order_line.save()\n",
+		"zz/b.py":           "def two(ctx):\n    ctx.orderLine.save()\n\n\ndef three(ctx, tag):\n    ctx.order_lines.save()\n    tag.save()\n",
+	}
+	for i := range 30 {
+		files[fmt.Sprintf("far/m%02d.py", i)] = far
+	}
+	v.addFiles(t, files)
+	ask := func(symbol string) (Response, []OpenCall) {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct{ Unresolved []OpenCall }
+		data(t, r, &out)
+		return r, out.Unresolved
+	}
+	r, open := ask("shop.models.OrderLine.save")
+	require.Len(t, open, maxOpen)
+	var likely []string
+	for _, c := range open[:3] {
+		if c.Likely {
+			likely = append(likely, c.Caller)
+		}
+	}
+	assert.Equal(t, []string{"zz.a.one", "zz.b.two"}, likely)
+	assert.Equal(t, "aa.near.near", open[2].Caller, "then the order of before")
+	assert.Contains(t, r.Message, "2 of them are on a variable named like the class (marked likely, listed first)")
+
+	r, open = ask("shop.models.Tag.save")
+	for _, c := range open {
+		assert.False(t, c.Likely, "two classes are called Tag: %s", c.Caller)
+	}
+	assert.NotContains(t, r.Message, "likely")
+}

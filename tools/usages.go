@@ -330,6 +330,7 @@ type OpenCall struct {
 	FilePath string `json:"file_path"`
 	Line     int    `json:"line"`
 	Text     string `json:"text,omitempty"`
+	Likely   bool   `json:"likely,omitempty"` // the receiver is named like the symbol's class
 }
 
 // FileUsages groups the usages of one file.
@@ -491,6 +492,15 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		msg += fmt.Sprintf("; not in this list: %s, see data.unresolved", openCalls(sym, ambiguous))
 		if ambiguous > maxOpen {
 			msg += fmt.Sprintf(" (the first %d)", maxOpen)
+		}
+		n := 0
+		for _, p := range open {
+			if p.likely {
+				n++
+			}
+		}
+		if n > 0 {
+			msg += fmt.Sprintf("; %d of them are on a variable named like the class (marked likely, listed first)", n)
 		}
 	}
 	if many {

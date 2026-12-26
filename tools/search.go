@@ -37,7 +37,7 @@ const (
 
 // SearchInput is the input of rag_search.
 type SearchInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	Query         string   `json:"query" jsonschema:"A name, a piece of code or a description."`
 	Limit         int      `json:"limit,omitempty" jsonschema:"Maximum results, default 10, at most 100."`
 	FilePath      string   `json:"file_path,omitempty" jsonschema:"File being edited; results near it rank higher."`

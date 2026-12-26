@@ -368,7 +368,7 @@ func byName(ctx context.Context, w *engine.Workspace, f store.Filter, query stri
 
 // UsagesInput is the input of rag_find_usages.
 type UsagesInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	Symbol        string `json:"symbol" jsonschema:"Name, qualified name (User.find, App\\Models\\User::find) or a candidate id from an ambiguous answer."`
 	FilePath      string `json:"file_path,omitempty" jsonschema:"File that defines the symbol, when several share the name."`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum referencing symbols, default 100."`
@@ -1408,7 +1408,7 @@ func lineText(lines []string, n int) string {
 
 // HierarchyInput is the input of rag_call_hierarchy.
 type HierarchyInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	Symbol        string `json:"symbol" jsonschema:"As in rag_find_usages."`
 	Direction     string `json:"direction,omitempty" jsonschema:"incoming (callers), outgoing (callees) or both; default incoming."`
 	Depth         int    `json:"depth,omitempty" jsonschema:"Levels to expand, default 2, max 4."`

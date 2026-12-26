@@ -44,7 +44,7 @@
     },
     {
       "name": "rag_index_workspace",
-      "description": "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the collection and re-embeds everything."
+      "description": "Index the workspace: queues a run and returns at once. mode=incremental re-indexes changed files; mode=recreate drops the index and embeds everything again, a complete one only with force=true."
     },
     {
       "name": "rag_server_info",

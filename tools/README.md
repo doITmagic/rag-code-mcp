@@ -867,11 +867,18 @@ Queues an index run and returns `indexing` at once.
 
 | Input | Type | Description |
 |---|---|---|
-| `mode` | string | `incremental` (default) indexes only what changed, `recreate` drops the index and embeds everything again |
+| `mode` | string | `incremental` (default) indexes only what changed, `recreate` drops the index and embeds everything again; a complete index is kept without `force` |
+| `force` | bool | with `recreate`: drop a complete index too; only when the user asked for a rebuild from scratch |
 | `confirm` | bool | accept a root the engine is unsure about; only after the user chose exactly this directory |
 
 In the [engine's queue](../engine/README.md#job-queue) an `incremental` request is
 a full run.
+
+`recreate` on a complete index runs as `incremental`, and the message says so: a model
+called it unasked and lost an index that takes hours to build on a large project
+(2026-12-26). An index is complete when its last run got through, also while an update
+of it is running. With `force` it is dropped anyway. An index whose first run is still
+going, failed or was interrupted is dropped without `force`.
 
 The tool does not wait for the embedder, which on first use has to download its
 runtime and model. If the embedder cannot start, the queued run fails, and the

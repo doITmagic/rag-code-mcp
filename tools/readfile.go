@@ -26,7 +26,7 @@ const (
 
 // ReadInput is the input of rag_read_file_context.
 type ReadInput struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	FilePath      string `json:"file_path" jsonschema:"File to read, absolute or relative to the root."`
 	Symbol        string `json:"symbol,omitempty" jsonschema:"Only this symbol, with its relations."`
 	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line, from 1."`

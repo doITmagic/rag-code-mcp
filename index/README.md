@@ -147,7 +147,7 @@ every workspace, because a state with an older `Format` is indexed from scratch.
 Without a bump, an improved parser reaches only the files that change and those
 that failed, which every run tries again. A file that an older parser read in
 part counts as indexed and keeps its missing symbols until it changes or the
-index is recreated (`rag_index_workspace` with `mode: "recreate"`).
+index is recreated (`rag_index_workspace` with `mode: "recreate"` and `force: true`).
 
 A state with a higher `Format` is refused with `ErrNewerFormat`. This happens
 when an old server keeps running after an update. If it rebuilt the index in its

@@ -101,7 +101,7 @@ With `auto_update: false` in `config.yaml` nothing is installed on its own, and
 Files that did not change keep the symbols the older version found, except the
 JavaScript files of a monorepo, which are read once more. If a release note says
 that a language is read better, ask your assistant to index the project from
-scratch (`rag_index_workspace` with `mode: "recreate"`).
+scratch (`rag_index_workspace` with `mode: "recreate"` and `force: true`).
 
 ### Uninstall
 

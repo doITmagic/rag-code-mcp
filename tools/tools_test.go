@@ -1684,6 +1684,41 @@ func TestIndexWarningReachesAnswers(t *testing.T) {
 	assert.Equal(t, warn, got[0].Warning)
 }
 
+// A model asked for a recreate on its own and lost a complete index: one that
+// is complete is only updated, unless force says that the user wants it dropped.
+func TestRecreateKeepsACompleteIndex(t *testing.T) {
+	v := newEnvWith(t, &embed.Fake{}, true, func(c *config.Config) { c.AutoIndex = false })
+	w, err := v.e.Workspace(v.root)
+	require.NoError(t, err)
+	run := func(args map[string]any) (Response, string, bool) {
+		args["workspace_root"] = v.root
+		r, _ := v.call(t, "rag_index_workspace", args)
+		require.Equal(t, "indexing", r.Status, r.Message)
+		require.Eventually(t, func() bool {
+			s := w.Status()
+			return !s.Running && !s.Queued
+		}, 10*time.Second, 10*time.Millisecond)
+		return r, r.Data.(map[string]any)["mode"].(string), w.Status().Recreated
+	}
+	r, mode, recreated := run(map[string]any{"mode": "recreate"})
+	assert.Equal(t, "incremental", mode)
+	assert.False(t, recreated)
+	assert.Contains(t, r.Message, "the index is complete, so it is kept and only the files that changed are read again")
+	assert.Contains(t, r.Message, "force=true")
+
+	_, mode, recreated = run(map[string]any{"mode": "recreate", "force": true})
+	assert.Equal(t, "recreate", mode)
+	assert.True(t, recreated)
+
+	// An index whose last run did not get through has nothing to protect.
+	assert.True(t, complete(engine.Status{Status: index.Status{Phase: "done"}}))
+	assert.True(t, complete(engine.Status{Status: index.Status{Phase: "embedding", Complete: true}, Running: true}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "embedding"}, Running: true}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "failed"}}))
+	assert.False(t, complete(engine.Status{Status: index.Status{Phase: "interrupted", Complete: true}}))
+	assert.False(t, complete(engine.Status{}))
+}
+
 // A recreate drops the index, so what is there while it runs is a part of it,
 // also when the index before it was complete.
 func TestStatusDuringRecreateIsIndexing(t *testing.T) {

@@ -24,7 +24,7 @@ const (
 
 // ExportsInput is the input of rag_list_package_exports.
 type ExportsInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (it holds .git; without git, go.mod, package.json, ...), never a subdirectory."`
 	Package       string   `json:"package" jsonschema:"Full module path (github.com/x/y/pkg, App\\Models, app.models) or a short package name."`
 	Kinds         []string `json:"kinds,omitempty" jsonschema:"Only these symbol kinds."`
 }

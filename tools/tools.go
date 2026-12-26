@@ -85,7 +85,7 @@ func (t *tools) register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, also through other functions, up to depth 4."}, t.callHierarchy)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_list_package_exports", Description: "The exported symbols of a package or module, grouped by kind."}, t.listExports)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_read_file_context", Description: "Read a file of the workspace: a symbol with its relations, a line range, or the outline plus the first 120 lines."}, t.readFile)
-	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace; runs start on their own. mode=incremental reads the changed files; mode=recreate drops the index and builds it again, which can take hours."}, t.indexWorkspace)
+	mcp.AddTool(server, &mcp.Tool{Name: "rag_index_workspace", Description: "Index the workspace; runs start on their own. mode=incremental reads the changed files; mode=recreate builds a broken index again, which can take hours; a complete one only with force."}, t.indexWorkspace)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_server_info", Description: "Server version, state, updates, languages and known workspaces."}, t.serverInfo)
 }
 

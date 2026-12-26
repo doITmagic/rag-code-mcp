@@ -193,7 +193,7 @@ func (a *App) Run(w Wrapped) {
 			"shop/__init__.py": "",
 			"shop/models.py": `class Base:
     def refresh(self):
-        self.save()  # open
+        self.save()  # via
 
 
 class Order(Base):
@@ -1356,4 +1356,45 @@ func TestHierarchyPutsCodeBeforeTests(t *testing.T) {
 	assert.Empty(t, down.Outgoing.Callers)
 	assert.Equal(t, "m/a.zed", down.Outgoing.Callees[0].QualifiedName)
 	assert.Contains(t, r.Message, "outgoing: 1 direct callees")
+}
+
+// A base class calls a method that only its subclasses have (a hook): the call
+// runs theirs, so the chain goes on through it instead of ending without a word.
+func TestHooksOfABaseClass(t *testing.T) {
+	v := newEnv(t, false, nil)
+	v.addFiles(t, map[string]string{
+		"src/base.ts":      "export abstract class Mail {\n  protected before?(n: number): void;\n\n  send() {\n    this.before?.(1);\n  }\n}\n",
+		"src/news.ts":      "import { Mail } from './base';\nimport { lock } from './lock';\n\nexport class News extends Mail {\n  protected before(n: number) {\n    lock();\n  }\n}\n",
+		"src/lock.ts":      "export function lock() {}\n",
+		"shop/__init__.py": "",
+		"shop/base.py": "class Step:\n    def run(self):\n        self.handle()\n\n\nclass Pack(Step):\n    def handle(self):\n        pass\n\n\n" +
+			"class Ship(Step):\n    def handle(self):\n        pass\n",
+		"shop/lib.py": "from ext import View\n\n\nclass Page(View):\n    def show(self):\n        self.render()\n\n\nclass Home(Page):\n    def render(self):\n        pass\n\n\nclass Other:\n    def render(self):\n        pass\n",
+	})
+	usages := func(symbol string) (string, []Usage, []OpenCall) {
+		r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": symbol})
+		var out struct {
+			Files      []FileUsages
+			Unresolved []OpenCall
+		}
+		data(t, r, &out)
+		var all []Usage
+		for _, f := range out.Files {
+			all = append(all, f.Usages...)
+		}
+		return r.Message, all, out.Unresolved
+	}
+	for symbol, via := range map[string]string{"News.before": "src/base.Mail", "Pack.handle": "shop.base.Step", "Ship.handle": "shop.base.Step"} {
+		msg, got, open := usages(symbol)
+		if assert.Len(t, got, 1, "%s: %s", symbol, msg) {
+			assert.Equal(t, via, got[0].Via, symbol)
+		}
+		assert.Empty(t, open, symbol)
+	}
+	_, got, open := usages("Home.render")
+	assert.Empty(t, got, "the library's View may have a render of its own")
+	assert.Len(t, open, 1)
+
+	r, _ := v.call(t, "rag_call_hierarchy", map[string]any{"workspace_root": v.root, "symbol": "lock", "depth": 3})
+	assert.Contains(t, fmt.Sprint(r.Data), "src/base.Mail.send")
 }

@@ -60,16 +60,17 @@ func TestRowsNameTheReceiversClass(t *testing.T) {
 	fullRows = false
 	v.addFiles(t, map[string]string{
 		"shop/__init__.py": "",
-		"shop/models.py":   "class Base:\n    def total(self):\n        pass\n\n\nclass Order(Base):\n    def save(self):\n        pass\n\n\nclass Gift(Order):\n    pass\n",
-		"shop/views.py": "from shop.models import Base, Gift, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(g: Gift):\n    g.save()\n\n\n" +
-			"def three(b: Base):\n    b.save()\n",
+		"shop/models.py":   "from lib import Model\n\n\nclass Base(Model):\n    def total(self):\n        pass\n\n\nclass Order(Base):\n    def save(self):\n        pass\n\n\nclass Gift(Order):\n    pass\n",
+		"shop/views.py": "from lib import Model\nfrom shop.models import Base, Gift, Order\n\n\ndef one(o: Order):\n    o.save()\n\n\ndef two(g: Gift):\n    g.save()\n\n\n" +
+			"def three(b: Base):\n    b.save()\n\n\ndef four(m: Model):\n    m.save()\n",
 	})
 	r, _ := v.call(t, "rag_find_usages", map[string]any{"workspace_root": v.root, "symbol": "Order.save"})
 	b, err := json.Marshal(r.Data)
 	require.NoError(t, err)
-	assert.Contains(t, string(b), `"5 one: o.save()"`)
-	assert.Contains(t, string(b), `"9 two: g.save() [a Gift]"`)
-	assert.Contains(t, string(b), `"13 three: b.save() [a Base, by name]"`)
+	assert.Contains(t, string(b), `"6 one: o.save()"`)
+	assert.Contains(t, string(b), `"10 two: g.save() [a Gift]"`)
+	assert.Contains(t, string(b), `"14 three: b.save() [a Base, by name]"`)
+	assert.Contains(t, string(b), `"18 four: m.save() [a Model, by name]"`)
 }
 
 // Every request of an agent carries the tool definitions, eight or so per

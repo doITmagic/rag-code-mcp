@@ -636,7 +636,7 @@ func (q *question) answer(p *pending) (v string) {
 	p.likely = q.plain != "" && plainName(name) == q.plain
 	q.steps = 0
 	t := q.eval(u, recv)
-	if len(t.cls) > 0 && t.qn != q.owner {
+	if t.qn != "" && t.qn != q.owner && (t.kind == tObj || t.kind == tClass) {
 		p.typ = classRef(t.qn)
 	}
 	v = q.careful(t, p)
@@ -865,6 +865,8 @@ func (q *question) compare(t typ) string {
 			return "yes" // has the member unchanged, also when it has subclasses itself and so is in up
 		case q.ifaces[t.qn] && lang != "go", q.up[t.qn] && len(t.cls) > 0 && t.cls[0].Kind == parser.KindInterface && lang != "go":
 			return "via " + t.cls[0].QualifiedName
+		case q.up[t.qn] && lang != "go" && len(t.cls) > 0 && q.hook(t):
+			return "via " + t.cls[0].QualifiedName
 		case q.up[t.qn], len(t.cls) == 0 && loose[t.qn]:
 			return "open" // a base class or io.Closer: the object may be the asked one
 		}
@@ -911,6 +913,13 @@ func (q *question) compare(t typ) string {
 		return "open" // nothing shows where the member comes from
 	}
 	return "no"
+}
+
+// hook: neither the class nor those above it, all known, declare the asked
+// member, so a call of it on their object runs a subclass's.
+func (q *question) hook(t typ) bool {
+	m, outside := q.memberUp(t, q.sym.Name)
+	return m == nil && len(outside) == 0
 }
 
 func protocol(qn string) bool { return qn == "typing.Protocol" || qn == "typing_extensions.Protocol" }

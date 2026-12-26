@@ -399,6 +399,15 @@ If several remain, the status is `ambiguous`. Each entry of `data.candidates` ha
 an `id` as `symbol`. That is the only way to choose between symbols that share a
 qualified name and a file, such as the routes of one path.
 
+A name `Class.method` that no symbol has may be a method the class inherits, in
+Python, JavaScript and PHP. If a class of the project above it declares the method,
+the answer is about that one, and the message says so. If the method can only come
+from a library, as `Order.save` of a Django model does, the calls are found by the
+type of the receiver (see [Receiver types](#receiver-types)), and the message says
+that the class does not declare it. In saleor, 7 of the 10 known callers of
+`TransactionItem.save` are found this way and 2 more are marked likely; before,
+the answer was that no such symbol exists (2026-12-26).
+
 Twins are symbols that share a qualified name and a file: overload
 signatures with their implementation, a getter and its setter, a merged
 declaration. `mergeTwins` keeps the widest one, which is normally the
@@ -505,8 +514,10 @@ Limits:
   library, and a type from it is another type unless it has the owner's name.
 - A generic class is read without its type arguments, except for the lists and
   maps of the language and its frameworks.
-- At most 3000 open relations of a name are looked at, and 24 declarations are
-  followed for one call.
+- At most 3000 open relations of a name are looked at, chosen from the first 12000
+  with those in tests last, and 24 declarations are followed for one call. A name as
+  common as `save` in saleor, with about 6300 calls, takes 1.4 to 2.4 seconds on two
+  cores.
 - The callers are parsed again for every question. 31 questions about 13 projects
   took 0.1 seconds in the middle and 1.5 at most, on two cores of an i9-14900K
   (2026-12-25). The slowest one reads a file of 362 KB. `rag_call_hierarchy` does it

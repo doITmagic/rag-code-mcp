@@ -28,6 +28,7 @@ import (
 
 const (
 	maxPending   = 3000    // unresolved relations looked at per symbol
+	maxNamed     = 12000   // of those read to choose them from, code before tests
 	maxOpen      = 20      // of those left open, how many an answer lists
 	maxTypeSteps = 24      // declarations followed for one receiver
 	maxHeld      = 1 << 20 // source bytes whose trees are kept: a tree takes about 100 times its source
@@ -406,7 +407,9 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 						continue
 					}
 					qn := rel.TargetQualifiedName
-					if rel.Resolution != parser.ResolutionAmbiguous || qn == sym.QualifiedName || lang == "html" && qn != "window."+sym.Name {
+					// A name no symbol has is left without a resolution; only a method of a library has it.
+					free := rel.Resolution == parser.ResolutionAmbiguous || rel.Resolution == "" && sym.Metadata[inheritedMark] != ""
+					if !free || qn == sym.QualifiedName || lang == "html" && qn != "window."+sym.Name {
 						continue
 					}
 					if _, ok := known[qn]; !ok && qn != "" && lang != "html" {
@@ -424,13 +427,18 @@ func unresolved(ctx context.Context, w *engine.Workspace, sym *parser.Symbol) (o
 			if len(hits) < store.MaxScroll {
 				break
 			}
-			if len(out) >= maxPending {
-				return out, true, nil
+			if len(out) >= maxNamed {
+				cut = true
+				break
 			}
 			f.AfterID = hits[len(hits)-1].Symbol.ID
 		}
 	}
-	return out, false, nil
+	if len(out) > maxPending {
+		slices.SortStableFunc(out, func(a, b pending) int { return testsLast(a.caller.FilePath, b.caller.FilePath) })
+		out, cut = out[:maxPending], true
+	}
+	return out, cut, nil
 }
 
 // question is one asked symbol: which types a call of it can be made on.
@@ -827,6 +835,8 @@ func (q *question) compare(t typ) string {
 		switch {
 		case t.qn == q.owner:
 			return "yes"
+		case lang != "go" && len(t.cls) > 0 && t.cls[0].Kind == parser.KindClass && slices.Contains(q.heirs, t.cls[0].QualifiedName):
+			return "yes" // has the member unchanged, also when it has subclasses itself and so is in up
 		case q.ifaces[t.qn] && lang != "go", q.up[t.qn] && len(t.cls) > 0 && t.cls[0].Kind == parser.KindInterface && lang != "go":
 			return "via " + t.cls[0].QualifiedName
 		case q.up[t.qn], len(t.cls) == 0 && loose[t.qn]:

@@ -76,6 +76,9 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 		return nil, "", res
 	}
 	if hits = live(w, hits); len(hits) == 0 {
+		if sym, note, res := inheritedMethod(ctx, w, query, in); sym != nil || res != nil {
+			return sym, note, res
+		}
 		data := map[string]any{}
 		msg := g.add(fmt.Sprintf("no indexed symbol named %q; try rag_search", query), data)
 		if len(data) == 0 {
@@ -181,6 +184,67 @@ func resolveSymbol(ctx context.Context, w *engine.Workspace, query, filePath str
 	s := hits[0].Symbol
 	return &s, note, nil
 }
+
+// inheritedMethod answers a query "Class.method" for a method the class does
+// not declare. One that a class of the project above it declares is that
+// symbol. One that can only come from a library's class (Order.save of a
+// Django model) is no symbol: it is made up here, for the class, and its calls
+// are found by the type of their receiver. nil when there is no such class, no
+// library above it, or no call of that name.
+// shortcut: Python, JavaScript and PHP, the languages with declared bases.
+func inheritedMethod(ctx context.Context, w *engine.Workspace, query string, in store.Filter) (*parser.Symbol, string, *mcp.CallToolResult) {
+	q := parser.Normalize(query)
+	dot := strings.LastIndex(q, ".")
+	if dot < 1 || dot == len(q)-1 || strings.Contains(q, "/") {
+		return nil, "", nil
+	}
+	name := query[strings.LastIndex(query, q[dot+1:]):]
+	in.Kinds = []parser.Kind{parser.KindClass}
+	classes, err := byName(ctx, w, in, q[:dot], candidateLimit)
+	if err != nil {
+		return nil, "", nil // the caller's own lookup reports a failing store
+	}
+	r := newReceivers(ctx, w)
+	var found []parser.Symbol
+	note := ""
+	for _, h := range mergeTwins(live(w, classes), func(h *store.Hit) *parser.Symbol { return &h.Symbol }) {
+		c := h.Symbol
+		if !slices.Contains([]string{"python", "javascript", "php"}, c.Language) {
+			continue
+		}
+		m, outside := r.memberUp(typ{kind: tObj, qn: classKey(&c), cls: []parser.Symbol{c}}, name)
+		if m != nil {
+			found = append(found, *m)
+			note = fmt.Sprintf("%s inherits %s from %s: these are the calls of that one, also on other classes that inherit it", c.Name, name, ownerQN(m))
+			continue
+		}
+		if len(outside) == 0 || len(r.scroll("calls "+c.Language+" "+name, store.Filter{Language: c.Language, TargetNames: []string{name}})) == 0 {
+			continue
+		}
+		slices.Sort(outside)
+		outside = slices.Compact(outside)
+		found = append(found, parser.Symbol{ID: "inherited " + c.ID + " " + name, Name: name, QualifiedName: c.QualifiedName + "." + name, Kind: parser.KindMethod, Module: c.Module,
+			Owner: strings.TrimPrefix(c.Owner+"."+c.Name, "."), Language: c.Language, FilePath: c.FilePath, StartLine: c.StartLine, EndLine: c.StartLine, Metadata: map[string]string{inheritedMark: "true"}})
+		note = fmt.Sprintf("%s declares no %s of its own: it gets it from %s, outside the project, or does not have it; the calls are found by the receiver's type", c.Name, name, strings.Join(outside, ", "))
+	}
+	found = mergeTwins(found, func(s *parser.Symbol) *parser.Symbol { return s })
+	switch len(found) {
+	case 0:
+		return nil, "", nil
+	case 1:
+		return &found[0], note, nil
+	}
+	cands := make([]Candidate, len(found))
+	for i, s := range found {
+		cands[i] = toCandidate(s)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].QualifiedName < cands[j].QualifiedName })
+	res, _, _ := reply("ambiguous", fmt.Sprintf("%d classes named so inherit %s: pass one of the qualified names, or the class's file_path", len(cands), name), map[string]any{"candidates": cands}, w)
+	return nil, "", res
+}
+
+// inheritedMark is the metadata key of a symbol made by inheritedMethod.
+const inheritedMark = "inherited"
 
 // twinKey groups twins: overload signatures, a get/set pair or a merged
 // declaration share a qualified name and a file. Doc chunks (two sections
@@ -504,7 +568,7 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		}
 	}
 	if many {
-		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest was not looked at: grep the name", maxPending)
+		msg += fmt.Sprintf("; more than %d relations of that name are unresolved, the rest, tests first, was not looked at: grep the name", maxPending)
 	}
 	if total > 0 && (sym.Kind == parser.KindFunction || sym.Kind == parser.KindMethod) {
 		msg += "; direct callers only: rag_call_hierarchy follows the chain above them"

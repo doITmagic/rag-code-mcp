@@ -182,9 +182,12 @@ time limit, so a slow disk only makes it slower. Expect that on
 flowchart TD
     A[workspace_root argument] -->|non-empty| V[engine.Workspace validates]
     A -->|empty, client declared roots| R[ask the client: roots/list]
-    A -->|empty, no roots capability| E1
+    A -->|empty, no roots capability| S
     R -->|exactly one file:// root| V
-    R -->|error, zero or several roots| E1[tool error: workspace_root is missing]
+    R -->|error, zero or several roots| S
+    S{projects this session asked about}
+    S -->|one| V
+    S -->|none or several| E1[tool error: workspace_root is missing]
     R -->|not file://| E2[tool error: client root is not a file:// URI]
     R -->|file://host/..., not Windows| E4[tool error: client root is on another host]
     V -->|ok| W[Workspace: real path, collection]
@@ -195,6 +198,15 @@ An empty `workspace_root` falls back to the client's own roots, but only when
 the client lists exactly one. The client is not asked unless it declared the
 `roots` capability: one that did not declare it may never reply, and the call
 would hang.
+
+Without a client root the call is about the project of the session's earlier
+calls, when there is only one. The message of the answer then starts with the root
+that was used and asks the model to check it. With several projects the error
+lists them. `rag_index_workspace` never takes a root this way, and neither does the
+HTTP mode, where every request is a session of its own.
+
+The tool list says that `workspace_root` is required, because models leave out what
+is optional. The server still takes a call without it (`rootMiddleware`).
 
 A `file://` URI with a host other than `localhost` is a UNC path on Windows
 (`file://wsl.localhost/Ubuntu/x` is `\\wsl.localhost\Ubuntu\x`). On other
@@ -387,6 +399,14 @@ no import, qualified name or known type to confirm it. `x.Close()` on an unknown
 `x` is the typical case. Another is `User::save()` when `User` has no such method
 and one other class does. Check these before relying on them.
 
+Calls of a method that were linked this way are checked first as in [Receiver
+types](#receiver-types). A call on the method's own type is marked `type_checked`,
+and one on another type is left out, with their number in the message: `ids.push(x)`
+on a list is not the `push` of the project's only class that has one. It stays
+`by_name` when the type is unknown, or comes from a library and may be an interface
+that the class implements. In Go a pointer to a library type is no interface, so
+that call is left out.
+
 Some symbols get special treatment:
 
 - Reads of constants and variables are not tracked, and the message says so
@@ -564,12 +584,14 @@ The symbol is resolved [as above](#which-symbol-is-meant), with the same `ok`
 and `ambiguous` answers.
 
 Incoming uses the reference lookup of `rag_find_usages` at every level, with
-`via`, `by_name`, `type_checked` and the Vue rules. When calls of the root's name stay
+`via`, `by_name`, `type_checked` and the Vue rules. A depth above 4 is cut, and the
+message says so when there are symbols it did not follow. When calls of the root's name stay
 open, the message gives their number. It takes every kind of reference, so a
 subclass or an importer can appear next to real callers. The implementers of a Go
 interface are not included. Each node lists at most 50 callers.
 
-Outgoing follows only `call` relations that the index resolved. A call to a
+Outgoing follows only `call` relations that the index resolved, without the
+name-only ones whose receiver has another type. A call to a
 qualified name that several symbols share, such as build-tagged variants, lists
 all of them.
 

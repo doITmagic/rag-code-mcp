@@ -831,7 +831,10 @@ func TestToolSchemas(t *testing.T) {
 	}
 	assert.Len(t, names, 7)
 	assert.Contains(t, names["rag_find_usages"], `App\\Models`, "backslashes in the tag survive")
-	assert.Contains(t, names["rag_search"], `"required":["query"]`, "workspace_root is optional in the schema so the roots fallback can run")
+	for name, schema := range names { // a model leaves out what is optional; a call without it is still taken (resolveRoot)
+		assert.Equal(t, name != "rag_server_info", strings.Contains(schema, `"required":["workspace_root"`), "%s: %s", name, schema)
+	}
+	assert.Contains(t, names["rag_search"], `"required":["workspace_root","query"]`)
 }
 
 func TestHelpers(t *testing.T) {

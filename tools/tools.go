@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/doITmagic/rag-code-mcp/v2/internal/update"
 	"github.com/doITmagic/rag-code-mcp/v2/parser"
 	"github.com/doITmagic/rag-code-mcp/v2/store"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -60,6 +62,9 @@ type tools struct {
 	releases string // GitHub release URL of this version (update.Source); tests point it at a local server
 	http     *http.Client
 
+	rootsMu sync.Mutex
+	roots   map[*mcp.ServerSession][]string // the projects each session has asked about
+
 	refreshing atomic.Bool    // a background release check is running
 	bg         sync.WaitGroup // background work, for tests to wait on
 }
@@ -73,6 +78,7 @@ func Register(server *mcp.Server, e *engine.Engine, cfg config.Config, version s
 }
 
 func (t *tools) register(server *mcp.Server) {
+	server.AddReceivingMiddleware(rootMiddleware)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_search", Description: "Search the indexed code: exact match by (qualified) name when the query is an identifier, semantic search otherwise. Narrow it with language (e.g. go), path_prefix or kinds when other languages or folders crowd the results. Results carry file, lines, kind and score; compact when there are more than 4 unless full=true."}, t.search)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_find_usages", Description: "Every indexed reference to a symbol (calls, extends, implements, uses), grouped by file with the calling symbol and the call line. For an interface also the types that implement it, Go ones included. type_checked marks calls confirmed by the receiver's type in the source; data.unresolved lists other calls of that name, whose receiver type is unknown."}, t.findUsages)
 	mcp.AddTool(server, &mcp.Tool{Name: "rag_call_hierarchy", Description: "Callers (incoming) and callees (outgoing) of a function, level by level up to depth 4: the tool for chains, what reaches a function directly or through others."}, t.callHierarchy)
@@ -128,13 +134,19 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 	if update.Replaced() {
 		r.Message = strings.TrimPrefix(r.Message+"; "+update.RestartNote, "; ")
 	}
+	text, err := encode(r)
+	if err != nil {
+		return fail("cannot encode the response: " + err.Error())
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+}
+
+func encode(r any) (string, error) {
 	var b strings.Builder
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // an agent reads this: \u003c for every < costs 6 characters
-	if err := enc.Encode(r); err != nil {
-		return fail("cannot encode the response: " + err.Error())
-	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(b.String(), "\n")}}}, nil, nil
+	err := enc.Encode(r)
+	return strings.TrimSuffix(b.String(), "\n"), err
 }
 
 // fail is a tool error: one actionable sentence, IsError set.
@@ -173,41 +185,141 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 
 // ---- workspace resolution ----
 
-// resolveRoot returns the workspace for root; "" falls back to the client's
-// roots when it lists exactly one.
-func (t *tools) resolveRoot(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, error) {
-	if strings.TrimSpace(root) == "" {
-		missing := errors.New("workspace_root is missing: pass the absolute path of the project directory")
-		// A client that did not declare roots need not answer roots/list: asking would hang the call.
-		if p := req.Session.InitializeParams(); p == nil || p.Capabilities == nil || p.Capabilities.RootsV2 == nil {
-			return nil, missing
-		}
-		res, err := req.Session.ListRoots(ctx, nil)
-		if err != nil || len(res.Roots) != 1 {
-			n := 0
-			if res != nil {
-				n = len(res.Roots)
+type assumedKey struct{} // context key of the *string resolveRoot leaves the root in that it assumed
+
+// rootMiddleware lists workspace_root as required, since models leave out what
+// is optional, while a call without it still gets to resolveRoot. An answer
+// about a root that was assumed starts with that root.
+func rootMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		assumed := ""
+		res, err := next(context.WithValue(ctx, assumedKey{}, &assumed), method, req)
+		switch r := res.(type) {
+		case *mcp.ListToolsResult:
+			if r == nil {
+				break
 			}
-			slog.Debug("tools: no usable client root", "err", err, "roots", n)
-			return nil, missing
-		}
-		u, err := url.Parse(res.Roots[0].URI)
-		if err != nil || u.Scheme != "file" {
-			return nil, errors.New("the client root is not a file:// URI: pass workspace_root, the absolute path of the project directory")
-		}
-		root = u.Path
-		if h := u.Host; h != "" && !strings.EqualFold(h, "localhost") {
-			if runtime.GOOS != "windows" {
-				return nil, fmt.Errorf("the client root %s is on host %s, not a local path: pass workspace_root, the absolute path of the project directory on this machine", res.Roots[0].URI, h)
+			list := *r
+			list.Tools = slices.Clone(r.Tools)
+			for i, tl := range list.Tools {
+				if s, ok := tl.InputSchema.(*jsonschema.Schema); ok && s.Properties["workspace_root"] != nil {
+					tool, schema := *tl, *s // the server checks calls against its own copy
+					schema.Required = append([]string{"workspace_root"}, s.Required...)
+					tool.InputSchema, list.Tools[i] = &schema, &tool
+				}
 			}
-			root = "//" + h + root // file://wsl.localhost/Ubuntu/x is the UNC path \\wsl.localhost\Ubuntu\x
+			return &list, err
+		case *mcp.CallToolResult:
+			if assumed == "" || r == nil || len(r.Content) != 1 {
+				break
+			}
+			text, ok := r.Content[0].(*mcp.TextContent)
+			if !ok {
+				break
+			}
+			note := "workspace_root was missing: used " + assumed + ", the project of this session's earlier calls; check that it is the one you mean and pass it on every call"
+			var a struct {
+				Response
+				Data json.RawMessage `json:"data,omitempty"` // as it is
+			}
+			if r.IsError || json.Unmarshal([]byte(text.Text), &a) != nil {
+				text.Text = note + "; " + text.Text
+				break
+			}
+			a.Message = strings.TrimSuffix(note+"; "+a.Message, "; ")
+			if s, err := encode(a); err == nil {
+				text.Text = s
+			}
 		}
-		if runtime.GOOS == "windows" && len(root) > 2 && root[0] == '/' && root[2] == ':' {
-			root = root[1:] // file:///c:/x parses to /c:/x
-		}
-		root = filepath.FromSlash(root)
+		return res, err
 	}
-	return t.e.Workspace(root)
+}
+
+// resolveRoot returns the workspace for root; "" falls back to the client's
+// roots when it lists exactly one, then to the only project the session has
+// asked about.
+func (t *tools) resolveRoot(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, error) {
+	if strings.TrimSpace(root) != "" {
+		w, err := t.e.Workspace(root)
+		if err == nil {
+			t.remember(req, w.Root)
+		}
+		return w, err
+	}
+	w, err := t.clientRoot(ctx, req)
+	if !errors.Is(err, errNoRoot) || req.Params.Name == "rag_index_workspace" { // what changes an index names its project
+		return w, err
+	}
+	t.rootsMu.Lock()
+	known := slices.Clone(t.roots[req.Session])
+	t.rootsMu.Unlock()
+	switch len(known) {
+	case 0:
+		return nil, err
+	case 1:
+		if w, err = t.e.Workspace(known[0]); err == nil {
+			if assumed, ok := ctx.Value(assumedKey{}).(*string); ok {
+				*assumed = w.Root
+			}
+		}
+		return w, err
+	}
+	return nil, fmt.Errorf("%w; this session asked about several: %s", errNoRoot, strings.Join(known, ", "))
+}
+
+// remember notes that the session of req asked about root. Over HTTP every
+// request is a session of its own: there is nothing to remember.
+func (t *tools) remember(req *mcp.CallToolRequest, root string) {
+	if req.Extra != nil && req.Extra.Header != nil {
+		return
+	}
+	t.rootsMu.Lock()
+	defer t.rootsMu.Unlock()
+	if !slices.Contains(t.roots[req.Session], root) {
+		if t.roots == nil {
+			t.roots = map[*mcp.ServerSession][]string{}
+		}
+		t.roots[req.Session] = append(t.roots[req.Session], root)
+	}
+}
+
+var errNoRoot = errors.New("workspace_root is missing: pass the absolute path of the project directory")
+
+// clientRoot is the workspace of the one root the client lists; errNoRoot when
+// it lists none or several.
+func (t *tools) clientRoot(ctx context.Context, req *mcp.CallToolRequest) (*engine.Workspace, error) {
+	// A client that did not declare roots need not answer roots/list: asking would hang the call.
+	if p := req.Session.InitializeParams(); p == nil || p.Capabilities == nil || p.Capabilities.RootsV2 == nil {
+		return nil, errNoRoot
+	}
+	res, err := req.Session.ListRoots(ctx, nil)
+	if err != nil || len(res.Roots) != 1 {
+		n := 0
+		if res != nil {
+			n = len(res.Roots)
+		}
+		slog.Debug("tools: no usable client root", "err", err, "roots", n)
+		return nil, errNoRoot
+	}
+	u, err := url.Parse(res.Roots[0].URI)
+	if err != nil || u.Scheme != "file" {
+		return nil, errors.New("the client root is not a file:// URI: pass workspace_root, the absolute path of the project directory")
+	}
+	root := u.Path
+	if h := u.Host; h != "" && !strings.EqualFold(h, "localhost") {
+		if runtime.GOOS != "windows" {
+			return nil, fmt.Errorf("the client root %s is on host %s, not a local path: pass workspace_root, the absolute path of the project directory on this machine", res.Roots[0].URI, h)
+		}
+		root = "//" + h + root // file://wsl.localhost/Ubuntu/x is the UNC path \\wsl.localhost\Ubuntu\x
+	}
+	if runtime.GOOS == "windows" && len(root) > 2 && root[0] == '/' && root[2] == ':' {
+		root = root[1:] // file:///c:/x parses to /c:/x
+	}
+	w, err := t.e.Workspace(filepath.FromSlash(root))
+	if err == nil {
+		t.remember(req, w.Root)
+	}
+	return w, err
 }
 
 // resolve is the part of open that every tool shares: the workspace for root,

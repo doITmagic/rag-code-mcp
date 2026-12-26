@@ -360,9 +360,20 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	if err != nil {
 		return lookupErr(ctx, w, err)
 	}
+	ps, many, err := unresolved(ctx, w, sym)
+	if err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	r := newReceivers(ctx, w)
+	all := len(callers)
+	callers, links, inferred, open := r.check(sym, callers, ps)
+	if err := ctx.Err(); err != nil {
+		return lookupErr(ctx, w, err)
+	}
+	wrong := all - len(callers) // callers left out: they count for the limit
 	byFile := map[string]*FileUsages{}
 	lines := map[string][]string{}
-	total, guessed := 0, 0
+	total, guessed, viaCount, found := 0, 0, 0, 0
 	usage := func(c parser.Symbol, u Usage) {
 		g := byFile[c.FilePath]
 		if g == nil {
@@ -373,18 +384,28 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		u.Text = lineText(lines[c.FilePath], u.Line)
 		g.Usages = append(g.Usages, u)
 		total++
+		switch {
+		case u.Via != "":
+			viaCount++
+		case u.TypeChecked:
+			found++
+		}
+		if u.ByName {
+			guessed++
+		}
 	}
 	add := func(callers []parser.Symbol, sym *parser.Symbol, via string, match func(*parser.Symbol, parser.Relation) bool) {
 		for _, c := range callers {
-			for _, r := range c.Relations {
-				if !match(&c, r) {
+			for i, r := range c.Relations {
+				k := linkKey{c.ID, i}
+				if !match(&c, r) || links.wrong[k] {
 					continue
 				}
-				guess := !exactRel(r, sym.QualifiedName)
-				usage(c, Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: guess, Via: via})
-				if guess {
-					guessed++
+				u := Usage{Caller: c.QualifiedName, CallerName: shownName(c), Kind: string(r.Kind), Line: r.Line, CallerDef: c.StartLine, ByName: !exactRel(r, sym.QualifiedName), Via: via}
+				if v, ok := links.yes[k]; ok {
+					u.ByName, u.TypeChecked, u.Via = false, true, v
 				}
+				usage(c, u)
 			}
 		}
 	}
@@ -405,7 +426,6 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	tags, dropped = keepWithin(tags, seen, in.Limit)
 	cut = cut || dropped
 	add(tags, sym, "", func(_ *parser.Symbol, r parser.Relation) bool { return isTag(r) })
-	viaCount := total
 	for _, m := range viaMethods(ctx, w, sym) {
 		// at most len(seen) of them were counted already: in.Limit rows hold every new one that fits
 		vc, vcut, err := m.callers(ctx, w, in.Limit)
@@ -416,30 +436,14 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 		cut = cut || vcut || dropped
 		add(vc, &m.Symbol, ownerQN(&m.Symbol), m.match(w.Root))
 	}
-	viaCount = total - viaCount
-	ps, many, err := unresolved(ctx, w, sym)
-	if err != nil {
-		return lookupErr(ctx, w, err)
-	}
-	r := newReceivers(ctx, w)
-	inferred, open := r.classify(sym, ps)
-	if err := ctx.Err(); err != nil {
-		return lookupErr(ctx, w, err)
-	}
-	found := 0
 	for _, p := range inferred {
 		if _, dropped := keepWithin([]parser.Symbol{p.caller}, seen, in.Limit); dropped {
 			cut = true
 			continue
 		}
 		usage(p.caller, Usage{Caller: p.caller.QualifiedName, CallerName: shownName(p.caller), Kind: string(p.rel.Kind), Line: p.rel.Line, CallerDef: p.caller.StartLine, Via: p.via, TypeChecked: true})
-		if p.via != "" {
-			viaCount++
-		} else {
-			found++
-		}
 	}
-	n := len(seen)
+	n := min(len(seen)+wrong, max(len(seen), in.Limit))
 	files := make([]FileUsages, 0, len(byFile))
 	for _, g := range byFile {
 		sort.Slice(g.Usages, func(i, j int) bool { return g.Usages[i].Line < g.Usages[j].Line })
@@ -479,6 +483,9 @@ func (t *tools) findUsages(ctx context.Context, req *mcp.CallToolRequest, in Usa
 	}
 	if found > 0 {
 		msg += fmt.Sprintf("; %d confirmed: %s, marked type_checked", found, confirmedBy(sym))
+	}
+	if n := len(links.wrong); n > 0 {
+		msg += fmt.Sprintf("; %d more calls of that name are left out: in the source the receiver has another type", n)
 	}
 	if ambiguous > 0 {
 		msg += fmt.Sprintf("; not in this list: %s, see data.unresolved", openCalls(sym, ambiguous))
@@ -1242,6 +1249,7 @@ type walker struct {
 	nodes   int
 	cut     bool // a node's callers were cut at candidateLimit
 	open    int  // calls of the asked symbol's name left open
+	last    int  // symbols of the last level, not followed
 	checked bool // a node is marked type_checked
 	recv    *receivers
 	err     error
@@ -1261,6 +1269,7 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 	if in.Depth <= 0 {
 		in.Depth = 2
 	}
+	asked := in.Depth
 	in.Depth = min(in.Depth, maxDepth)
 	w, res := t.openLookup(ctx, req, in.WorkspaceRoot)
 	if res != nil {
@@ -1298,6 +1307,9 @@ func (t *tools) callHierarchy(ctx context.Context, req *mcp.CallToolRequest, in 
 		}
 		if wk.checked {
 			msg = append(msg, "type_checked marks a caller confirmed by the receiver's type in the source")
+		}
+		if asked > maxDepth && wk.last > 0 {
+			msg = append(msg, fmt.Sprintf("depth %d was cut to %d, the most: %d symbols of the last level were not followed, ask again with one of them as symbol", asked, maxDepth, wk.last))
 		}
 		if wk.nodes >= maxNodes {
 			msg = append(msg, fmt.Sprintf("%s capped at %d nodes", dir, maxNodes))
@@ -1389,6 +1401,7 @@ func (wk *walker) walk(ctx context.Context, sym parser.Symbol, incoming bool, de
 		it := queue[0]
 		queue = queue[1:]
 		if it.depth == 0 {
+			wk.last++
 			continue
 		}
 		root := it.sym.ID == sym.ID
@@ -1427,6 +1440,13 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 	via := map[twinKey]string{}
 	if incoming {
 		sym := *vueDefault(ctx, wk.w, &sym) // as rag_find_usages answers for a component's name
+		ps, _, err := unresolved(ctx, wk.w, &sym)
+		if err != nil {
+			wk.err = err
+			return nil, nil, nil, nil
+		}
+		var links verdicts
+		var yes, open []pending
 		direct := map[twinKey]bool{}
 		seen := map[string]bool{} // one limit for distinct direct and via callers
 		for i, m := range append([]viaMethod{{Symbol: sym}}, viaMethods(ctx, wk.w, &sym)...) {
@@ -1435,16 +1455,31 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 				wk.err = err
 				return nil, nil, nil, nil
 			}
+			if i == 0 {
+				callers, links, yes, open = wk.recv.check(&sym, callers, ps)
+				if wk.err = ctx.Err(); wk.err != nil {
+					return nil, nil, nil, nil
+				}
+			}
 			callers, dropped := keepWithin(callers, seen, candidateLimit)
 			wk.cut = wk.cut || cut || dropped
 			next = append(next, callers...)
+			bound := targets(&m.Symbol)
 			for _, c := range callers {
-				if k := twinOf(&c); i == 0 {
-					direct[k] = true
-				} else if !direct[k] {
+				k := twinOf(&c)
+				if i > 0 && !direct[k] {
 					via[k] = ownerQN(&m.Symbol)
 				}
-				for _, r := range c.Relations {
+				for j, r := range c.Relations {
+					if i == 0 && bound(r) {
+						switch v, ok := links.yes[linkKey{c.ID, j}]; {
+						case links.wrong[linkKey{c.ID, j}]:
+						case ok && v != "":
+							inferred[k], via[k] = true, v
+						default:
+							inferred[k], direct[k] = inferred[k] || ok, true
+						}
+					}
 					if (r.TargetID == m.ID || r.TargetQualifiedName == m.QualifiedName) && exactRel(r, m.QualifiedName) {
 						exact[twinOf(&c)] = true
 					}
@@ -1459,14 +1494,8 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 		tags, dropped := keepWithin(tags, seen, candidateLimit)
 		wk.cut = wk.cut || dropped
 		next = append(next, tags...)
-		ps, _, err := unresolved(ctx, wk.w, &sym)
-		if err != nil {
-			wk.err = err
-			return nil, nil, nil, nil
-		}
-		yes, open := wk.recv.classify(&sym, ps)
-		if wk.err = ctx.Err(); wk.err != nil {
-			return nil, nil, nil, nil
+		for k := range direct {
+			delete(via, k)
 		}
 		if root {
 			wk.open = len(open)
@@ -1527,6 +1556,17 @@ func (wk *walker) next(ctx context.Context, sym parser.Symbol, incoming, root bo
 				return nil, nil, nil, nil
 			}
 			for _, h := range live(wk.w, hits) {
+				if r.Resolution == parser.ResolutionUnique {
+					kept, links, _, _ := wk.recv.check(&h.Symbol, []parser.Symbol{sym}, nil)
+					if len(links.wrong) > 0 && len(kept) == 0 {
+						continue // every call of that name here is on another type
+					}
+					for _, via := range links.yes {
+						if via == "" {
+							inferred[twinOf(&h.Symbol)] = true
+						}
+					}
+				}
 				// As the index resolves: code never calls across languages.
 				if r.TargetID != "" || h.Symbol.Language == sym.Language || sym.Language == "docs" || sym.Language == "html" {
 					next = append(next, h.Symbol)

@@ -1564,10 +1564,10 @@ func testsLast(a, b string) int {
 	return 0
 }
 
-// relPath is path from the root of the workspace, or path when it is not in it.
+// relPath is path from the root of the workspace, with / on Windows too, or path when it is not in it.
 func relPath(root, path string) string {
 	if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
-		return rel
+		return filepath.ToSlash(rel)
 	}
 	return path
 }

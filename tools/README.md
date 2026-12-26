@@ -395,7 +395,7 @@ A usage is `line caller: source line`, with its marks in square brackets at the 
  "usages": ["171 Cron.autoBudgetCronJob: $autoBudget->fire(); [on AutoBudgetCronjob]"]}
 ```
 
-Paths are relative to the workspace root. The caller is written with its class, without
+Paths are relative to the workspace root, with `/` on Windows too. The caller is written with its class, without
 its module, because the file already tells that. The marks are:
 
 | Mark | Meaning |

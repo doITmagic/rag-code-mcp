@@ -1331,7 +1331,7 @@ func TestHierarchyPutsCodeBeforeTests(t *testing.T) {
 	require.Len(t, out.Incoming.Callers, 46)
 	first := out.Incoming.Callers[0]
 	assert.Equal(t, "m/a.stopGC", first.QualifiedName)
-	assert.Equal(t, filepath.Join("a", "z.go"), first.FilePath)
+	assert.Equal(t, "a/z.go", first.FilePath)
 	assert.Empty(t, first.ID)
 	require.NotEmpty(t, first.Callers)
 	require.NotEmpty(t, first.Callers[0].Callers)

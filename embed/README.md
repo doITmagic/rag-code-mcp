@@ -140,8 +140,14 @@ The call polls `GET /health` until the model is ready. A caller
 that gives up leaves the load running, and the next call waits for the same
 server. A load that takes more than 15 minutes (`loadCeiling`) is stopped, and
 the call after that starts a new server. When a load fails, the error carries
-the last lines the server printed. With a Vulkan runtime it also suggests
-`embed_runtime: cpu`.
+the last lines the server printed.
+
+A Vulkan server that ends while loading, mostly because other programs hold the
+video memory, is started again on the CPU (`--device none`) within the same call.
+The vectors are nearly the same (cosine 0.9999 over 14 texts), so they fit the
+same index. `Status` then says so next to the runtime name, and the next server
+tries the GPU again. If a load on the GPU hangs until
+`loadCeiling`, the error suggests `embed_runtime: cpu`.
 
 #### Download
 

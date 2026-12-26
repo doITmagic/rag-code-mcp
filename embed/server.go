@@ -54,6 +54,7 @@ type server struct {
 	done  chan struct{} // closed once the process has exited
 	tail  *tailBuf      // the end of its output, for error messages
 	ready bool          // /health has answered 200
+	cpu   bool          // started with --device none, after a start on the GPU failed
 	rec   string        // path of the record sweep reads
 	began time.Time     // when the process was started
 	long  atomic.Bool   // it has read a text over longText and holds the memory for it
@@ -149,29 +150,33 @@ func (l *Llama) acquire(ctx context.Context, warm bool) (*server, error) {
 	if l.closed {
 		return nil, errClosed
 	}
-	if l.srv != nil && l.srv.exited() {
-		l.drop()
-	}
-	if l.srv == nil {
-		l.setState("starting", "")
-		if err := l.start(ctx, warm); err != nil {
-			if l.fetch != nil { // the caller gave up; the download goes on
+	for l.srv == nil || !l.srv.ready || l.srv.exited() {
+		cpu := l.gpuFailed()
+		if l.srv != nil && l.srv.exited() {
+			l.drop()
+		}
+		if l.srv == nil {
+			l.setState("starting", "")
+			if err := l.start(ctx, warm, cpu); err != nil {
+				if l.fetch != nil { // the caller gave up; the download goes on
+					return nil, err
+				}
+				if warm {
+					l.setState("", "")
+				} else {
+					l.setState("", err.Error())
+				}
 				return nil, err
 			}
-			if warm {
-				l.setState("", "")
-			} else {
-				l.setState("", err.Error())
-			}
-			return nil, err
 		}
-	}
-	if !l.srv.ready {
 		// A caller that gives up leaves the load running: the next one waits
 		// for the same server instead of starting the load again.
 		if err := l.srv.waitReady(ctx, l.client); err != nil {
+			if l.gpuFailed() {
+				continue
+			}
 			if l.srv.exited() || errors.Is(err, errLoadCeiling) {
-				if strings.Contains(l.rt.RuntimeName(), "vulkan") {
+				if l.vulkan() && !l.srv.cpu {
 					err = fmt.Errorf("%w (set embed_runtime: cpu in config.yaml to run without the GPU)", err)
 				}
 				if warm {
@@ -191,6 +196,16 @@ func (l *Llama) acquire(ctx context.Context, warm bool) (*server, error) {
 	}
 	l.users++
 	return l.srv, nil
+}
+
+func (l *Llama) vulkan() bool { return strings.Contains(l.rt.RuntimeName(), "vulkan") }
+
+// gpuFailed reports a server that ended while loading the model on the GPU,
+// mostly because other programs hold the video memory: the next one runs on the
+// CPU, whose vectors are nearly the same (cosine 0.9999) and fit the same index.
+// The one after that tries the GPU again. The caller holds the lock.
+func (l *Llama) gpuFailed() bool {
+	return l.srv != nil && l.srv.exited() && !l.srv.ready && !l.srv.cpu && l.vulkan()
 }
 
 // release ends one use; the last one arms the idle stop.
@@ -331,8 +346,9 @@ func (l *Llama) ensure(ctx context.Context) (string, string, error) {
 
 // start launches llama-server on a free loopback port. It returns once the
 // process runs; waitReady waits for the model. A warm-up (warm) fails when the
-// files are not on disk instead of fetching them.
-func (l *Llama) start(ctx context.Context, warm bool) error {
+// files are not on disk instead of fetching them. With cpu a Vulkan build
+// leaves the GPU alone.
+func (l *Llama) start(ctx context.Context, warm, cpu bool) error {
 	if err := l.checkMemory(1); err != nil {
 		return err
 	}
@@ -360,11 +376,14 @@ func (l *Llama) start(ctx context.Context, warm bool) error {
 	if _, err := rand.Read(raw); err != nil {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	s := &server{base: "http://127.0.0.1:" + strconv.Itoa(port), key: hex.EncodeToString(raw), done: make(chan struct{}), tail: &tailBuf{}}
+	s := &server{base: "http://127.0.0.1:" + strconv.Itoa(port), key: hex.EncodeToString(raw), done: make(chan struct{}), tail: &tailBuf{}, cpu: cpu}
 	n := strconv.Itoa(l.maxTokens())
 	args := []string{"-m", model, "--embedding", "--host", "127.0.0.1", "--port", strconv.Itoa(port),
 		"-c", n, "-b", n, "-ub", n, "-np", "1", "--no-ui", "--no-slots", "--offline",
 		"--sleep-idle-seconds", strconv.Itoa(l.sleepSeconds())}
+	if cpu {
+		args = append(args, "--device", "none")
+	}
 	if l.Threads > 0 {
 		t := strconv.Itoa(l.Threads)
 		args = append(args, "-t", t, "-tb", t)

@@ -104,3 +104,33 @@ func groupRows(groups []Group) any {
 	}
 	return out
 }
+
+// searchRows writes the content, when the answer carries it, under the line.
+func searchRows(root string, hits []SearchHit) any {
+	if fullRows {
+		return hits
+	}
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		line := fmt.Sprintf("%s:%d-%d %s %s", relPath(root, h.FilePath), h.StartLine, h.EndLine, h.Kind, h.ref)
+		if h.Signature != "" {
+			line += ": " + h.Signature
+		}
+		found := h.Match != "semantic" && h.Match != "text" // by its name or its code, not by a description
+		if out[i] = row(line, when(found, h.Match)); h.Content != "" {
+			out[i] += "\n" + h.Content
+		}
+	}
+	return out
+}
+
+func grepRows(root string, hits []GrepHit) any {
+	if fullRows {
+		return hits
+	}
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		out[i] = fmt.Sprintf("%s:%d %s", relPath(root, h.FilePath), h.Line, h.Text)
+	}
+	return out
+}

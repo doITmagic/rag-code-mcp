@@ -37,13 +37,13 @@ const (
 
 // SearchInput is the input of rag_search.
 type SearchInput struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the project's top directory, the same on every call: the repository root (the directory with .git), also in a monorepo; without git, the directory with the project file (go.mod, package.json, ...). Never a subdirectory of it or a parent of several projects."`
-	Query         string   `json:"query" jsonschema:"An identifier or qualified name (exact match) or a natural-language description (searched by meaning and by words)."`
+	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Required: absolute path of the repository root (the directory with .git; without git, the one with go.mod, package.json, ...), never a subdirectory."`
+	Query         string   `json:"query" jsonschema:"A name, a piece of code or a description."`
 	Limit         int      `json:"limit,omitempty" jsonschema:"Maximum results, default 10, at most 100."`
 	FilePath      string   `json:"file_path,omitempty" jsonschema:"File being edited; results near it rank higher."`
-	Language      string   `json:"language,omitempty" jsonschema:"Only this language, as rag_server_info lists them (go, python, php, javascript for JS/TS/Vue, ...); any other is an input error."`
-	PathPrefix    string   `json:"path_prefix,omitempty" jsonschema:"Only files under this directory (absolute or relative to the root)."`
-	Kinds         []string `json:"kinds,omitempty" jsonschema:"Only these symbol kinds: function, method, class, interface, type, variable, constant, route, hook, template, scene, chunk."`
+	Language      string   `json:"language,omitempty" jsonschema:"go, python, php, javascript (also TS and Vue), ...: see rag_server_info."`
+	PathPrefix    string   `json:"path_prefix,omitempty" jsonschema:"Only files under this directory."`
+	Kinds         []string `json:"kinds,omitempty" jsonschema:"Only these: function, method, class, interface, type, variable, constant, route, hook, template, scene, chunk."`
 	Full          bool     `json:"full,omitempty" jsonschema:"Always include the symbol content."`
 }
 
@@ -59,6 +59,7 @@ type SearchHit struct {
 	Score         float32 `json:"score"`
 	Match         string  `json:"match"` // exact|name|code|semantic|text|fallback
 	Content       string  `json:"content,omitempty"`
+	ref           string  // plainRef, for the one-line form
 }
 
 func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchInput) (*mcp.CallToolResult, any, error) {
@@ -203,7 +204,7 @@ func (t *tools) search(ctx context.Context, req *mcp.CallToolRequest, in SearchI
 		}
 	}
 	msg = contentLeftOut(msg, left)
-	data := map[string]any{"results": hits}
+	data := map[string]any{"results": searchRows(w.Root, hits)}
 	return reply("ok", g.add(msg, data), data, w)
 }
 
@@ -218,7 +219,7 @@ func (t *tools) searchErr(ctx context.Context, w *engine.Workspace, in SearchInp
 	if s := w.Status(); s.Running || s.Queued {
 		status, msg = "indexing", "index in progress: results come from a bounded on-the-fly parse of up to 200 files; retry when the index is done"
 	}
-	return reply(status, contentLeftOut(msg, left), map[string]any{"results": hits}, w)
+	return reply(status, contentLeftOut(msg, left), map[string]any{"results": searchRows(w.Root, hits)}, w)
 }
 
 // fallback parses up to fallbackFiles files under the root (or path prefix)
@@ -509,7 +510,7 @@ func topDir(root, path string) string {
 
 func toHit(s parser.Symbol, score float32, match string) SearchHit {
 	return SearchHit{QualifiedName: s.QualifiedName, Name: shownName(s), Kind: string(s.Kind),
-		FilePath: s.FilePath, StartLine: s.StartLine, EndLine: s.EndLine, Signature: s.Signature, Score: score, Match: match, Content: s.Content}
+		FilePath: s.FilePath, StartLine: s.StartLine, EndLine: s.EndLine, Signature: s.Signature, Score: score, Match: match, Content: s.Content, ref: plainRef(&s)}
 }
 
 // isIdentifier reports whether q looks like a name or qualified name: no

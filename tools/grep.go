@@ -34,12 +34,12 @@ type GrepHit struct {
 // grepRun is a text search running beside an index lookup, for the case the
 // index does not know the name (a field, a local, a file not indexed yet).
 type grepRun struct {
-	word      string
-	under     string // the directory searched, "" for the whole root
-	cancel    context.CancelFunc
-	done      chan struct{}
-	hits      []GrepHit
-	truncated bool
+	root, word string
+	under      string // the directory searched, "" for the whole root
+	cancel     context.CancelFunc
+	done       chan struct{}
+	hits       []GrepHit
+	truncated  bool
 }
 
 // startGrep searches the source files under start (root when empty) for the
@@ -53,7 +53,7 @@ func (t *tools) startGrep(ctx context.Context, root, start, name string, most in
 	if r, _ := utf8.DecodeRuneInString(word); r != '_' && r != '$' && !unicode.IsLetter(r) {
 		word = name // "model-v3.1" is one name, not the word "1"
 	}
-	g := &grepRun{word: word, under: start, cancel: func() {}, done: make(chan struct{})}
+	g := &grepRun{root: root, word: word, under: start, cancel: func() {}, done: make(chan struct{})}
 	if word == "" {
 		close(g.done)
 		return g
@@ -102,7 +102,7 @@ func (g *grepRun) add(msg string, data map[string]any) string {
 		}
 		return strings.TrimPrefix(msg+fmt.Sprintf("; %q is not in the text of the parsed file types%s either (%s): grep other files", g.word, where, strings.Join(parser.Languages(), ", ")), "; ")
 	}
-	data["grep"], data["grep_truncated"] = g.hits, g.truncated
+	data["grep"], data["grep_truncated"] = grepRows(g.root, g.hits), g.truncated
 	note := fmt.Sprintf("a text search of the source files finds %q on %d lines (data.grep; not from the index)", g.word, len(g.hits))
 	if g.truncated {
 		note = fmt.Sprintf("a text search of the source files finds %q on at least %d lines (data.grep, cut short; not from the index)", g.word, len(g.hits))

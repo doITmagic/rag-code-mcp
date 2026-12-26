@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,4 +40,36 @@ func TestUsagesAreOneLineEach(t *testing.T) {
 		"src/use.ts":      {"5 Queue.add: add(t: Task) { t.run(); }", "6 Queue.mail: mail(m: MailTask) { m.run(); } [on MailTask]"},
 	}, got, r.Message)
 	assert.Equal(t, []string{"src/use.ts:8 Queue.task: task(task) { task.run(); } [likely]", "src/use.ts:7 Queue.any: any(x) { x.run(); }"}, out.Unresolved)
+}
+
+// Every request of an agent carries the tool definitions, eight or so per
+// question, so they are part of the price of each answer.
+func TestToolDefinitionsAreSmall(t *testing.T) {
+	v := newEnv(t, false, nil)
+	l, err := v.cs.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	b, err := json.Marshal(l.Tools)
+	require.NoError(t, err)
+	assert.Less(t, len(b), 5700)
+}
+
+// A search result is one line too, with the code under it when the answer
+// carries code, and a line of the text search is as grep prints it.
+func TestSearchResultsAreOneLineEach(t *testing.T) {
+	v := newEnv(t, false, nil)
+	defer func(old bool) { fullRows = old }(fullRows)
+	fullRows = false
+	v.addFiles(t, map[string]string{
+		"shop/cart.py": "class Cart:\n    def close(self):\n        pass\n\n    def pay(self, sum):\n        self.total_field = sum\n",
+	})
+	var out struct{ Results, Grep []string }
+	r, _ := v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "Cart.pay"})
+	require.Equal(t, "ok", r.Status, r.Message)
+	data(t, r, &out)
+	require.Len(t, out.Results, 1)
+	assert.Equal(t, "shop/cart.py:5-6 method Cart.pay [exact]\ndef pay(self, sum):\n        self.total_field = sum", out.Results[0])
+
+	r, _ = v.call(t, "rag_search", map[string]any{"workspace_root": v.root, "query": "total_field"})
+	data(t, r, &out)
+	assert.Equal(t, []string{"shop/cart.py:6 self.total_field = sum"}, out.Grep)
 }

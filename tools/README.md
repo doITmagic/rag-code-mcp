@@ -53,7 +53,7 @@ From [internal/config](../internal/config/README.md) the package reads
 | [`search.go`](search.go) | `rag_search`, ranking, and the fallback for a workspace with no index |
 | [`grep.go`](grep.go) | the text search that runs beside an index lookup |
 | [`usages.go`](usages.go) | `rag_find_usages` and `rag_call_hierarchy`; symbol resolution, twins, usages through interfaces |
-| [`compact.go`](compact.go) | the one-line rows of both |
+| [`compact.go`](compact.go) | the one-line rows of the search, the usages and the callers |
 | [`textcheck.go`](textcheck.go) | the [text check](#text-check) of `rag_find_usages` |
 | [`receivers.go`](receivers.go) | the [receiver types](#receiver-types) `usages.go` works out for calls the index left open: relations, classes, members |
 | [`receivers_eval.go`](receivers_eval.go) | the type of an expression and of a local variable, for the same |
@@ -157,7 +157,7 @@ The lines are used only when the index has no answer:
 - in `rag_find_usages`, when no symbol has the name or the symbol has no usages;
 - in `rag_call_hierarchy`, when no symbol has the name.
 
-`data` then gains `grep`, a list of `{file_path, line, text, match: "grep"}`,
+`data` then gains `grep`, a list of lines `path:line text`,
 and `grep_truncated`. The message says how many lines were found and that they
 are not from the index. If the search read everything and found nothing, the
 message lists the languages it covered, so the agent knows to grep other files.
@@ -332,10 +332,18 @@ hits have `match: "fallback"`, and the status is `not_indexed` or `indexing`.
 The same happens when the index was built with another embedding model, and while
 a run fills an index that is still empty.
 
-`data` is `{results: [...]}`. A result has `name` only when `qualified_name` does
-not tell it: `Store` for `app/base.default`, `Store.delete` for
-`app/base.default.delete`. It has `signature` only when `content` does not
-contain it.
+`data` is `{results: [...]}` with one line per result, the best first:
+
+```
+engine/watch.go:40-71 method Engine.watch: func (e *Engine) watch(w *Workspace) error [exact]
+```
+
+That is the file with the first and the last line, the kind, the name with its class and the
+signature. When the answer carries the content, it stands under the line, and the
+signature is left out if the content holds it. In brackets is the `match` when it is
+`exact`, `name`, `code` or `fallback`; a result found by meaning or by words has none.
+Until v2.1.1 a result was an object. On the searches of one model over nine projects the median
+answer went from 6,087 to 2,774 characters (2026-12-26).
 
 ```json
 {"name": "rag_search", "arguments": {

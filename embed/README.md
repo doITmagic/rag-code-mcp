@@ -144,8 +144,9 @@ the last lines the server printed.
 
 A Vulkan server that ends while loading, mostly because other programs hold the
 video memory, is started again on the CPU (`--device none`) within the same call.
-The vectors fit the same index. `Status` then says so next to the runtime name,
-and the next server tries the GPU again. If a load on the GPU hangs until
+The vectors are nearly the same (cosine 0.9999 over 14 texts), so they fit the
+same index. `Status` then says so next to the runtime name, and the next server
+tries the GPU again. If a load on the GPU hangs until
 `loadCeiling`, the error suggests `embed_runtime: cpu`.
 
 #### Download

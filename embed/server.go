@@ -202,8 +202,8 @@ func (l *Llama) vulkan() bool { return strings.Contains(l.rt.RuntimeName(), "vul
 
 // gpuFailed reports a server that ended while loading the model on the GPU,
 // mostly because other programs hold the video memory: the next one runs on the
-// CPU, which gives the same vectors. The one after that tries the GPU again.
-// The caller holds the lock.
+// CPU, whose vectors are nearly the same (cosine 0.9999) and fit the same index.
+// The one after that tries the GPU again. The caller holds the lock.
 func (l *Llama) gpuFailed() bool {
 	return l.srv != nil && l.srv.exited() && !l.srv.ready && !l.srv.cpu && l.vulkan()
 }

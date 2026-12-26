@@ -263,6 +263,8 @@ func resultText(res *mcp.CallToolResult) string {
 	return ""
 }
 
+var raiseLimit = regexp.MustCompile(`: raise limit[^;]*`)
+
 var commandNames = strings.NewReplacer("rag_find_usages", "ragcode uses", "rag_call_hierarchy", "ragcode callers", "rag_search", "ragcode find", "data.", "")
 
 // plain writes the JSON answer of a tool as text, one line per row.
@@ -276,8 +278,8 @@ func plain(res *mcp.CallToolResult, _ any, _ error) string {
 		return commandNames.Replace(text) + "\n"
 	}
 	var b strings.Builder
-	if r.Message != "" {
-		b.WriteString(commandNames.Replace(r.Message) + "\n")
+	if r.Message != "" { // a command has no limit to raise
+		b.WriteString(commandNames.Replace(raiseLimit.ReplaceAllString(r.Message, "")) + "\n")
 	}
 	keys := make([]string, 0, len(r.Data))
 	for k := range r.Data {

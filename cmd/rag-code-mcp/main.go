@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -53,6 +54,10 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if len(os.Args) == 1 && strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "ragcode" { // the command's name: no server
+		flag.Usage()
+		os.Exit(2)
+	}
 	// Parsing stops at the first non-flag argument; flags after it would be ignored silently.
 	if flag.NArg() > 0 {
 		if err := command(*cfgPath, flag.Args()); err != nil {

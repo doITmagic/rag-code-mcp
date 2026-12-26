@@ -566,6 +566,25 @@ func TestWriteIDERules(t *testing.T) {
 
 // A pointer in a git-tracked instruction file would dirty the working tree
 // and can block a checkout or pull: only untracked files get it.
+// The rules name the terminal command only where it can be run.
+func TestWriteIDERulesCommand(t *testing.T) {
+	bin, root := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin)
+	read := func() string {
+		require.NoError(t, WriteIDERules(root))
+		b, err := os.ReadFile(filepath.Join(root, ".ragcode", "RAGCODE.md"))
+		require.NoError(t, err)
+		return string(b)
+	}
+	assert.NotContains(t, read(), "ragcode show")
+	name := "ragcode"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(bin, name), nil, 0o755))
+	assert.Contains(t, read(), "ragcode show NAME")
+}
+
 func TestWriteIDERulesSkipsTrackedFiles(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "AGENTS.md"), "# Agents")

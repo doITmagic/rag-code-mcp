@@ -74,3 +74,8 @@ func TestCommandFileAndNameAndHelp(t *testing.T) {
 	assert.ErrorContains(t, err, "takes no options")
 	assert.ErrorContains(t, err, "ragcode show NAME")
 }
+
+func TestCommandNamesNoLimit(t *testing.T) {
+	res, _, _ := answer("ok", "only the first 100 referencing symbols: raise limit for the rest; 3 more", nil, nil, false)
+	assert.Equal(t, "only the first 100 referencing symbols; 3 more\n", plain(res, nil, nil))
+}

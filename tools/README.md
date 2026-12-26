@@ -99,7 +99,9 @@ While an index is built, an answer from it that would be `ok` becomes
 `indexing`. It keeps its `data`, and the message adds that the results may be
 incomplete. When the run only reads changed files again, as at every start of the
 server and after an edit, the answer stays `ok` and `index.state` is `updating`: the message
-says that the index is complete, except for the number of files still to be read. `rag_read_file_context` stays `ok`, since it does not read the
+says that the index is complete, except for the number of files still to be read.
+Such a run is mostly over in less than a second. A lookup therefore waits up to one second for
+it, at most once in 30 seconds, and then has nothing to say about it. `rag_read_file_context` stays `ok`, since it does not read the
 index.
 
 Only `rag_search` can report `low_memory` or a problem with the embedder. For

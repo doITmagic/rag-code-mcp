@@ -55,6 +55,7 @@ type IndexInfo struct {
 }
 
 type tools struct {
+	settled  sync.Map // root -> when an answer last waited in settle
 	e        *engine.Engine
 	cfg      config.Config
 	version  string
@@ -122,7 +123,7 @@ func answer(status, msg string, data any, w *engine.Workspace, partial bool) (*m
 		r.Index = indexInfo(w)
 		if st := r.Index.State; partial && status == "ok" && st == "updating" {
 			// Said to be incomplete, an agent reads all the code again.
-			note := "; the index is complete, files changed since its last run are being looked for"
+			note := "; the index is complete up to its last run, files changed after it are being looked for"
 			if n := r.Index.Total - r.Index.Done; n > 0 {
 				note = fmt.Sprintf("; the index is complete except for %d changed files being read again", n)
 			}
@@ -170,9 +171,10 @@ func indexInfo(w *engine.Workspace) *IndexInfo {
 		info.Error = s.Error // after a restart: the error index_status.json kept
 	}
 	switch {
-	case s.Running && s.Complete, s.Queued && !s.Running && s.Phase == "done":
+	case updating(s):
 		info.State = "updating"
-		if !s.Running {
+		info.Error = "" // of a run that waits for another process: the same thing twice
+		if s.Phase == "done" {
 			info.Done, info.Total = 0, 0 // of the run before
 		}
 	case s.Running:
@@ -355,7 +357,32 @@ func (t *tools) resolve(ctx context.Context, req *mcp.CallToolRequest, root stri
 // which may be downloading its model, loading it or short of memory. A missing
 // index comes back from the first read as not_indexed.
 func (t *tools) openLookup(ctx context.Context, req *mcp.CallToolRequest, root string) (*engine.Workspace, *mcp.CallToolResult) {
-	return t.resolve(ctx, req, root)
+	w, res := t.resolve(ctx, req, root)
+	if res == nil {
+		t.settle(ctx, w)
+	}
+	return w, res
+}
+
+var settleFor = time.Second // tests change it
+
+// settle waits a moment while a run looks for the changed files of a complete
+// index, at the start of a server mostly: it is over in less, and the answer
+// then needs no word about it. Once in a while only, for a run that goes on.
+func (t *tools) settle(ctx context.Context, w *engine.Workspace) {
+	if at, ok := t.settled.Load(w.Root); !updating(w.Status()) || ok && time.Since(at.(time.Time)) < 30*time.Second {
+		return
+	}
+	t.settled.Store(w.Root, time.Now())
+	for end := time.Now().Add(settleFor); updating(w.Status()) && time.Now().Before(end) && ctx.Err() == nil; {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// updating: a run is waiting or in progress and the one before it got through,
+// also when it has not written its first status yet (Phase is still "done").
+func updating(s engine.Status) bool {
+	return s.Running && (s.Complete || s.Phase == "done") || s.Queued && !s.Running && s.Phase == "done"
 }
 
 // open resolves the root and checks the dependencies of a search: the embedder
@@ -366,6 +393,7 @@ func (t *tools) open(ctx context.Context, req *mcp.CallToolRequest, root string)
 	if res != nil {
 		return nil, res
 	}
+	t.settle(ctx, w)
 	if ok, msg := w.Ready(ctx); !ok && msg != engine.ErrNotIndexed.Error() {
 		status := "dependency_down"
 		if strings.HasPrefix(msg, embed.ErrLowMemory.Error()) {

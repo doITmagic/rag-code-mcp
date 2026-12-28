@@ -13,18 +13,23 @@
 
 # RagCode MCP
 
-RagCode helps an AI coding assistant find its way around your code. It indexes
-a project on your own machine and answers questions such as "where do we
-retry a failed payment", "who calls this method" or "which types implement
-this interface" with the exact symbol, file and lines. The assistant can go
-straight there instead of opening one file after another.
+RagCode helps an AI coding assistant find its way around your code. You ask as
+you normally would: "where do we retry a failed payment", "who calls this
+method", "which types implement this interface". RagCode gives the assistant the
+exact symbol, file and lines, so it can go straight there instead of opening one
+file after another.
 
-It is an [MCP](https://modelcontextprotocol.io) server, so it works with Claude
-Code, Cursor, VS Code with Copilot, Codex, Gemini CLI and
-[nine other clients](#supported-clients). The index is one SQLite file per
-project. The embedding model is small and runs locally through
-[llama.cpp](https://github.com/ggml-org/llama.cpp), which RagCode downloads and
-starts by itself. You do not need Docker, a database server or an API key.
+- **Nothing else to install.** One command sets it up on Linux, macOS or
+  Windows. You do not need Docker, a database server or an API key.
+- **It runs on your computer.** The index and the small model that searches by
+  meaning are both local ([what goes over the network](#privacy)).
+- **It works with the assistant you have:** Claude Code, Cursor, VS Code with
+  Copilot, Codex, Gemini CLI and [nine other clients](#supported-clients), through
+  [MCP](https://modelcontextprotocol.io).
+- **It reads** Go, PHP, Python, JavaScript, TypeScript, Vue, GDScript and HTML,
+  and documents such as Markdown and YAML ([the full list](#supported-languages)).
+
+To start, [install it](#install), restart your editor and ask about your code.
 
 This is version 2, a rewrite. If you use version 1, read
 [Upgrading from v1](#upgrading-from-v1).

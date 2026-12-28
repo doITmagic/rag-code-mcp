@@ -6,6 +6,9 @@
     <a href="https://goreportcard.com/report/github.com/doITmagic/rag-code-mcp"><img src="https://goreportcard.com/badge/github.com/doITmagic/rag-code-mcp" alt="Go Report Card"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   </p>
+  <p>
+    <a href="https://www.registrulmcp.ro/tools/rag-code-mcp"><img src="https://www.registrulmcp.ro/insigna/rag-code-mcp-mic.svg" alt="Verificat în Registrul MCP"></a>
+  </p>
 </div>
 
 # RagCode MCP

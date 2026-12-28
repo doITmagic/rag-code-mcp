@@ -115,6 +115,7 @@ func fakeLlamaServer() {
 	fakeLog("start " + strconv.Itoa(os.Getpid()))
 	fakeLog(fmt.Sprintf("ctx c=%d ub=%d", ctxSize, batch))
 	fakeLog("sleep " + sleep)
+	fakeLog("drivers " + os.Getenv("VK_LOADER_DRIVERS_SELECT"))
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Header.Get("Authorization") != "Bearer "+key {
 			http.Error(w, `{"error":{"message":"Invalid API Key"}}`, http.StatusUnauthorized)
@@ -213,6 +214,7 @@ type testRT struct {
 	installed     atomic.Bool
 	ensures       atomic.Int32
 	name          string        // RuntimeName; empty means "test"
+	env           []string      // Env
 	block         chan struct{} // when set, Ensure waits for it to close
 	fail          atomic.Bool   // Ensure fails, as a download that broke
 	stall         atomic.Bool   // Ensure fails as a stalled download
@@ -235,6 +237,7 @@ func (r *testRT) Ensure(context.Context) (string, string, error) {
 	return r.server, r.model, nil
 }
 func (r *testRT) Installed() bool { return r.installed.Load() }
+func (r *testRT) Env() []string   { return r.env }
 func (r *testRT) ModelLabel() string {
 	r.labels.Add(1)
 	if v, ok := r.label.Load().(string); ok {
@@ -971,6 +974,22 @@ func TestLlamaCloseEndsACallWaitingForTheModel(t *testing.T) {
 	}
 	require.ErrorIs(t, <-errc, ErrUnavailable)
 	waitDead(t, pid)
+}
+
+// The server gets the variables of the runtime; the user's own value wins.
+func TestLlamaRuntimeEnv(t *testing.T) {
+	l, rt, log := newTestLlama(t)
+	rt.env = []string{"VK_LOADER_DRIVERS_SELECT=nv*"}
+	_, err := l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"drivers nv*"}, logLines(t, log, "drivers "))
+
+	t.Setenv("VK_LOADER_DRIVERS_SELECT", "mine*")
+	l, rt, log = newTestLlama(t)
+	rt.env = []string{"VK_LOADER_DRIVERS_SELECT=nv*"}
+	_, err = l.Embed(context.Background(), []string{"a"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"drivers mine*"}, logLines(t, log, "drivers "))
 }
 
 // A Vulkan server that cannot start, as with the video memory taken by another

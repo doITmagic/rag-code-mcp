@@ -55,6 +55,8 @@ type Runtime interface {
 	Installed() bool
 	// RuntimeName names the runtime for status output.
 	RuntimeName() string
+	// Env is what to add to the environment of the server, as "NAME=value".
+	Env() []string
 	// ModelLabel is the name of the model file as it is on disk now; the
 	// embedder compares it, each time it starts the server, with the one it was
 	// created with.

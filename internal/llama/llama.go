@@ -206,6 +206,18 @@ var nvidiaVulkan = sync.OnceValue(func() bool {
 	return false
 })
 
+// Env is what llama-server needs in its environment. The Vulkan build picked for
+// an NVIDIA card may load only NVIDIA's driver (nvidia_icd.json, on Windows
+// nv-vk64.json). Without this, a card that is off, or whose driver was updated
+// and waits for a restart, leaves the model on the processor's integrated
+// graphics, slower than the CPU. With no GPU left llama-server uses the CPU.
+func (o Options) Env() []string {
+	if auto := o.Variant == "" || o.Variant == Auto; !auto || o.Server != "" || o.variant() != Vulkan {
+		return nil
+	}
+	return []string{"VK_LOADER_DRIVERS_SELECT=nv*"}
+}
+
 // RuntimeName names the runtime for status output: "llama.cpp b12359 (cpu)",
 // or the path of a user-provided server.
 func (o Options) RuntimeName() string {

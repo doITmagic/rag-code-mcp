@@ -15,7 +15,7 @@ graph LR
     APP[internal/app] -->|FromConfig, ModelLabel| LL[llama]
     INST[internal/install] -->|FromConfig, Ensure, ServerPaths| LL
     UN[internal/uninstall] -->|ServerPaths, ModelName| LL
-    EMB[embed] -.->|embed.Runtime: Ensure, Installed,<br/>RuntimeName, ModelLabel| LL
+    EMB[embed] -.->|embed.Runtime: Ensure, Installed,<br/>RuntimeName, Env, ModelLabel| LL
     LL -->|Config, HomeDir| CFG[internal/config]
     LL -->|LockFile| IDX[index]
     LL -->|HTTPS| NET[download servers]
@@ -49,6 +49,14 @@ Vulkan loader, and the CPU build otherwise. On Linux it looks for
 directories. On Windows it looks for `nvapi64.dll` and `vulkan-1.dll` in
 `System32`. Other GPUs can work too, but the user has to set
 `embed_runtime: vulkan`.
+
+With `auto`, `llama-server` may load only NVIDIA's Vulkan driver: `Env` sets
+`VK_LOADER_DRIVERS_SELECT=nv*`, unless the user has set that variable. When the
+NVIDIA card cannot be used, for example after a driver update until the computer
+is restarted, the model then runs on the CPU. Otherwise it would run on the
+graphics inside the processor. On an i9-14900K that took 7 to 47 s for texts that
+the CPU did in 3.5 s. The runtime name in `rag_server_info` still says `vulkan`.
+Vulkan loaders older than 1.3.234 do not know the variable and ignore it.
 
 ### System libraries
 

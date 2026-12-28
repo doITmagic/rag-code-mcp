@@ -557,13 +557,12 @@ Limits:
   with those in tests last, and 24 declarations are followed for one call. A name as
   common as `save` in saleor, with about 6300 calls, takes 1.4 to 2.4 seconds on two
   cores.
-- The callers are parsed again for every question. 31 questions about 13 projects
-  took 0.1 seconds in the middle and 1.5 at most, on two cores of an i9-14900K
-  (2026-12-25). The slowest one reads a file of 362 KB. `rag_call_hierarchy` does it
-  for every node it expands: 0.2 seconds in the middle and 1.1 at most, at depth 4.
-  On the slow cores of the same processor the slowest took 2.5 seconds. The memory
-  of the server grew to 190 MB meanwhile. A question with no open relations costs
-  nothing more.
+- The callers are parsed again for every question, and the text check reads the source
+  files. On 132 questions that a model asked about nine projects, on two slow cores of an
+  i9-14900K, `rag_find_usages` took 0.17 seconds in the middle and 2.7 at most
+  (2026-12-26). `rag_call_hierarchy` parses the callers of every node it expands: 0.07
+  seconds in the middle and 2.5 at most. The memory of the server grew to 231 MB
+  meanwhile.
 - A Go interface from a library that is not in the list of common ones (`loose` in
   `receivers.go`) counts as another type, even when the owner satisfies it.
 

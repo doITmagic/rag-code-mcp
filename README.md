@@ -13,26 +13,55 @@
 
 # RagCode MCP
 
-RagCode helps an AI coding assistant find its way around your code. You ask as
-you normally would: "where do we retry a failed payment", "who calls this
-method", "which types implement this interface". RagCode gives the assistant the
-exact symbol, file and lines, so it can go straight there instead of opening one
-file after another.
+RagCode lets your AI assistant look things up in your code, instead of reading file
+after file to find them. You ask as you normally would: "where do we retry a failed
+payment", "who calls this method", "what breaks if I change this interface". The
+assistant gets the exact functions, files and lines.
 
-- **Nothing else to install.** One command sets it up on Linux, macOS or
-  Windows. You do not need Docker, a database server or an API key.
-- **It runs on your computer.** The index and the small model that searches by
-  meaning are both local ([what goes over the network](#privacy)).
-- **It works with the assistant you have:** Claude Code, Cursor, VS Code with
-  Copilot, Codex, Gemini CLI and [nine other clients](#supported-clients), through
-  [MCP](https://modelcontextprotocol.io).
-- **It reads** Go, PHP, Python, JavaScript, TypeScript, Vue, GDScript and HTML,
-  and documents such as Markdown and YAML ([the full list](#supported-languages)).
+It is free, runs on your own computer and installs with one command.
 
-To start, [install it](#install), restart your editor and ask about your code.
+## Why use it
 
-This is version 2, a rewrite. If you use version 1, read
-[Upgrading from v1](#upgrading-from-v1).
+- **Your assistant reads less, so you pay less and wait less.** On hard questions about
+  larger projects, a typical answer took this much less than without RagCode, with as many
+  right answers ([how we measured](#how-much-it-saves)):
+
+  | Assistant | Tokens read | Cost | Time |
+  |---|---|---|---|
+  | Claude Haiku 5.5 | 43% less | 34% less | 20% less |
+  | Claude Opus 5.6 | 23% less | 22% less | 16% less |
+  | Claude Sonnet 5.6 | 22% less | 20% less | 16% less |
+
+- **It knows whose method is called.** Search a project for `save` and you get every
+  `save` in it. RagCode tells the ones of `Order` from the others, and also finds the calls
+  made through an interface or a base class.
+- **It finds code you cannot name.** Describe what the code does, and it searches by
+  meaning, by words and by exact text at the same time.
+- **It knows your framework:** Laravel, Blade, Livewire, WordPress hooks, Vue, Go
+  routers, Godot scenes ([what it reads](#supported-languages)).
+- **Your code stays with you.** The index and the search model are on your computer.
+  There is no account and no API key ([privacy](#privacy)).
+- **It keeps up with your work.** When you save a file, only that file is read again.
+
+It works with Claude Code, Cursor, VS Code with Copilot, Codex, Gemini CLI and
+[nine other clients](#supported-clients), and with any other that speaks
+[MCP](https://modelcontextprotocol.io).
+
+It helps most in medium and large projects. In a small one, or to find a fixed piece of
+text, your assistant does just as well without it.
+
+## Requirements
+
+| | |
+|---|---|
+| System | Linux or macOS (Intel, AMD or ARM processor), Windows on Intel or AMD |
+| Memory | 8 GB |
+| Processor | 4 cores, better 8 |
+| Disk | about 500 MB, plus the index of your projects |
+| Graphics card | not needed. An NVIDIA card, or a Mac, makes the first indexing much faster |
+
+You do not need Docker, a database or anything else installed before. More about
+[memory](#memory) and [how long the first index takes](#the-first-index).
 
 ## Install
 
@@ -62,9 +91,153 @@ Windows, in PowerShell:
 Invoke-WebRequest -Uri "https://github.com/doITmagic/rag-code-mcp/releases/latest/download/rag-code-mcp_windows_amd64.zip" -OutFile "ragcode.zip"; Expand-Archive ragcode.zip -DestinationPath . -Force; .\rag-code-install.exe -y
 ```
 
-Restart your editor or AI client afterwards, so it starts the new server.
+Then:
 
-The installer does the following:
+1. Restart your editor or AI client.
+2. Open your project and ask about its code. The first question starts the indexing,
+   and you can keep working and asking meanwhile.
+
+If you use Windows with WSL, read [WSL](#wsl). If you had version 1, read
+[Upgrading from v1](#upgrading-from-v1).
+
+## Supported languages
+
+| Language | What RagCode knows about it |
+|---|---|
+| [PHP](parser/php/README.md) | classes, traits, enums, namespaces, and the frameworks below |
+| [JavaScript, TypeScript](parser/javascript/README.md) | also JSX and TSX; `tsconfig` path aliases, imports between the packages of a monorepo |
+| [Vue](parser/javascript/README.md#vue-files) | components with their template, `<script setup>`, the aliases of Nuxt |
+| [Python](parser/python/README.md) | classes, decorators, inherited methods such as `save` of a Django model, re-exports through `__init__.py` |
+| [Go](parser/golang/README.md) | which types implement an interface; the routes of Echo, Gin, Chi and net/http |
+| [GDScript](parser/gdscript/README.md) | Godot scripts and scenes: nodes, signals and what they are connected to |
+| [HTML and Go templates](parser/web/README.md) | template blocks, scripts, inline event handlers |
+| [Documents](parser/docs/README.md) | Markdown, reStructuredText and text by section; JSON, YAML and TOML by key |
+
+### Laravel
+
+- **Routes**, with the prefixes, names and controllers of the groups around them. Ask where
+  `/admin/users` is handled and you get the controller method.
+- **Route names:** `route('users.index')` leads to the route, from PHP and from Blade.
+- **Blade:** which view extends, includes or shows which, with sections and components.
+- **Livewire 3 components**, linked to their classes.
+- **Eloquent relations** such as `hasMany`, and the listeners an event service provider lists.
+
+### WordPress
+
+- **Actions and filters:** ask what runs on a hook, `init` or WooCommerce's
+  `woocommerce_order_status_completed`, and you get the `add_action` and `add_filter` calls
+  for it in your plugins and themes.
+- **The PHP of plugins and themes**, with its classes, functions and who calls them. The classes of
+  your own Oxygen Builder elements are read like any other PHP class.
+
+What is kept in the WordPress database, such as pages and Oxygen templates, is not
+read. Planned next: custom post types, shortcodes, blocks and REST routes, and more
+for WooCommerce and Oxygen Builder.
+
+Each language README also lists what its parser does not see.
+
+## Supported clients
+
+The installer configures the ones it finds: Claude Code, Claude Desktop, Cursor,
+Windsurf, VS Code (Copilot), Zed, Cline, Roo Code, Continue, Gemini CLI, OpenAI
+Codex, Antigravity, GitHub Copilot CLI and OpenHands. Where each of them keeps
+its configuration is in [internal/idepaths](internal/idepaths/README.md).
+
+For any other MCP client, add this entry by hand, with your own home directory:
+
+```json
+{
+  "mcpServers": {
+    "ragcode": {
+      "command": "/home/you/.ragcode/bin/rag-code-mcp",
+      "args": ["--config", "/home/you/.ragcode/config.yaml"]
+    }
+  }
+}
+```
+
+The server speaks MCP over stdio, or over HTTP with `-http 127.0.0.1:39000`
+([details](cmd/rag-code-mcp/README.md)).
+
+## Use
+
+Open your project and ask your assistant about the code, as you normally would.
+The first question about a project starts its indexing in the background, and a
+file watcher keeps the index current after that.
+
+You can search before the first index is ready. Until then RagCode finds code by
+name and by text, and the answer says that indexing is still running.
+
+RagCode asks before it indexes a directory that does not look like one
+project, such as a folder with several repositories in it. It also stops at
+20,000 files. If your project really is that large, raise `max_files` in
+`config.yaml`.
+
+Some questions to start with:
+
+- Where do we send the order confirmation?
+- Who calls `Order.save`, and what breaks if I change it?
+- Which classes implement `PaymentGateway`?
+- What does this package export?
+
+Assistants do not always think of using RagCode. If yours keeps reading files one by
+one, ask it to use RagCode, or put that in your project rules.
+
+### The tools
+
+| Tool | What it answers |
+|---|---|
+| `rag_search` | Where is this name, or the code that does what I describe? |
+| `rag_find_usages` | Who uses this symbol? For an interface, also: which types implement it? |
+| `rag_call_hierarchy` | What calls this function and what does it call, up to four levels? |
+| `rag_list_package_exports` | What does this package or module export? |
+| `rag_read_file_context` | What is in this file: its outline, some lines, or one symbol with its relations? |
+| `rag_index_workspace` | Index this project now, or from scratch. |
+| `rag_server_info` | Which version is running, what is indexed, is there an update? |
+
+Inputs, answers and limits are in [tools](tools/README.md).
+
+### In the terminal
+
+Assistants that work in a terminal read code with several `grep`, `sed` and `cat`
+commands at once, while a tool answers one question per call. For them there is
+the command `ragcode`, which takes several names in one call and answers in plain
+text:
+
+```bash
+ragcode show Order.save PaymentService   # the code of each, and who uses it
+ragcode show app/models.py               # the outline of a file; app/models.py:10-40 for lines
+ragcode uses Order.save                  # every reference
+ragcode callers Order.save               # the callers, up to four levels
+ragcode find "retry a failed payment"    # by meaning, by words or by exact code
+```
+
+Run it inside a project that RagCode has indexed. The assistant learns about it
+from the server when it connects, and from `.ragcode/RAGCODE.md`, so you do not
+have to tell it. You can use it yourself too. It reads the index the server keeps
+and never starts indexing.
+
+The installer makes the command, and a server that updated itself makes it at its
+next start. If `~/.ragcode/bin` is not on your `PATH`, as on Windows until you add
+it, the assistant is given the whole path. Details are in
+[cmd/rag-code-mcp](cmd/rag-code-mcp/README.md#terminal-commands).
+
+## Privacy
+
+Your code, the index and the embedding model stay on your machine. RagCode
+goes online for two things: to download the model and the llama.cpp server once
+(with a system library they need, if yours lacks it), and to look for a new
+release about once a day. What your AI client does with the
+answers it gets is up to that client.
+
+Files that hold credentials by their name (`.env`, `*.pem`, `id_rsa`,
+`credentials.json` and the like) are never indexed or shown. RagCode does not
+look for a password written inside an ordinary source file; that file is
+indexed like any other. The full list is in [index](index/README.md).
+
+## Good to know
+
+### What the installer does
 
 1. It copies the server to `~/.ragcode/bin`, with the [`ragcode` command](#in-the-terminal)
    next to it, and writes `~/.ragcode/config.yaml`.
@@ -125,216 +298,66 @@ same on Linux and macOS. On Windows download the archive again, because a
 running program cannot delete its own file there. More in
 [internal/uninstall](internal/uninstall/README.md).
 
-### Build from source
+### Memory
 
-You need Go 1.26 or later, and no C compiler.
+The model needs about 750 MB free to start, once for all open sessions that only
+search. Without a graphics card, on two processor cores, RagCode and the model together
+took up to 0.7 GB while indexing chi. An installation made by v2.0 takes up to 1.5 GB
+for a very long function, until you lower [`embed_max_tokens`](internal/config/README.md).
 
-```bash
-git clone https://github.com/doITmagic/rag-code-mcp.git
-cd rag-code-mcp
-CGO_ENABLED=0 go build -o dist/ ./cmd/...
-dist/rag-code-install -y
-```
+### The first index
 
-## Use
+Measured with v2.2.0 on public projects:
 
-Open your project and ask your assistant about the code, as you normally would.
-The first question about a project starts its indexing in the background, and a
-file watcher keeps the index current after that.
-
-You can search before the first index is ready. Until then RagCode finds code by
-name and by text, and the answer says that indexing is still running.
-
-RagCode asks before it indexes a directory that does not look like one
-project, such as a folder with several repositories in it. It also stops at
-20,000 files. If your project really is that large, raise `max_files` in
-`config.yaml`.
-
-Assistants do not always think of using it. If yours keeps reading files one by
-one, ask it to use the `rag_` tools, or put that in your project rules.
-
-### The tools
-
-| Tool | What it answers |
-|---|---|
-| `rag_search` | Where is this name, or the code that does what I describe? |
-| `rag_find_usages` | Who uses this symbol? For an interface, also: which types implement it? |
-| `rag_call_hierarchy` | What calls this function and what does it call, up to four levels? |
-| `rag_list_package_exports` | What does this package or module export? |
-| `rag_read_file_context` | What is in this file: its outline, some lines, or one symbol with its relations? |
-| `rag_index_workspace` | Index this project now, or from scratch. |
-| `rag_server_info` | Which version is running, what is indexed, is there an update? |
-
-Inputs, answers and limits are in [tools](tools/README.md).
-
-### In the terminal
-
-Assistants that work in a terminal read code with several `grep`, `sed` and `cat`
-commands at once, while a tool answers one question per call. For them there is
-the command `ragcode`, which takes several names in one call and answers in plain
-text:
-
-```bash
-ragcode show Order.save PaymentService   # the code of each, and who uses it
-ragcode show app/models.py               # the outline of a file; app/models.py:10-40 for lines
-ragcode uses Order.save                  # every reference
-ragcode callers Order.save               # the callers, up to four levels
-ragcode find "retry a failed payment"    # by meaning, by words or by exact code
-```
-
-Run it inside a project that RagCode has indexed. The assistant learns about it
-from the server when it connects, and from `.ragcode/RAGCODE.md`, so you do not
-have to tell it. You can use it yourself too. It reads the index the server keeps
-and never starts indexing.
-
-The installer makes the command, and a server that updated itself makes it at its
-next start. If `~/.ragcode/bin` is not on your `PATH`, as on Windows until you add
-it, the assistant is given the whole path. Details are in
-[cmd/rag-code-mcp](cmd/rag-code-mcp/README.md#terminal-commands).
-
-### When it helps
-
-It pays off most in large projects, for questions about relations: who calls a
-method whose name many other types also use, which types implement an interface.
-You can also ask for code whose name you do not know.
-
-It does not help with a search for a fixed piece of text, where `grep` is just
-as good, or with simple questions in a small project. The tool descriptions
-also take a little of the assistant's context in every conversation.
-
-### How much it saves
-
-Less than it used to. The README of version 1 promised 98% fewer tokens and
-answers 5 to 10 times faster. That compared one RagCode answer with an assistant
-that opens five to ten whole files to find a function, which is how assistants
-worked then. Today's models search with `grep`, open only the lines they need and
-do several such steps at once, so most of that saving is gone.
-
-We measured it in December 2026, with v2.0.1 and Claude Haiku 5.5, Sonnet 5.6
-and Opus 5.6 in Claude Code. The same questions about 13 projects in Go, PHP,
-Python and TypeScript were asked with and without RagCode, 996 runs in all, and
-the answers compared with a list checked by hand:
-
-| | Right without | Right with | Time | Cost at API prices |
-|---|---|---|---|---|
-| 65 short questions | 98% | 98% | 7% more | 7% less |
-| 36 hard questions, medium and large projects | 95% | 97% | 2% less | 3% less |
-
-On the short questions both differences are real: with RagCode the answers came
-later and cost less. Haiku gained nothing there, it took 14% longer and cost 13%
-more. The questions that describe code without naming it were answered just as
-well without RagCode, and 3 seconds sooner.
-
-On the hard questions the overall differences are small enough to be chance.
-The clearest parts: Sonnet cost 15% less, finding the callers of a
-method with a common name cost 16% less, and working out what a change of an
-interface touches cost 18% more. On small projects RagCode saved nothing.
-
-Later versions give shorter answers and find more callers. After v2.1.1 the 36 hard
-questions were asked again, only of Haiku 5.5, twice with RagCode and twice without
-(2026-12-26). A typical question took 26% fewer tokens, 19% less time and cost 22%
-less. About as many answers were right: 67 of 71 with RagCode, 66 of 71 without. The
-runs differ a lot from each other: the real saving in tokens may be anywhere from 8%
-to 40%. The larger models were not asked again, nor were the short questions.
-
-Version 2.2 adds the [`ragcode` command](#in-the-terminal). The hard questions were
-asked once more (2026-12-26), with the assistant told about the command and without
-RagCode:
-
-| | Tokens read | Time | Cost at API prices | Right without | Right with |
-|---|---|---|---|---|---|
-| Haiku 5.5, 35 questions, twice | 43% less (32% to 52%) | 20% less | 34% less | 93% | 93% |
-| Sonnet 5.6, 35 questions | 22% less (11% to 31%) | 16% less | 20% less | 97% | 100% |
-| Opus 5.6, 36 questions | 23% less (15% to 31%) | 16% less | 22% less | 97% | 97% |
-
-These are typical questions, with the range the real saving may lie in. Compared with
-the MCP tools alone, the command read about 20% fewer tokens. These are hard questions
-about relations in medium and large projects; in ordinary work, with fewer of them, expect
-less.
-
-A small model on your own computer gains more from the MCP tools than from the command.
-We asked Qwen 3.6 35B 12 of the hard questions, once each: 5 right without RagCode, 7 with
-the tools and half the tokens, 5 with the command.
-
-It is worth having on a large code base, for questions about who calls what. On a small
-project it saves nothing.
-
-## Supported languages
-
-| Language | Files | Beyond functions, types and calls |
-|---|---|---|
-| [Go](parser/golang/README.md) | `.go` | interface implementations; Echo, Gin, Chi and net/http routes |
-| [PHP](parser/php/README.md) | `.php`, `.blade.php` | Laravel routes, Blade, Livewire, WordPress hooks |
-| [Python](parser/python/README.md) | `.py`, `.pyi` | decorators, re-exports through `__init__.py` |
-| [JavaScript, TypeScript, Vue](parser/javascript/README.md) | `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.vue` | Vue templates, `tsconfig` path aliases, imports between the packages of a monorepo |
-| [GDScript](parser/gdscript/README.md) | `.gd`, `.tscn` | scene nodes, signal connections |
-| [HTML and Go templates](parser/web/README.md) | `.html`, `.htm`, `.gohtml`, `.tmpl`, `.tpl` | template blocks, scripts, inline event handlers |
-| [Documents](parser/docs/README.md) | `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml` | sections and keys |
-
-Each language README also lists what its parser does not see. Planned next:
-more of WordPress (custom post types, shortcodes, blocks, REST routes),
-WooCommerce, Oxygen Builder, and
-[problem reports written with your AI agent](docs/plans/2026-11-07-agent-issue-reports/README.md).
-
-## Supported clients
-
-The installer configures the ones it finds: Claude Code, Claude Desktop, Cursor,
-Windsurf, VS Code (Copilot), Zed, Cline, Roo Code, Continue, Gemini CLI, OpenAI
-Codex, Antigravity, GitHub Copilot CLI and OpenHands. Where each of them keeps
-its configuration is in [internal/idepaths](internal/idepaths/README.md).
-
-For any other MCP client, add this entry by hand, with your own home directory:
-
-```json
-{
-  "mcpServers": {
-    "ragcode": {
-      "command": "/home/you/.ragcode/bin/rag-code-mcp",
-      "args": ["--config", "/home/you/.ragcode/config.yaml"]
-    }
-  }
-}
-```
-
-The server speaks MCP over stdio, or over HTTP with `-http 127.0.0.1:39000`
-([details](cmd/rag-code-mcp/README.md)).
-
-## Privacy
-
-Your code, the index and the embedding model stay on your machine. RagCode
-goes online for two things: to download the model and the llama.cpp server once
-(with a system library they need, if yours lacks it), and to look for a new
-release about once a day. What your AI client does with the
-answers it gets is up to that client.
-
-Files that hold credentials by their name (`.env`, `*.pem`, `id_rsa`,
-`credentials.json` and the like) are never indexed or shown. RagCode does not
-look for a password written inside an ordinary source file; that file is
-indexed like any other. The full list is in [index](index/README.md).
-
-## Requirements
-
-| | |
-|---|---|
-| System | Linux and macOS on x86-64 or arm64, Windows on x86-64 |
-| Memory | 8 GB. The model needs about 750 MB free to start, once for all open sessions that only search. Without a graphics card, on two processor cores, RagCode and the model together took up to 0.7 GB while indexing chi. An installation made by v2.0 takes up to 1.5 GB for a very long function, until you lower [`embed_max_tokens`](internal/config/README.md) |
-| Processor | 4 cores, better 8 |
-| Graphics card | optional. With an NVIDIA card, or on a Mac, indexing uses the GPU; with the video memory taken by other programs, it uses the CPU |
-
-How long the first index takes, measured with v2.0.0 on public projects:
-
-| Project | Files | Symbols | Graphics card | Processor only |
-|---|---|---|---|---|
-| [gin](https://github.com/gin-gonic/gin) v1.10.0 | 106 | 1,654 | 20 s | 6 min 15 s |
-| [grpc-go](https://github.com/grpc/grpc-go) v1.83.2 | 974 | 15,159 | 3 min | |
-| [moby](https://github.com/moby/moby) v27.5.0 | 2,106 | 18,769 | 3 min 26 s | |
+| Project | Files | Graphics card | Processor only |
+|---|---|---|---|
+| [gin](https://github.com/gin-gonic/gin) v1.10.0 | 106 | 18 s | 5 min 9 s |
+| [grpc-go](https://github.com/grpc/grpc-go) v1.83.2 | 1,137 | 3 min 18 s | |
+| [moby](https://github.com/moby/moby) v27.5.0 | 2,109 | 3 min 30 s | |
 
 The computer: Ubuntu 24.04, Intel i9-14900K, 62 GB of memory, NVIDIA RTX 4060 Ti
-16 GB; December 2026. Only gin was also measured without the graphics card.
-Then RagCode uses only part of the processor, so that you can keep working. At
-that speed a project like moby would need more than an hour. You can search while
-it runs, in what is already indexed. Later, only the files you change are read
-again.
+16 GB; one run each, 28 December 2026. Only gin was also measured without the graphics
+card. Then RagCode uses only part of the processor, so that you can keep working. At that
+speed a project like moby would need about an hour. You can search while it runs, in what
+is already indexed. Later, only the files you change are read again.
+
+## How much it saves
+
+**Version 2.2**, December 2026. We asked Claude Code 36 hard questions about nine medium and
+large open source projects in Go, PHP, Python and TypeScript, with RagCode and without
+it. They are questions about relations: who calls this method, what does a change of this
+interface touch. The answers were compared with a list checked by hand.
+
+| | Tokens read | Cost at API prices | Time | Right without | Right with |
+|---|---|---|---|---|---|
+| Haiku 5.5, 35 questions, twice | 43% less (32% to 52%) | 34% less | 20% less | 93% | 93% |
+| Opus 5.6, 36 questions | 23% less (15% to 31%) | 22% less | 16% less | 97% | 97% |
+| Sonnet 5.6, 35 questions | 22% less (11% to 31%) | 20% less | 16% less | 97% | 100% |
+
+The figures are for a typical question, with the range the real saving may lie in. A
+question is left out where a run may have looked outside its project. The assistant used the
+[`ragcode` command](#in-the-terminal). With the MCP tools alone it read 25% fewer tokens
+with Haiku and about 5% with the other two, which is within chance; the cost was 12% to
+21% lower.
+
+**What it finds**, measured without an assistant:
+
+| | Before | Now |
+|---|---|---|
+| Callers found, of 290 true ones in 13 projects | 87 (v2.0) | 226 (v2.1) |
+| Right code among the first ten search results, 304 real queries | 54% (v2.1) | 63% (v2.2) |
+
+**Where it does not help.** In December we also asked 65 short questions, with v2.0.1:
+the answers were as good with RagCode as without (98%), cost 7% less and took 7% longer. On
+small projects it saved nothing. We have not repeated these with v2.2. In ordinary work,
+where not every question is a hard one, expect less than in the first table.
+
+**Local models.** We asked Qwen 3.6 35B, on our own computer, 12 of the hard questions
+once each. Without RagCode 5 answers were right, with the MCP tools 7, for half the
+tokens. With the command it was 5, so for a small model the tools are the better way.
+
+If you remember the "98% fewer tokens" of version 1: that compared RagCode with an assistant
+that opens whole files to find a function. Assistants no longer work like that, so we measured again.
 
 ## Configuration
 
@@ -394,13 +417,25 @@ Every package has a README that explains it to someone who wants to change it.
 | [store](store/README.md), [vecdb](vecdb/README.md) | the index on disk: symbols and vectors in SQLite |
 | [internal](internal/README.md) | everything around that: [app](internal/app/README.md), [config](internal/config/README.md), [idepaths](internal/idepaths/README.md), [install](internal/install/README.md), [llama](internal/llama/README.md), [uninstall](internal/uninstall/README.md), [update](internal/update/README.md) |
 
+### Build from source
+
+You need Go 1.26 or later, and no C compiler.
+
+```bash
+git clone https://github.com/doITmagic/rag-code-mcp.git
+cd rag-code-mcp
+CGO_ENABLED=0 go build -o dist/ ./cmd/...
+dist/rag-code-install -y
+```
+
 ## Contributing
 
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says
 how to set up and test, and [SECURITY.md](SECURITY.md) how to report a
 vulnerability. For questions, use the
 [issues](https://github.com/doITmagic/rag-code-mcp/issues) or the
-[discussions](https://github.com/doITmagic/rag-code-mcp/discussions).
+[discussions](https://github.com/doITmagic/rag-code-mcp/discussions). Planned for later:
+[problem reports written with your AI agent](docs/plans/2026-11-07-agent-issue-reports/README.md).
 
 RagCode is made by [DO IT MAGIC SOFTWARE](https://doitmagic.ro/) in Pitești,
 Romania, and released under the [MIT license](./LICENSE).

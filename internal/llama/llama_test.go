@@ -468,6 +468,25 @@ func TestEnsureWaitsForTheLock(t *testing.T) {
 	assert.FileExists(t, o.ServerPath())
 }
 
+// The build picked for an NVIDIA card must not run on another GPU; one the user
+// asked for, or a server of the user, may.
+func TestEnvKeepsAutoOnNVIDIA(t *testing.T) {
+	if _, ok := runtimes[Vulkan][runtime.GOOS+"/"+runtime.GOARCH]; !ok {
+		t.Skip("no Vulkan build here")
+	}
+	old := nvidiaVulkan
+	defer func() { nvidiaVulkan = old }()
+	nvidiaVulkan = func() bool { return true }
+	for _, v := range []string{"", Auto} {
+		assert.Equal(t, []string{"VK_LOADER_DRIVERS_SELECT=nv*"}, Options{Variant: v}.Env())
+		assert.Empty(t, Options{Variant: v, Server: "/opt/llama-server"}.Env())
+	}
+	assert.Empty(t, Options{Variant: Vulkan}.Env())
+	assert.Empty(t, Options{Variant: CPU}.Env())
+	nvidiaVulkan = func() bool { return false }
+	assert.Empty(t, Options{Variant: Auto}.Env())
+}
+
 func TestOptionsNames(t *testing.T) {
 	home := t.TempDir()
 	cpu := Options{Home: home, Variant: CPU}

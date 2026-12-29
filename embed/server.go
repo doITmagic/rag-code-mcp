@@ -390,7 +390,8 @@ func (l *Llama) start(ctx context.Context, warm, cpu bool) error {
 	}
 	s.cmd = exec.Command(bin, args...)
 	s.cmd.Dir = filepath.Dir(bin)
-	s.cmd.Env = append(os.Environ(), "LLAMA_API_KEY="+s.key) // not on the command line, where other users could read it
+	s.cmd.Env = append(l.rt.Env(), os.Environ()...)       // of two values the last counts: the user's
+	s.cmd.Env = append(s.cmd.Env, "LLAMA_API_KEY="+s.key) // not on the command line, where other users could read it
 	s.cmd.Stdout, s.cmd.Stderr = s.tail, s.tail
 	s.cmd.SysProcAttr = procAttr()
 	started := make(chan error, 1)

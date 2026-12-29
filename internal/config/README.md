@@ -76,7 +76,8 @@ Some behaviour is easy to trip over:
   machine it was written on.
 
 `auto` picks Vulkan when it finds an NVIDIA driver and a Vulkan loader, and
-the CPU otherwise. macOS has a single build, with Metal. See
+the CPU otherwise. With `auto`, only an NVIDIA
+card is used. macOS has a single build, with Metal. See
 [llama](../llama/README.md).
 
 With `embed_idle_stop: 0`, a RagCode killed on Windows or macOS leaves its
